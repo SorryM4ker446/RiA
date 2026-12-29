@@ -4,18 +4,19 @@ import { unlinkSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
+import type { GenerationRecipe } from "@/lib/media/generation-recipe";
 import type { TestContext } from "node:test";
 import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
-import { distinctPng, testPng, testVideo, providerState, getImageModel, getVideoModel } from "../helpers/model-provider";
+import { distinctPng, testPng, testVideo, providerState, getImageModel } from "../helpers/model-provider";
 import { seedTestModelPreferences } from "../helpers/model-library";
 
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
 const { db } = await import("@/db");
 
-const { DEFAULT_IMAGE_MODEL, DEFAULT_VIDEO_MODEL } = await import("@/config/model");
+const { DEFAULT_IMAGE_MODEL } = await import("@/config/model");
 const { MEDIA_LIMITS } = await import("@/lib/media/limits");
 const { encodePersistedUserMessage } = await import("@/lib/ai/ui-message");
 const storage = await import("@/lib/media/storage");
@@ -25,7 +26,7 @@ const routes = {
   library: await import("@/app/api/media/library/route"), details: await import("@/app/api/media/[id]/details/route"),
   regenerate: await import("@/app/api/media/[id]/regenerate/route"), media: await import("@/app/api/media/[id]/route"),
   locate: await import("@/app/api/media/[id]/locate/route"),
-  image: await import("@/app/api/image/route"), video: await import("@/app/api/video/route"),
+  image: await import("@/app/api/image/route"),
 };
 let cookie;
 const context = id => ({ params: Promise.resolve({ id }) });
@@ -35,14 +36,14 @@ async function payload(response, status = 200) { assert.equal(response.status, s
 let pictures = 0;
 async function image() { return storage.createMediaAsset({ bytes: distinctPng(++pictures), kind: "attachment", mediaType: "image/png", description: "Uploaded image" }); }
 async function chat() { return db.chat.create({ data: { title: "Media source" } }); }
-async function generate(type = "image", body = {}) { return payload(await routes[type].POST(req(`/api/${type}`, "POST", { prompt: "Original prompt", ...body }))); }
+async function generate(body = {}) { return payload(await routes.image.POST(req("/api/image", "POST", { prompt: "Original prompt", ...body }))); }
 async function detail(id, session = cookie) { return (await payload(await routes.details.GET(req(`/api/media/${id}/details`, "GET", undefined, session), context(id)))).data; }
 async function regenerate(id, body: Record<string, unknown> = { confirm: true }, session = cookie) { return routes.regenerate.POST(req(`/api/media/${id}/regenerate`, "POST", body, session), context(id)); }
 beforeEach(async (t: TestContext) => {
   t.mock.method(console, "error", () => {});
   process.env.OPENROUTER_API_KEY = "offline-fixture-placeholder";
   globalThis.__riaRateLimitStore?.clear();
-  providerState.imageCalls.length = 0; providerState.videoCalls.length = 0;
+  providerState.imageCalls.length = 0;
   cookie = localAccessCookie();
   await db.message.deleteMany({});
   await db.chat.deleteMany({});
@@ -82,7 +83,7 @@ test("media library paginates equal timestamps, scopes filters and hides foreign
 
 test("new generations persist validated parameters, source chats and protected input references", async () => {
   const input = await image(), source = await chat();
-  const result = await generate("image", { prompt: "  Original prompt  ", chatId: source.id, inputImages: [{ url: `/api/media/${input.id}`, mediaType: "image/png" }] });
+  const result = await generate({ prompt: "  Original prompt  ", chatId: source.id, inputImages: [{ url: `/api/media/${input.id}`, mediaType: "image/png" }] });
   const output = await detail(result.asset.assetId);
   assert.equal(output.sourceChat.id, source.id); assert.equal(output.modelId, DEFAULT_IMAGE_MODEL);
   // The recipe records which provider produced the file, so regenerating it
@@ -108,7 +109,7 @@ test("a generated image at the output limit can be saved and reused by reference
     content: encodePersistedUserMessage({ type: "user-message", text: "Change the background", files: [reference] }),
   });
   assert.equal(await db.messageMedia.count({ where: { messageId: message.id, assetId: input.id } }), 1);
-  const output = await generate("image", { chatId: source.id, inputImages: [reference] });
+  const output = await generate({ chatId: source.id, inputImages: [reference] });
   assert.deepEqual((await detail(output.asset.assetId)).generation.inputImages, [{ assetId: input.id, mediaType: "image/png" }]);
   assert.ok(bytes.equals(providerState.imageCalls[0].files[0].data));
   const other = await image();
@@ -121,7 +122,7 @@ test("a generated image at the output limit can be saved and reused by reference
 
 test("image regeneration reuses owned inputs, creates a distinct file and leaves history unchanged", async () => {
   const input = await image(), source = await chat();
-  const original = await generate("image", { chatId: source.id, inputImages: [{ url: `/api/media/${input.id}`, mediaType: "image/png" }] });
+  const original = await generate({ chatId: source.id, inputImages: [{ url: `/api/media/${input.id}`, mediaType: "image/png" }] });
   const message = await saveChatMessage({ chatId: source.id, role: "assistant", content: encodeMediaMessage({ type: "image-result", assetId: original.asset.assetId, modelId: DEFAULT_IMAGE_MODEL, text: "Original answer" }) });
   const result = await payload(await regenerate(original.asset.assetId), 201);
   assert.notEqual(result.asset.assetId, original.asset.assetId);
@@ -134,18 +135,124 @@ test("image regeneration reuses owned inputs, creates a distinct file and leaves
   assert.deepEqual((await detail(result.asset.assetId)).generation, (await detail(original.asset.assetId)).generation);
 });
 
-test("video regeneration retains prompt, reference image, aspect ratio, duration and fps", async () => {
+async function unopenedVideo() {
+  const video = await storage.createMediaAsset({ bytes: testVideo, kind: "generated-video", mediaType: "video/mp4" });
+  const source = await chat();
+  const content = encodeMediaMessage({ type: "video-result", videoUrl: "/api/media/" + video.id, modelId: "retired", text: "Saved" });
+  const message = await db.message.create({ data: { chatId: source.id, role: "assistant", content } });
+  await db.mediaAsset.update({ where: { id: video.id }, data: { lastUsedAt: new Date(0) } });
+  return { video, source, content, message };
+}
+
+test("unopened video links count before filtering and do not turn nearby text or images into references", async () => {
+  const { video, source, message, content } = await unopenedVideo();
+  const picture = await image();
+  const unused = await storage.createMediaAsset({ bytes: testVideo, kind: "generated-video", mediaType: "video/mp4" });
+  const invalid = content.replace(video.id, unused.id);
+  await db.message.createMany({ data: [
+    { chatId: source.id, role: "user", content: invalid },
+    ...[content, content.replace(video.id, picture.id), invalid.replace("video-result", "image-result"),
+      invalid.replace(unused.id, unused.id + "?download=1"), invalid.slice(0, -2), "Quoted " + invalid,
+      "x".repeat(2_000_000) + invalid].map(value => ({ chatId: source.id, role: "assistant" as const, content: value })),
+  ] });
+  await db.messageMedia.create({ data: { messageId: message.id, assetId: video.id } });
+  const list = async (usage: string) => (await payload(await routes.library.GET(req("/api/media/library?usage=" + usage)))).data;
+  assert.deepEqual((await list("referenced")).map(item => [item.id, item.referenceCount]), [[video.id, 2]]);
+  assert.deepEqual((await list("unused")).map(item => item.id).sort(), [picture.id, unused.id].sort());
+  assert.equal((await detail(video.id)).messageReferenceCount, 2);
+  assert.equal(await db.message.count({ where: { content } }), 2);
+  assert.equal(await db.messageMedia.count(), 2);
+  assert.equal((await storage.getMediaStats()).referencedCount, 1);
+});
+
+test("direct removal and cleanup each protect unopened video links before the library loads", async () => {
+  const first = await unopenedVideo();
+  const remove = (id: string) => routes.media.DELETE(req(`/api/media/${id}`, "DELETE"), context(id));
+  assert.equal((await remove(first.video.id)).status, 409);
+  const second = await unopenedVideo();
+  const unused = await storage.createMediaAsset({ bytes: testVideo, kind: "generated-video", mediaType: "video/mp4" });
+  await db.mediaAsset.update({ where: { id: unused.id }, data: { lastUsedAt: new Date(0) } });
+  assert.deepEqual(await storage.cleanupMedia(), { removedCount: 1, failedCount: 0, freedBytes: unused.byteSize });
+  for (const { video } of [first, second]) {
+    assert.deepEqual(await storage.readMediaAsset(video), testVideo);
+    assert.equal((await detail(video.id)).messageReferenceCount, 1);
+  }
+  await db.message.delete({ where: { id: first.message.id } });
+  assert.equal((await remove(first.video.id)).status, 200);
+});
+
+test("a video link is indexed once across concurrent history, details, stats and removal", async () => {
+  const { migrateMessageMedia } = await import("@/lib/media/messages");
+  const { video, message } = await unopenedVideo();
+  const [response, stats, removed, migrated] = await Promise.all([
+    routes.details.GET(req(`/api/media/${video.id}/details`), context(video.id)),
+    storage.getMediaStats(), routes.media.DELETE(req(`/api/media/${video.id}`, "DELETE"), context(video.id)),
+    migrateMessageMedia(message),
+  ]);
+  assert.equal(removed.status, 409);
+  assert.equal((await payload(response)).data.messageReferenceCount, 1);
+  assert.equal(stats.referencedCount, 1);
+  assert.equal(stats.reclaimableCount, 0);
+  assert.equal(await db.messageMedia.count({ where: { assetId: video.id } }), 1);
+  assert.match(migrated.content, /"assetId"/);
+  assert.deepEqual(await storage.readMediaAsset(video), testVideo);
+});
+
+test("unopened video links survive rollback, rowid reuse and a restore with the same message IDs", async () => {
+  const { withVideoReferences } = await import("@/lib/media/video-references");
+  const { recordWorkspaceVersion } = await import("@/lib/server/workspace-version");
+  const first = await unopenedVideo();
+  await assert.rejects(withVideoReferences(async tx => {
+    assert.equal(await tx.messageMedia.count(), 1);
+    throw new Error("rollback");
+  }), /rollback/);
+  assert.equal(await db.messageMedia.count(), 0);
+  assert.equal((await storage.getMediaStats()).referencedCount, 1);
+  await db.message.delete({ where: { id: first.message.id } });
+  const second = await unopenedVideo();
+  assert.equal((await detail(second.video.id)).messageReferenceCount, 1);
+  await db.$transaction(async tx => {
+    await tx.message.delete({ where: { id: second.message.id } });
+    await tx.message.create({ data: second.message });
+    await recordWorkspaceVersion(tx, randomUUID());
+  });
+  assert.equal(await db.messageMedia.count(), 0);
+  assert.equal((await detail(second.video.id)).messageReferenceCount, 1);
+});
+
+test("historical videos retain their parameters, input links and messages without admitting a new request", async () => {
   const input = await image();
-  const original = await generate("video", { model: { providerId: "openrouter", modelId: DEFAULT_VIDEO_MODEL }, prompt: "A video", aspectRatio: "9:16", duration: 5, fps: 24, inputImage: { url: `/api/media/${input.id}`, mediaType: "image/png" } });
-  await payload(await regenerate(original.asset.assetId), 201);
-  const recipe = (await detail(original.asset.assetId)).generation;
-  assert.equal(recipe.duration, 5); assert.equal(recipe.fps, 24); assert.equal(recipe.aspectRatio, "9:16");
-  for (const field of ["prompt", "duration", "fps", "aspectRatio", "image"]) assert.deepEqual(providerState.videoCalls[1][field], providerState.videoCalls[0][field]);
+  const source = await chat();
+  const generation: GenerationRecipe = { version: 1, type: "video", modelId: "archive/clip", prompt: "Saved clip", aspectRatio: "9:16", duration: 5, fps: 24,
+    inputImages: [{ assetId: input.id, mediaType: "image/png" }] };
+  const asset = await storage.createMediaAsset({ bytes: testVideo, kind: "generated-video", mediaType: "video/mp4",
+    modelId: generation.modelId, sourceChatId: source.id, generation });
+  const content = encodeMediaMessage({ type: "video-result", assetId: asset.id, modelId: generation.modelId, text: generation.prompt });
+  const message = await saveChatMessage({ chatId: source.id, role: "assistant", content });
+  const original = await detail(asset.id);
+  assert.deepEqual(original.generation, generation);
+  assert.equal(original.messageReferenceCount, 1);
+  assert.deepEqual((await detail(input.id)).usedByGenerations, [asset.id]);
+  const rejected = await payload(await regenerate(asset.id), 409);
+  assert.equal(rejected.error.code, "CONFLICT");
+  assert.equal(rejected.error.message, original.regenerationUnavailable);
+  assert.deepEqual(await storage.readMediaAsset(await storage.getMediaAsset(asset.id)), testVideo);
+  assert.equal((await db.message.findUniqueOrThrow({ where: { id: message.id } })).content, message.content);
+  await db.chat.delete({ where: { id: source.id } });
+  assert.equal((await detail(asset.id)).sourceChat, null);
+  assert.deepEqual((await detail(asset.id)).generation, generation);
+  // Even inconsistent metadata must not turn a video into a paid image request.
+  await db.mediaAsset.update({ where: { id: asset.id }, data: { generation: { version: 1, type: "image", modelId: DEFAULT_IMAGE_MODEL, prompt: "Old", inputImages: [] } } });
+  assert.equal((await regenerate(asset.id)).status, 409);
+  assert.equal(providerState.imageCalls.length, 0);
+  assert.equal(await db.modelRequest.count(), 0);
+  assert.equal(await db.mediaAsset.count(), 2);
+  assert.equal(globalThis.__riaRateLimitStore?.size ?? 0, 0);
 });
 
 test("cleanup preserves generation dependencies and refreshes their grace period when outputs are deleted", async () => {
   const input = await image();
-  const original = await generate("image", { inputImages: [{ url: `/api/media/${input.id}`, mediaType: "image/png" }] });
+  const original = await generate({ inputImages: [{ url: `/api/media/${input.id}`, mediaType: "image/png" }] });
   await db.mediaAsset.updateMany({ where: {}, data: { lastUsedAt: new Date(0) } });
   const result = await storage.cleanupMedia();
   assert.equal(result.removedCount, 1);
@@ -161,7 +268,7 @@ test("legacy media remains browsable without inventing recipes and source deleti
   assert.equal((await detail(legacy.id)).generation, null);
   assert.equal((await regenerate(legacy.id)).status, 409);
   const source = await chat();
-  const generated = await generate("image", { chatId: source.id });
+  const generated = await generate({ chatId: source.id });
   await db.chat.delete({ where: { id: source.id } });
   assert.equal((await detail(generated.asset.assetId)).sourceChat, null);
   await db.$disconnect();
@@ -180,11 +287,14 @@ test("regeneration requires confirmation and validates ownership, body limits an
 });
 
 test("regeneration shares generation quotas and enforces desktop Cookie, Host and Origin boundaries", async () => {
-  const original = await generate("video");
+  const settings = await seedTestModelPreferences(db);
+  settings.callLimits.imageRequestsPerMinute = 3;
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings } });
+  const original = await generate();
   await payload(await regenerate(original.asset.assetId), 201); await payload(await regenerate(original.asset.assetId), 201);
   const limited = await regenerate(original.asset.assetId);
   assert.equal(limited.status, 429); assert.ok(limited.headers.get("retry-after"));
-  assert.equal(providerState.videoCalls.length, 3);
+  assert.equal(providerState.imageCalls.length, 3);
   assert.equal((await routes.regenerate.POST(req(`/api/media/${original.asset.assetId}/regenerate`, "POST", { confirm: true }, cookie, { origin: "https://outside.invalid" }), context(original.asset.assetId))).status, 403);
   process.env.APP_RUNTIME = "desktop"; process.env.DESKTOP_SERVER_HOST = "127.0.0.1:4111"; process.env.DESKTOP_SESSION_TOKEN = "synthetic-desktop-cookie";
   try { assert.equal((await routes.library.GET(req("/api/media/library"))).status, 403); }
@@ -193,7 +303,7 @@ test("regeneration shares generation quotas and enforces desktop Cookie, Host an
 
 test("missing inputs or configuration fail regeneration without replacing files or messages", async () => {
   const input = await image();
-  const original = await generate("image", { inputImages: [{ url: `/api/media/${input.id}`, mediaType: "image/png" }] });
+  const original = await generate({ inputImages: [{ url: `/api/media/${input.id}`, mediaType: "image/png" }] });
   process.env.OPENROUTER_API_KEY = "";
   assert.equal((await regenerate(original.asset.assetId)).status, 503);
   process.env.OPENROUTER_API_KEY = "offline-fixture-placeholder";
@@ -214,28 +324,26 @@ test("generation rejects a conversation or input asset that does not exist in th
 });
 
 test("upstream regeneration failures retain original files, recipes and message references", async t => {
-  for (const type of ["image", "video"] as const) {
-    const original = await generate(type);
-    const asset = await storage.getMediaAsset(original.asset.assetId);
-    const source = await chat();
-    const message = await saveChatMessage({ chatId: source.id, role: "assistant", content: encodeMediaMessage({ type: `${type}-result`, assetId: asset.id, modelId: original.modelId, text: "Retained result" }) });
-    t.mock.method(type === "image" ? getImageModel(undefined, undefined) : getVideoModel(), "doGenerate", async () => { throw new Error("Simulated provider outage"); });
-    const failed = await payload(await regenerate(asset.id), 502);
-    assert.equal(failed.error.code, "UPSTREAM_FAILED");
-    assert.equal(JSON.stringify(failed).includes("Simulated provider outage"), false);
-    assert.deepEqual(await storage.readMediaAsset(asset), type === "image" ? testPng : testVideo);
-    assert.deepEqual((await storage.getMediaAsset(asset.id)).generation, asset.generation);
-    assert.equal((await db.message.findUnique({ where: { id: message.id } })).content, message.content);
-    assert.equal((await detail(asset.id)).messageReferenceCount, 1);
-  }
-  assert.equal(await db.mediaAsset.count({ where: {} }), 2);
+  const original = await generate();
+  const asset = await storage.getMediaAsset(original.asset.assetId);
+  const source = await chat();
+  const message = await saveChatMessage({ chatId: source.id, role: "assistant", content: encodeMediaMessage({ type: "image-result", assetId: asset.id, modelId: original.modelId, text: "Retained result" }) });
+  t.mock.method(getImageModel(undefined, undefined), "doGenerate", async () => { throw new Error("Simulated provider outage"); });
+  const failed = await payload(await regenerate(asset.id), 502);
+  assert.equal(failed.error.code, "UPSTREAM_FAILED");
+  assert.equal(JSON.stringify(failed).includes("Simulated provider outage"), false);
+  assert.deepEqual(await storage.readMediaAsset(asset), testPng);
+  assert.deepEqual((await storage.getMediaAsset(asset.id)).generation, asset.generation);
+  assert.equal((await db.message.findUnique({ where: { id: message.id } })).content, message.content);
+  assert.equal((await detail(asset.id)).messageReferenceCount, 1);
+  assert.equal(await db.mediaAsset.count({ where: {} }), 1);
 });
 
 test("generation tolerates a removed source chat but cannot resurrect an input deleted during the provider call", async t => {
   const source = await chat();
   const model = getImageModel(undefined, undefined), generateImage = model.doGenerate.bind(model);
   const stub = t.mock.method(model, "doGenerate", async options => { await db.chat.delete({ where: { id: source.id } }); return generateImage(options); });
-  const created = await generate("image", { chatId: source.id });
+  const created = await generate({ chatId: source.id });
   assert.equal((await detail(created.asset.assetId)).sourceChat, null);
   stub.mock.restore();
   const input = await image();

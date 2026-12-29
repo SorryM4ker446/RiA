@@ -4,7 +4,7 @@ import { createApiErrorResponse } from "@/lib/server/api-error";
 import { readJsonBody } from "@/lib/server/request-body";
 import { enforceRateLimit } from "@/lib/server/rate-limit";
 import { protectDataOperation } from "@/lib/server/data-operations";
-import { getModelPreferences, writeModelPreferences } from "@/lib/models/preferences";
+import { getModelPreferences, INHERITED_QUEUE_REVIEW_ID, writeModelPreferences } from "@/lib/models/preferences";
 import { scheduleDocumentIndexing } from "@/lib/documents/auto-index";
 import { readCachedCatalogs } from "@/lib/models/catalog";
 import { describeProviders, libraryModelFailures, resolveLibraryAvailability } from "@/lib/models/availability";
@@ -29,7 +29,11 @@ export const GET = protectDataOperation(async (req: NextRequest) => {
       db.modelRequest.groupBy({ by: ["modelProvider", "modelId"], where: { errorCode: "MODEL_UNAVAILABLE", createdAt: { gte: new Date(Date.now() - 30 * 86_400_000) } }, _max: { createdAt: true } }),
     ]);
     const recentFailures = libraryModelFailures(failures.map(failure => ({ modelProvider: failure.modelProvider, modelId: failure.modelId, failedAt: failure._max.createdAt })), settings.library);
-    return Response.json({ data: settings, availability: resolveLibraryAvailability(settings, catalogs), providers: describeProviders(), recentFailures }, { headers: { "Cache-Control": "private, no-store" } });
+    // The first read above may itself have committed this migration.
+    const review = await db.workspacePreference.findUnique({ where: { id: INHERITED_QUEUE_REVIEW_ID } });
+    return Response.json({ data: settings, availability: resolveLibraryAvailability(settings, catalogs), providers: describeProviders(), recentFailures,
+      ...(review?.settings === true && { reviewInheritedQueue: true }),
+    }, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) { return createApiErrorResponse(error, t("api.models.settingsReadFailed")); }
 });
 

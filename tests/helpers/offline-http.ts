@@ -1,6 +1,7 @@
 import { CONTINUE_INSTRUCTION } from "../../src/lib/models/response-finish.ts";
 import { createHash } from "node:crypto";
 import { fetch as undiciFetch, MockAgent, setGlobalDispatcher } from "undici";
+import { imageProviderCall } from "./real-transport.ts";
 import { registryFixtureEntries } from "./registry-fixture.ts";
 import { marketSearchItem, marketSnapshot } from "./skill-marketplace-fixture.ts";
 
@@ -24,7 +25,7 @@ setGlobalDispatcher(agent);
 globalThis.fetch = async (input, options) => {
   const request = new Request(input, options);
   const payload = ["GET", "HEAD"].includes(request.method) ? undefined : await request.text();
-  if (process.env.RIA_HTTP_FIXTURE === "1" && request.url.endsWith("/chat/completions")
+  if (process.env.RIA_HTTP_FIXTURE === "1" && request.url === "https://openrouter.ai/api/v1/chat/completions"
     && request.method === "POST" && (payload?.includes("OFFLINE_STREAM_GATE_") || payload?.includes("OFFLINE_SUMMARY_GATE_") || payload?.includes("OFFLINE_HOLD_AFTER_SAVE"))) {
     const body = JSON.parse(payload);
     const last = body.messages?.findLast((message: { role: string }) => message.role === "user");
@@ -51,7 +52,10 @@ globalThis.fetch = async (input, options) => {
       return Response.json({ id: held, model: body.model, choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
         usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } });
     }
-    const gate = body.stream && /OFFLINE_STREAM_GATE_(\w+)/.exec(JSON.stringify(last))?.[1];
+    const instruction = JSON.stringify(last ?? "");
+    const awaitingTools = instruction.includes("OFFLINE_TERMINAL_COMMAND")
+      && body.messages.filter(message => message.role === "tool").length < (instruction.includes("TERMINAL_TWICE") ? 2 : 1);
+    const gate = body.stream && !awaitingTools && /OFFLINE_STREAM_GATE_(\w+)/.exec(instruction)?.[1];
     if (gate) {
       process.send?.({ type: "provider-call", stream: true, messages: body.messages, toolCount: body.tools?.length ?? 0 });
       const encoder = new TextEncoder();
@@ -64,6 +68,11 @@ globalThis.fetch = async (input, options) => {
           const abort = () => { cleanup(); controller.error(request.signal.reason); };
           const release = (message: unknown) => {
             if (message !== "release:" + gate) return;
+            if (instruction.includes("OFFLINE_FATAL_STREAM")) {
+              // Report the failure but keep the connection open until the application cancels it.
+              controller.enqueue(encoder.encode('data: {"error":{"code":500,"message":"stream ended unexpectedly"}}\n\n'));
+              return;
+            }
             cleanup();
             controller.enqueue(chunk(gate + "End", true));
             controller.close();
@@ -118,6 +127,7 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
     return { statusCode: entry ? 200 : 404, data: JSON.stringify(entry || { error: "Not found" }) };
   }).persist();
   const provider = agent.get("https://openrouter.ai");
+  const imageModel = "google/gemini-3.1-flash-image-preview";
   const catalogRow = (id, name, input, output, extra = {}) => ({
     id, name, description: `Offline fixture for ${id}`, context_length: Number(process.env.RIA_FIXTURE_CONTEXT_LENGTH ?? 200000),
     architecture: { input_modalities: input, output_modalities: output },
@@ -139,17 +149,52 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
     ],
   }, { headers: { "content-type": "application/json" } }).persist();
   provider.intercept({ path: "/api/v1/images/models", method: "GET" }).reply(200, {
-    data: [catalogRow("google/gemini-3.1-flash-image-preview", "Gemini Image Offline", ["text", "image"], ["image"])],
+    data: [catalogRow(imageModel, "Gemini Image Offline", ["text", "image"], ["image"])],
   }, { headers: { "content-type": "application/json" } }).persist();
-  provider.intercept({ path: "/api/v1/images/models/google/gemini-3.1-flash-image-preview/endpoints", method: "GET" }).reply(200, {
+  provider.intercept({ path: "/api/v1/images/models/" + imageModel + "/endpoints", method: "GET" }).reply(200, {
     endpoints: [{ supported_parameters: { input_references: { min: 0, max: 1 } } }],
-  }, { headers: { "content-type": "application/json" } }).persist();
-  provider.intercept({ path: "/api/v1/videos/models", method: "GET" }).reply(200, {
-    data: [catalogRow("bytedance/seedance-2.0", "Seedance Offline", ["text"], ["video"], { supported_parameters: [], supported_frame_images: ["first_frame"], pricing_skus: { "per-video-second": "0.08" } })],
   }, { headers: { "content-type": "application/json" } }).persist();
   provider.intercept({ path: "/api/v1/embeddings/models", method: "GET" }).reply(200, {
     data: [catalogRow("openai/text-embedding-3-small", "Embedding Offline", ["text"], ["embeddings"])],
   }, { headers: { "content-type": "application/json" } }).persist();
+  const json = { headers: { "content-type": "application/json" } };
+  const invalidImage = (statusCode: number) => {
+    process.send?.({ type: "provider-call", stream: false, messages: [], toolCount: 0 });
+    return { statusCode, data: JSON.stringify({ error: { code: statusCode, message: "Invalid offline image request" } }), responseOptions: json };
+  };
+  // Image-only catalog entries cannot be invoked through chat completions.
+  provider.intercept({ path: "/api/v1/chat/completions", method: "POST", body: raw => {
+    const body = JSON.parse(String(raw));
+    return body.model === imageModel || body.modalities?.includes("image") || body.response_format === "b64_json";
+  } }).reply(() => invalidImage(404)).persist();
+  // OFFLINE_DRAW_TEXT leaves the picture pending long enough to inspect its position in the answer.
+  for (const slow of [true, false]) {
+    const reply = provider.intercept({ path: "/api/v1/images", method: "POST",
+      body: raw => !slow || String(raw).includes("slow picture of a lighthouse"),
+    }).reply(options => {
+      let body, call;
+      try {
+        body = JSON.parse(String(options.body));
+        call = imageProviderCall(body, imageModel);
+      } catch { return invalidImage(body?.model && body.model !== imageModel ? 404 : 400); }
+      process.send?.(call);
+      if (body.prompt?.includes("OFFLINE_IMAGE_FAILURE")) {
+        return { statusCode: 503, data: JSON.stringify({ error: { code: 503, message: "Offline image outage" } }), responseOptions: json };
+      }
+      let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+      if (body.prompt?.includes("OFFLINE_LARGE_IMAGE")) {
+        const bytes = Buffer.alloc(8 * 1024 * 1024 + 1);
+        Buffer.from(image, "base64").copy(bytes);
+        image = bytes.toString("base64");
+      }
+      return { statusCode: 200, responseOptions: json, data: JSON.stringify({
+        created: Math.floor(Date.now() / 1000), data: [{ b64_json: image, media_type: "image/png" }],
+        usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20, cost: 0.0123 },
+      }) };
+    });
+    if (slow) reply.delay(2_500);
+    reply.persist();
+  }
   provider.intercept({ path: "/api/v1/chat/completions", method: "POST", body: raw => {
     const body = JSON.parse(String(raw));
     return body.model === "anthropic/claude-opus-4.6" && JSON.stringify(body.messages).includes("OFFLINE_PRIMARY_FAILURE");
@@ -193,16 +238,6 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
     const body = JSON.parse(String(options.body));
     return JSON.stringify({ id: "offline-slow-title", model: body.model, usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }, choices: [{ index: 0, message: { role: "assistant", content: JSON.stringify({ title: "迟到的离线标题" }) }, finish_reason: "stop" }] });
   }).delay(3_000).persist();
-  // A picture asked for by OFFLINE_DRAW_TEXT takes a moment to make, so its place in the answer can be seen while it is made.
-  provider.intercept({ path: "/api/v1/chat/completions", method: "POST", body: raw => {
-    const body = JSON.parse(String(raw));
-    return body.stream !== true && body.modalities?.includes("image") && JSON.stringify(body.messages).includes("slow picture of a lighthouse");
-  } }).reply(200, options => {
-    const body = JSON.parse(String(options.body));
-    process.send({ type: "provider-call", stream: false, messages: body.messages, toolCount: 0 });
-    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8XcAAAAASUVORK5CYII=";
-    return JSON.stringify({ id: "offline-slow-image", model: body.model, usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20, cost: 0.0123 }, choices: [{ index: 0, message: { role: "assistant", content: "", images: [{ type: "image_url", image_url: { url: `data:image/png;base64,${png}` } }] }, finish_reason: "stop" }] });
-  }).delay(2_500).persist();
   // OFFLINE_SLOW_PROVIDER: the provider takes a few seconds to answer, so the call stays in flight and holds its place meanwhile.
   provider.intercept({ path: "/api/v1/chat/completions", method: "POST", body: raw => {
     const body = JSON.parse(String(raw));
@@ -218,9 +253,14 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
   }, { headers: { "content-type": "text/event-stream" } }).delay(6_000).persist();
   for (const stream of [false, true]) {
     provider.intercept({ path: "/api/v1/chat/completions", method: "POST", body: (body) => (JSON.parse(String(body)).stream === true) === stream }).reply(200, (options) => {
-      const body = JSON.parse(String(options.body));
+      const payload = String(options.body);
+      const body = JSON.parse(payload);
+      const offeredShell = payload.includes("TERMINAL_SHELL_PROBE")
+        ? body.tools?.find(tool => tool.function?.name === "runTerminalCommand")?.function?.description
+          ?.match(/\b(?:Windows )?PowerShell \d+(?:\.\d+){2,3}\b/)?.[0]
+        : undefined;
       // Record synthetic prompts over IPC, never headers, credentials or disk logs.
-      process.send({ type: "provider-call", stream: body.stream === true, messages: body.messages, toolCount: Array.isArray(body.tools) ? body.tools.length : 0 });
+      process.send({ type: "provider-call", stream: body.stream === true, messages: body.messages, offeredShell, toolCount: Array.isArray(body.tools) ? body.tools.length : 0 });
       if (body.tools?.some(tool => tool.type === "openrouter:web_search")) {
         return JSON.stringify({ id: "offline-gateway-search", choices: [{ message: { role: "assistant", content: "官方发布说明中的更新。", annotations: [{ type: "url_citation", url_citation: { title: "Offline official release", url: "https://example.invalid/official-release", content: "Official search evidence from the gateway." } }] }, finish_reason: "stop" }], usage: { prompt_tokens: 12, completion_tokens: 8, cost: 0.002, server_tool_use: { web_search_requests: 1 } } });
       }
@@ -317,16 +357,6 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         content = JSON.stringify({ verdicts: [{ id: 1, decision: allow ? "allow" : "ask", reason: allow ? "复制路径已明确。" : "请确认删除指定文件。" }] });
       }
       const base = { id: "offline-completion", model: body.model, usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } };
-      if (body.modalities?.includes("image")) {
-        const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8XcAAAAASUVORK5CYII=";
-        let image = png;
-        if (prompt.includes("OFFLINE_LARGE_IMAGE")) {
-          const bytes = Buffer.alloc(8 * 1024 * 1024 + 1);
-          Buffer.from(png, "base64").copy(bytes);
-          image = bytes.toString("base64");
-        }
-        return JSON.stringify({ ...base, usage: { ...base.usage, cost: 0.0123 }, choices: [{ index: 0, message: { role: "assistant", content: "", images: [{ type: "image_url", image_url: { url: `data:image/png;base64,${image}` } }] }, finish_reason: "stop" }] });
-      }
       if (body.stream) {
         const sinceRequest = body.messages.slice(body.messages.findLastIndex(message => message.role === "user") + 1);
         if (prompt.includes("OFFLINE_MEMORY_NOTE") && !sinceRequest.some(message => message.role === "tool")) {
@@ -531,6 +561,19 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           }
           content = "价格定义在 lib/price.ts，app.ts 第 2 行存在 TS2322。";
         }
+        if (prompt.includes("OFFLINE_WORKSPACE_QUEUE")) {
+          const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
+          const expectedHash = /EXPECTED_HASH=([0-9a-f]{16})/.exec(prompt)?.[1];
+          const results = sinceRequest.filter(message => message.role === "tool");
+          if (!results.length || (expectedHash && results.length === 1)) {
+            const input = { grantId, path: expectedHash ? "./queue.json" : "queue.json", expectedHash: results.length ? undefined : expectedHash };
+            const id = !expectedHash ? "queue-initial" : results.length ? "queue-fresh" : "queue-checked";
+            const call = { index: 0, id, type: "function", function: { name: "readProjectFile", arguments: JSON.stringify(input) } };
+            const delta = { role: "assistant", tool_calls: [call] };
+            return "data: " + JSON.stringify({ ...base, choices: [{ index: 0, delta, finish_reason: "tool_calls" }] }) + "\n\ndata: [DONE]\n\n";
+          }
+          content = "队列内容为 " + JSON.parse(results.at(-1).content).lines[0].text;
+        }
         if (prompt.includes("OFFLINE_PROJECT_BROWSE")) {
           if (body.tools?.some(tool => tool.function?.name === "runTerminalCommand")) throw new Error("The workspace file template offered a terminal command");
           const grantId = /GRANT_ID=([\w-]+)/.exec(prompt)?.[1];
@@ -627,6 +670,38 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           content = last?.status === "completed" && last.stdout?.trim() === "VERIFIED REG-63"
             ? "Verified REG-63 against the registration ledger." : "The registration could not be verified from the available results.";
         }
+        const pair = /OFFLINE_REPORT_PAIR (sa_[a-f0-9]+)/.exec(JSON.stringify(body.messages));
+        if (pair) {
+          const results = ["last-cue", "first-cue"].map(id => body.messages.find(message =>
+            message.role === "tool" && message.tool_call_id === id));
+          if (!results[1]) {
+            if (!body.tools?.some(tool => tool.function?.name === "analyzeReport")) throw new Error("Missing report calculator");
+            const input = { id: pair[1], operation: "select", records: "Cue ", where: ["live"], previous: ["Deck A", "cleared"],
+              extract: "C-[0-9]+", nth: results[0] ? 1 : -1, verify: results[0] ? "C-731" : "C-482" };
+            const call = { index: 0, id: results[0] ? "first-cue" : "last-cue", type: "function",
+              function: { name: "analyzeReport", arguments: JSON.stringify(input) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          content = results.map(row => JSON.parse(row!.content).answer).join("/");
+        }
+        const held = /OFFLINE_HELD_REPORT (sa_[a-f0-9]+)/.exec(JSON.stringify(body.messages));
+        if (held) {
+          const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === "report-count");
+          if (!receipt) {
+            const read = body.messages.some(message => message.role === "tool" && message.tool_call_id === "report-read");
+            const retry = body.messages.find(message => message.role === "tool" && message.tool_call_id === "rejected-scan");
+            const reject = read && !retry && JSON.stringify(body.messages).includes("OFFLINE_CORRECT_EXTRACT");
+            if (read && !body.tools?.some(tool => tool.function?.name === "analyzeReport")) throw new Error("Missing report calculator");
+            const input = read ? { id: held[1], operation: "distinct", records: "Heat ", where: ["finish"],
+              extract: reject ? "(?<= )X-[0-9]+" : "X-[0-9]+", ...(retry && { retryExtract: true }) }
+              : { id: held[1], search: "Heat " };
+            const call = { index: 0, id: reject ? "rejected-scan" : read ? "report-count" : "report-read", type: "function",
+              function: { name: read ? "analyzeReport" : "checkSubagents", arguments: JSON.stringify(input) } };
+            return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          }
+          const result = JSON.parse(receipt.content);
+          content = result.id === held[1] && result.notRunCount === 1 ? "已完赛人数 " + result.answer : "未取得核算结果";
+        }
         if (prompt.includes("OFFLINE_SUBAGENT") && !sinceRequest.some(message => message.role === "tool")) {
           if (!body.tools?.some(tool => tool.function?.name === "runSubagent")) throw new Error("runSubagent was not offered to the fixture model");
           const previousId = prompt.match(/OFFLINE_SUBAGENT_RESUME (sa_[a-f0-9]+)/)?.[1];
@@ -637,7 +712,7 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "subagent-call", type: "function", function: { name: "runSubagent", arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
         }
         if (prompt.includes("OFFLINE_SUBAGENT")) content = prompt.includes("OFFLINE_SUBAGENT_BG") ? "离线回答：已经交给后台子代理，报告回来后再告诉你。" : "离线回答：子代理已经交回报告。";
-        if (prompt.includes("[Automatic notice from RiA")) content = "离线回答：后台子代理的报告到了。";
+        if (!pair && prompt.includes("[Automatic notice from RiA")) content = "离线回答：后台子代理的报告到了。";
         // OFFLINE_DRAW_TEXT: a few words, a picture made in the same step, then more words once it is back.
         if (prompt.includes("OFFLINE_DRAW_TEXT") && !sinceRequest.some(message => message.role === "tool")) {
           const args = { prompt: "A slow picture of a lighthouse at dusk", operation: "create", aspectRatio: "1:1" };
@@ -698,7 +773,7 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           const expectedHash = createHash("sha256").update(oldText).digest("hex").slice(0, 16);
           const calls = edits.map((edit, index) => ({
             index, id: "profile-edit-" + index, type: "function",
-            function: { name: "editProjectFile", arguments: JSON.stringify({ grantId: folders[0]?.id, path: edit.path,
+            function: { name: "editProjectFile", arguments: JSON.stringify({ grantId: folders[0]?.grantId, path: edit.path,
               ...(edit.path === "src/theme.ts" ? { expectedHash, edits: [{ oldText, newText: edit.text }] } : { content: edit.text }) }) },
           }));
           return "data: " + JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: calls }, finish_reason: "tool_calls" }] }) + "\n\ndata: [DONE]\n\n";
@@ -723,7 +798,23 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
           if (interactive) command += process.platform === "win32"
             ? "; while ($null -ne ($line = [Console]::ReadLine())) { [Console]::WriteLine('received') }; [Console]::WriteLine('finished')"
             : "; while IFS= read -r line; do echo received; done; echo finished";
-          const args = { grantId: fileEditRequest || toolEditRequest ? folders[0]?.id : /GRANT_ID=([a-zA-Z0-9_-]+)/.exec(prompt)?.[1], command,
+          if (prompt.includes("TERMINAL_EXIT_FAILURE")) command = "exit 7";
+          if (prompt.includes("TERMINAL_SHELL_PROBE")) command = [
+            '$proof = "$PID|$($PSVersionTable.PSEdition)|$($PSVersionTable.PSVersion)|$PSHOME"',
+            "[IO.File]::AppendAllText('terminal-proof.txt', $proof + [Environment]::NewLine)",
+            "[Console]::WriteLine($proof)", "exit 7",
+          ].join("; ");
+          if (prompt.includes("TERMINAL_CHILD_PROBE")) command = [
+            "$child = Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 30') -PassThru",
+            "$launcher = Start-Process $env:ComSpec -ArgumentList '/d /c launch.cmd' -WindowStyle Hidden -PassThru",
+            "$launcher.WaitForExit()", "if ($launcher.ExitCode) { throw 'launcher failed' }",
+            "while (-not [IO.File]::Exists('worker.pid')) { Start-Sleep -Milliseconds 20 }",
+            "$worker = Get-Process -Id ([int][IO.File]::ReadAllText('worker.pid'))",
+            "if ($child.HasExited -or $worker.HasExited) { throw 'child exited early' }",
+            "[Console]::WriteLine(('{0} {1}' -f $child.Id, $worker.Id))", "Start-Sleep -Seconds 30",
+          ].join("; ");
+          const args = { grantId: fileEditRequest || toolEditRequest ? folders[0]?.grantId : /GRANT_ID=([a-zA-Z0-9_-]+)/.exec(prompt)?.[1], command,
+            ...(prompt.includes("TERMINAL_CHILD_TIMEOUT") ? { timeoutSeconds: 5 } : {}),
             ...(interactive ? { interactive: true } : {}), ...(prompt.includes("TERMINAL_BACKGROUND") ? { runInBackground: true } : {}) };
           const reasoning = prompt.includes("TERMINAL_REASONING_LARGE") ? `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", reasoning: "r".repeat(141_815) }, finish_reason: null }] })}\n\n` : "";
           return reasoning + `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: `terminal-fixture-call-${terminalResults}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
@@ -792,11 +883,4 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
       : /医疗|医院/u.test(text) ? [0, 1, 0] : [0, 0, 1];
     return { statusCode: 200, data: JSON.stringify({ object: "list", model: body.model, data: values.map((text: string, index: number) => ({ object: "embedding", index, embedding: vector(text) })), usage: { prompt_tokens: values.length, total_tokens: values.length } }), responseOptions: { headers: { "content-type": "application/json" } } };
   }).persist();
-  provider.intercept({ path: "/api/v1/videos", method: "POST" }).reply(200, options => {
-    const body = JSON.parse(String(options.body));
-    process.send({ type: "provider-call", stream: false, messages: [{ role: "user", content: body.prompt }] });
-    return JSON.stringify({ id: "offline-video", polling_url: "https://openrouter.ai/api/v1/videos/offline-video", status: "queued" });
-  }, { headers: { "content-type": "application/json" } }).persist();
-  provider.intercept({ path: "/api/v1/videos/offline-video", method: "GET" }).reply(200, { id: "offline-video", polling_url: "https://openrouter.ai/api/v1/videos/offline-video", status: "completed", unsigned_urls: ["https://media.example.invalid/offline.mp4"] }, { headers: { "content-type": "application/json" } }).persist();
-  agent.get("https://media.example.invalid").intercept({ path: "/offline.mp4", method: "GET" }).reply(200, Buffer.from([0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 0, 0, 105, 115, 111, 109]), { headers: { "content-type": "video/mp4" } }).persist();
 }

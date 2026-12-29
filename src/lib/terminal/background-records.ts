@@ -1,16 +1,16 @@
 import { z } from "zod";
 import { Prisma } from "@prisma/client";
 import { db } from "@/db";
-import { backgroundTerminalResultSchema, type BackgroundTerminalOutcome, type TerminalSessionView } from "./schema";
+import { backgroundTerminalResultSchema, terminalExcerptCharacters, terminalFileChangesSchema, type BackgroundTerminalOutcome, type TerminalSessionView } from "./schema";
 
 export { backgroundTerminalResultSchema } from "./schema";
 
 /** A completed background process can have a result even if nobody called check or stop. */
-export async function readBackgroundTerminalOutcomes(chatId: string, ids: string[]) {
+export async function readBackgroundTerminalOutcomes(chatId: string, ids: string[], scope?: { grantId: string; grantRevision: string }) {
   const outcomes = new Map<string, BackgroundTerminalOutcome>();
   if (!ids.length) return outcomes;
   const rows = await db.backgroundTerminalCommand.findMany({
-    where: { id: { in: ids }, run: { chatId }, result: { not: Prisma.DbNull } },
+    where: { id: { in: ids }, run: { chatId }, ...scope, result: { not: Prisma.DbNull } },
     select: { id: true, command: true, result: true },
   });
   for (const row of rows) {
@@ -35,12 +35,14 @@ export async function registerBackgroundCommand(runId: string, grantRevision: st
 
 export async function recordBackgroundCommandResult(command: TerminalSessionView) {
   if (command.status === "running" || !command.finishedAt) return;
-  const stdout = command.stdout.slice(-440);
-  const stderr = command.stderr.slice(-440);
+  const stdout = command.stdout.slice(-terminalExcerptCharacters);
+  const stderr = command.stderr.slice(-terminalExcerptCharacters);
+  const changes = terminalFileChangesSchema.safeParse(command.fileChanges).data;
   const result: z.infer<typeof backgroundTerminalResultSchema> = {
-    status: command.status, exitCode: command.exitCode, finishedAt: command.finishedAt, cwd: command.cwd,
+    status: command.status, exitCode: command.exitCode, finishedAt: command.finishedAt, cwd: command.cwd, shell: command.shell,
     stdout, stderr, outputOmitted: command.truncated || stdout !== command.stdout || stderr !== command.stderr,
     ...(command.log ? { log: command.log } : {}),
+    ...(changes ? { fileChanges: changes } : {}),
   };
   await db.backgroundTerminalCommand.updateMany({ where: { id: command.id, result: { equals: Prisma.DbNull } }, data: { result } });
 }

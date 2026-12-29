@@ -14,7 +14,7 @@ export const PROJECT_FILE_LIMITS = {
 
 const hashSchema = z.string().regex(/^[0-9a-f]{16}$/);
 export const projectGrantId = z.string().min(1).max(200).describe("ID of the conversation's granted workspace.");
-export const projectPath = z.string().min(1).max(2000).describe("Path relative to the workspace, or an absolute path inside it.");
+export const projectPath = z.string().min(1).max(2000).describe("Workspace-relative path (an initial ./ or .\\ is optional), or an absolute path inside the workspace. Do not use .. or an interior . segment.");
 
 const encodingField = z.enum(["utf-8", "utf-16le", "utf-16be", "gbk", "windows-1252", "shift_jis"]).optional()
   .describe("Explicit text encoding for ambiguous or legacy files. Repeat on edit. BOM must match.");

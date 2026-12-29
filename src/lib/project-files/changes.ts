@@ -21,6 +21,7 @@ export type ChangeOwner = {
 
 export type ProjectChangeResult<Scope extends object = { grantId: string; cwd: string }, File extends TerminalFileChange = TerminalFileChange> = Scope & {
   runId: string;
+  startedAt: string;
   status: "done" | "partial" | "cancelled";
   items: ProjectChangeItems;
   fileChanges: { complete: boolean; files: File[] };
@@ -34,9 +35,11 @@ export async function runProjectChanges<Scope extends object, File extends Termi
     throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.projectChange.snapshotRequired") });
   }
   const { runId } = owner;
+  // A snapshot finished before this point predates every write in the batch.
+  const startedAt = new Date().toISOString();
   const items: ProjectChangeItems = changes.map(({ path, action }) => ({ path, action, outcome: "not-run" }));
   const files: File[] = [];
-  const report = (status: ProjectChangeResult["status"]): ProjectChangeResult<Scope, File> => ({ ...scope, runId, status, items, fileChanges: {
+  const report = (status: ProjectChangeResult["status"]): ProjectChangeResult<Scope, File> => ({ ...scope, runId, startedAt, status, items, fileChanges: {
     complete: items.every(item => item.outcome !== "needs-check"), files,
   } });
   for (const [index, change] of changes.entries()) {

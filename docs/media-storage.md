@@ -2,7 +2,7 @@
 
 ## Storage layout
 
-New generated images, videos, and uploaded attachments are written to private file storage. SQLite holds asset metadata, generation recipes, source conversations, message references and generation-input references, not embedded image/video bytes. Generation recipes contain prompts and input identifiers, so database backups also contain that private content.
+RiA keeps generated images, historical videos and uploaded attachments in private file storage. SQLite holds asset metadata, generation recipes, source conversations, message references and generation-input references, not embedded image/video bytes. Generation recipes contain prompts and input identifiers, so database backups also contain that private content.
 
 - Local browser development: `.desktop-data/dev/media/` next to `app.db`.
 - Installed desktop: `%APPDATA%/RiA/data/media/`.
@@ -26,14 +26,14 @@ All media APIs require the local access credential. Desktop requests additionall
 | `GET /api/media` | Storage counts, actual managed-file bytes, and cleanup eligibility |
 | `GET /api/media/library` | Filtered, cursor-paginated metadata for stored images and videos |
 | `GET /api/media/:id/details` | Resource metadata, source conversations, references and stored generation parameters |
-| `POST /api/media/:id/regenerate` | Requires `{ "confirm": true }`; returns HTTP 201 with `{ modelId, modelProvider, asset }` for a new, independent result |
+| `POST /api/media/:id/regenerate` | Requires `{ "confirm": true }`; returns HTTP 201 with `{ modelId, modelProvider, asset }` for a new image. Historical videos return HTTP 409 |
 | `POST /api/media/cleanup` | Reclaims expired unreferenced assets and recognized orphan files |
 
 Responses carry no `Content-Length`: from Next.js 16.4.5 the framework removes `Content-Length`, `Content-Encoding` and `Transfer-Encoding` from route responses, so files are sent chunked. A file's size is in its metadata (`byteSize`) and, for a range, in `Content-Range`; a download in progress shows no total size. The same applies to backup and document downloads.
 
-`POST /api/image` also accepts an optional `aspectRatio` such as `"16:9"`, passed to the image model and kept in the recipe. `POST /api/image` and `/api/video` now return `{ modelId, modelProvider, asset }`, where `asset` has the same media reference fields as uploads. They no longer return `dataUrl` or a public `videoUrl`. Both accept a `model` reference (`{ providerId, modelId }`) and validate it against **My models** before calling the provider. Reference images must use uploaded `/api/media/:id` URLs, not remote URLs, file URLs, or data URLs. Update external clients to upload first.
+`POST /api/image` also accepts an optional `aspectRatio` such as `"16:9"`, passed to the image model and kept in the recipe. It returns `{ modelId, modelProvider, asset }` with the same media reference fields as uploads. An optional `model` reference (`{ providerId, modelId }`) is checked against **My models** before the call. Reference images must use uploaded `/api/media/:id` URLs, not remote URLs, file URLs, or data URLs. Update external clients to upload first.
 
-The chat UI passes the active `chatId` to record the generation source. External image and video clients may omit it. The server resolves private media locally before a model request. Current attachments and explicitly selected pictures can supply image bytes. Earlier image references cover uploads, chat tool results and image-mode answers. Reading a saved message returns its image references, and `readConversationHistory` with `imageIds` requests the corresponding pixels in the current conversation. Older documents can still supply extracted text. The request has a combined document-text limit of 100,000 characters, and oversized current documents produce an explicit error. [Pictures made in chat](media-library.md#pictures-made-in-chat)
+The chat UI passes the active `chatId` to record the generation source. External image clients may omit it. The server resolves private media locally before a model request. Current attachments and explicitly selected pictures can supply image bytes. Earlier image references cover uploads, chat tool results and image-mode answers. Reading a saved message returns its image references, and `readConversationHistory` with `imageIds` requests the corresponding pixels in the current conversation. Older documents can still supply extracted text. The request has a combined document-text limit of 100,000 characters, and oversized current documents produce an explicit error. [Pictures made in chat](media-library.md#pictures-made-in-chat)
 
 In chat, the assistant can also use a named local image that was read in the current conversation. RiA rechecks its version and access before generation. These local references and stored media share the four-image, 20 MiB limit. When a local reference is used, RiA saves the output without a replayable recipe. The upload and generation APIs still take stored media URLs.
 
@@ -45,16 +45,17 @@ Sending resolves each reference under the local workspace credential and parses 
 
 Chat attachment upload does **not** create knowledge documents, chunks, embeddings or memories. To add a file to the knowledge library, import it there explicitly. Document assets share existing message-reference protection, orphan cleanup and backup handling; they are downloaded from chat rather than listed in the image/video media library. Unsent, unreferenced uploads remain subject to the existing 24-hour cleanup grace period, so an abandoned draft may require reattachment after cleanup.
 
-Legacy `.doc`, encrypted documents and PDFs without searchable text are unsupported. Convert `.doc` to `.docx`; run OCR on scanned PDFs first. Image/video generation continues to accept images only. Switching generation mode while a document is attached requires removing the document or returning to chat before sending.
+Legacy `.doc`, encrypted documents and PDFs without searchable text are unsupported. Convert `.doc` to `.docx`; run OCR on scanned PDFs first. Image generation accepts only image references. Switching generation mode while a document is attached requires removing the document or returning to chat before sending.
 
 ## Limits and checks
 
 - Chat attachments: PNG, JPEG, WebP, GIF, PDF and Word (`.docx`); no SVG or legacy `.doc`. Generation reference inputs remain image-only.
 - A chat message accepts up to 6 attachments and 24 MiB combined. New uploads have an 8 MiB per-file limit. Reused generated images retain their asset references and have a 20 MiB per-file limit.
 - Historical materialization has its own allowance of 8 files and 32 MiB. Image selection deduplicates media IDs and gives current attachments priority. Encoded picture data has a 44 MiB combined planning ceiling and uses the model's context budget. The model receives an explicit receipt for images that could not fit or be read.
-- Image generation accepts up to 4 references and 20 MiB combined. Video generation accepts one reference image.
+- Image generation accepts up to 4 references and 20 MiB combined.
 - Multipart requests have a 25 MiB limit including framing. Generation and message-write JSON have a 2 MiB limit. Chat JSON permits complete terminal scripts, approvals and history, with attachment count and file-size checks.
-- Generated output: images up to 20 MiB, videos up to 100 MiB. Supported video containers are MP4/QuickTime with an `ftyp` header and WebM with an EBML header.
+- New images from OpenRouter must decode successfully and fit within 20 MiB and 25 million pixels across all frames.
+- Historical videos can be up to 100 MiB. Supported video containers are MP4/QuickTime with an `ftyp` header and WebM with an EBML header.
 - MIME types must match recognized file signatures. This is not a malware scan or complete media-decoder validation.
 - Document MIME types must agree with their filename extension and parse successfully. Missing or `application/octet-stream` hints are normalised by extension and checked against the bytes. The [document parser](document-knowledge.md#bounds-and-supported-content) accepts up to 1,000 PDF pages. Chat additionally limits the combined extracted text to 100,000 characters.
 - Size checks read the request stream incrementally; omitting or lying about `Content-Length` does not bypass the limit.

@@ -33,7 +33,7 @@ export async function checkImageEdit(input: GenerateImageInput, chatId?: string 
     }
   }
   catch { return "No picture was made. The references exceed the image input limits or can no longer be read. Ask the user to select a valid reference."; }
-  try { await (await import("@/lib/media/generation")).generationModels("image", true); }
+  try { await (await import("@/lib/media/generation")).imageGenerationModels(refs.length + local.length); }
   catch { return "No picture was made. Check that the selected image model or its fallback can accept reference images."; }
   return null;
 }
@@ -45,6 +45,14 @@ export async function bindImageEdit(input: GenerateImageInput, chatId?: string |
       skipped: "operationRequired",
       note: "No picture was made. Specify create for a new picture from text or edit with the selected reference IDs. Ask the user if the intended operation or references are unclear.",
     } };
+  }
+  if (input.operation === "create") {
+    try { await (await import("@/lib/media/generation")).imageGenerationModels(0); }
+    catch (error) {
+      if (error instanceof ApiError) return { error };
+      throw error;
+    }
+    return;
   }
   if (input.referenceImages?.length) input.referenceImages = [...new Set(input.referenceImages)];
   if (input.localImageReferences?.length) input.localImageReferences = [...new Set(input.localImageReferences)];

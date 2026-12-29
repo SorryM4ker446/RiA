@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { after, beforeEach, test, type TestContext } from "node:test";
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import type { UIMessage } from "ai";
 import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
+import { createTempDirectory } from "../helpers/temp-directory";
 import { localAccessCookie } from "../helpers/local-access";
 import { CHAT_MODEL_REF, seedTestModelPreferences } from "../helpers/model-library";
 import { languageModel, resetProviderState } from "../helpers/model-provider";
@@ -16,6 +18,7 @@ const chatRoute = await import("@/app/api/chat/route");
 const runRoute = await import("@/app/api/tools/run/route");
 const catalogRoute = await import("@/app/api/tools/route");
 const { createChat } = await import("@/lib/chat/store");
+const { compactionsSettled } = await import("@/lib/chat/compaction");
 const { resolveInvocation } = await import("@/lib/chat/invocation");
 const { saveAssistant } = await import("@/lib/assistants/store");
 const { assistantConfigSchema } = await import("@/lib/assistants/schema");
@@ -26,12 +29,13 @@ const { slashQuery, filterSlashItems } = await import("@/features/chat/slash-men
 
 beforeEach(async (t: TestContext) => {
   t.mock.method(console, "error", () => {}); t.mock.method(console, "info", () => {});
+  await compactionsSettled();
   resetProviderState(); globalThis.__riaRateLimitStore?.clear();
   process.env.APP_RUNTIME = "test"; process.env.OPENROUTER_API_KEY = "offline-fixture-placeholder";
   await db.chat.deleteMany({}); await db.scheduledJob.deleteMany({}); await db.pluginPackage.deleteMany({});
   await seedTestModelPreferences(db);
 });
-after(async () => { await db.$disconnect(); cleanup(); });
+after(async () => { await compactionsSettled(); await db.$disconnect(); cleanup(); });
 
 const usage = { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 10, text: 10, reasoning: 0 } };
 const post = (body: unknown) => chatRoute.POST(new NextRequest("http://localhost/api/chat", { method: "POST", headers: { cookie: localAccessCookie(), "content-type": "application/json" }, body: JSON.stringify(body) }));
@@ -76,6 +80,18 @@ test("an answer that skipped the chosen tool says so instead of implying it ran"
   assert.equal(calls.length, 1);
   const answer = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" } });
   assert.equal(decodePersistedAssistantToolMessage(answer.content)?.skippedTool, "searchKnowledge");
+});
+
+test("a skipped tool follows the reply's id and current language even when the original selection is missing or stale", async () => {
+  const { skippedToolName } = await import("@/features/chat/use-tools");
+  const previous = { invocation: searchChoice };
+  assert.equal(skippedToolName([], "searchKnowledge", previous, "en-US"), "Knowledge search");
+  assert.equal(skippedToolName([], "saveMemory", previous, "en-US"), "Save knowledge entry");
+  assert.equal(skippedToolName([], "searchKnowledge", undefined, "zh-CN"), "知识检索");
+  const extension = { invocation: { tool: { id: "extA", label: "知识检索" } } };
+  assert.equal(skippedToolName([], "extA", extension, "en-US"), "知识检索", "a removed extension keeps its own name");
+  assert.equal(skippedToolName([], "extB", extension, "en-US"), "extB");
+  assert.equal(skippedToolName([], undefined, previous, "en-US"), null);
 });
 
 test("a message with no choice offers every tool from the start", async t => {
@@ -192,4 +208,241 @@ test("a slash opens the menu only where a word could start", () => {
   assert.deepEqual(slashQuery("/搜 索", 2), { query: "搜", start: 0 }, "the caret decides, not the end of the text");
   const item = (label: string, description = "") => ({ key: label, group: "tools" as const, label, description, icon: () => null, run: () => {} });
   assert.deepEqual(filterSlashItems([item("转换文档", "把文件变成 Word"), item("Word 助手"), item("其他")], "word").map(row => row.label), ["Word 助手", "转换文档"]);
+});
+
+test("chat conversion honors the explicit label language only for the selected source and turn", async t => {
+  const { indexDocument } = await import("@/lib/documents/store");
+  const { documentDownload } = await import("@/lib/document-processor/schema");
+  const source = async (name: string) => (await indexDocument({
+    filename: name + ".md", format: "md", byteSize: 48, pages: [{ pageNumber: null, text: "# " + name + "\n\n![用户 Alt](chart.png)" }],
+  })).document;
+  const selected = await source("报表"), other = await source("附录");
+  const choice = { tool: { id: "convertDocument", label: "转换并导出文档" }, document: { id: selected.id, filename: selected.filename }, format: "html", targetLocale: "en-US" };
+  const cases = [
+    { id: selected.id, language: undefined, expected: "en-US", invocation: choice },
+    { id: selected.id, language: "zh-CN", expected: "en-US", invocation: choice },
+    { id: other.id, language: "zh-CN", expected: "zh-CN", invocation: choice },
+    { id: selected.id, language: "zh-CN", expected: "zh-CN", invocation: undefined },
+  ];
+  const calls = script(t, cases.flatMap(({ id, language }) => [
+    { tool: { name: "convertDocument", input: { documentId: id, format: "html", targetLocale: language } } },
+    { text: "Done." },
+  ]));
+  for (const [index, item] of cases.entries()) {
+    const chat = await createChat({ title: "Conversion " + index });
+    const response = await post({ chatId: chat.id, messages: [user("convert-" + index, "请处理这份文档", item.invocation)] });
+    assert.equal(response.status, 200);
+    await wireText(response);
+    if (item.invocation) assert.deepEqual(calls[index * 2].tools, ["convertDocument"]);
+    const answer = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" } });
+    const call = decodePersistedAssistantToolMessage(answer.content)?.tools[0];
+    assert.equal(call?.state, "output-available");
+    const download = documentDownload(call?.output);
+    assert.equal(download?.documentId, item.id);
+    assert.equal(download?.targetLocale, item.expected);
+    assert.ok(download?.downloadUrl.endsWith("&targetLocale=" + item.expected));
+    assert.equal((call?.input as { targetLocale?: string }).targetLocale, item.expected);
+  }
+});
+
+test("conversion settings follow attached documents without affecting other files or the hidden library picker", async () => {
+  const { selectedConversionSchema } = await import("@/lib/chat/invocation");
+  const first = crypto.randomUUID(), second = crypto.randomUUID(), image = crypto.randomUUID();
+  const message = {
+    text: "转换附件", notice: null,
+    files: [first, second, image].map(id => ({ url: "/api/media/" + id, mediaType: id === image ? "image/png" : "application/pdf" })),
+    invocation: { tool: { id: "convertDocument", label: "转换" }, document: { id: "library", filename: "report.md" }, targetLocale: "en-US" as const },
+  };
+  const schema = selectedConversionSchema(message)!;
+  for (const attachmentId of [first, second]) {
+    assert.equal(schema.parse({ attachmentId, format: "html" }).targetLocale, "en-US");
+  }
+  for (const attachmentId of [image, crypto.randomUUID()]) {
+    assert.equal(schema.parse({ attachmentId, format: "html", targetLocale: "zh-CN" }).targetLocale, "zh-CN");
+  }
+  assert.equal(schema.parse({ documentId: "library", format: "html" }).targetLocale, undefined);
+  assert.equal(selectedConversionSchema({ ...message, invocation: { ...message.invocation, targetLocale: undefined } }), undefined);
+});
+
+test("attaching a file hides the library choice for this submission without clearing the picker", async () => {
+  const { invocationOf, EMPTY_CHOICE } = await import("@/features/chat/use-tools");
+  const tools = await listPublicToolCatalog("chat");
+  const document = { id: "library", filename: "old-report.md" };
+  for (const id of ["convertDocument", "readDocument"]) {
+    const tool = tools.find(item => item.id === id)!;
+    const choice = { ...EMPTY_CHOICE, tool, document, targetLocale: "en-US" as const };
+    const attached = invocationOf(choice, 1)!;
+    assert.equal(attached.tool?.id, id);
+    assert.equal(attached.document, undefined);
+    if (id === "convertDocument") assert.equal(attached.targetLocale, "en-US");
+    assert.deepEqual(invocationOf(choice, 0)?.document, document);
+  }
+});
+
+test("a conversion retry follows only the failed attachments into its new conversation and respects later edits", async t => {
+  const { settleConversionDraft } = await import("@/features/chat/use-tools");
+  const { ConversationSession, DRAFT_CHAT } = await import("@/features/chat/conversation-session");
+  const { createChatTransport } = await import("@/features/chat/api-client");
+  const { DesktopChatStorage } = await import("../../electron/chat-storage");
+  const { root, remove } = createTempDirectory("ria-conversion-");
+  const storage = new DesktopChatStorage(join(root, "chat-storage.db"));
+  const browser = globalThis as { window?: unknown };
+  const previous = browser.window;
+  browser.window = { riaDesktop: { chatStorage: {
+    getItem: storage.getItem.bind(storage),
+    keys: storage.keys.bind(storage),
+    compareAndSet: storage.compareAndSet.bind(storage),
+    edit: storage.edit.bind(storage, 1),
+    flushEdits: storage.flushEdits.bind(storage, 1),
+  } } };
+  t.after(() => {
+    if (previous === undefined) delete browser.window; else browser.window = previous;
+    storage.close();
+    remove();
+  });
+  const open = (id: string) => {
+    const session = new ConversationSession(id, createChatTransport(null), { history: "ready" });
+    session.hydrate();
+    return session;
+  };
+  const file = (filename: string) => ({ type: "file" as const, filename, mediaType: "application/pdf", url: "/api/media/" + crypto.randomUUID() });
+  const done = file("one.pdf"), failed = file("two.pdf");
+  const draft = { text: "", attachments: [done, failed] };
+  const source = open(DRAFT_CHAT), target = open("first-conversion");
+  source.setDraft(draft);
+  assert.equal(settleConversionDraft(source, target, draft, [done], true), target.getSnapshot().draft);
+  assert.equal(source.hasDraft, false);
+  assert.equal(open(DRAFT_CHAT).hasDraft, false);
+  assert.deepEqual(open(target.id).getSnapshot().draft.attachments, [failed]);
+  assert.equal(settleConversionDraft(target, target, target.getSnapshot().draft, [failed], false), undefined);
+  assert.equal(target.hasDraft, false);
+
+  source.setDraft(draft);
+  target.setDraft({ text: "Next question", attachments: [] });
+  assert.equal(settleConversionDraft(source, target, draft, [done], true), undefined);
+  assert.equal(target.getSnapshot().draft.text, "Next question");
+  assert.deepEqual(source.getSnapshot().draft.attachments, [failed]);
+  const existing = open("existing-conversion");
+  existing.setDraft(draft);
+  assert.equal(settleConversionDraft(existing, existing, draft, [done], true), existing.getSnapshot().draft);
+  assert.deepEqual(existing.getSnapshot().draft.attachments, [failed]);
+  const again = { ...done };
+  existing.setDraft({ text: "Later", attachments: [done, failed, again] });
+  assert.equal(settleConversionDraft(existing, existing, draft, [done], true), undefined);
+  assert.deepEqual(existing.getSnapshot().draft, { text: "Later", attachments: [failed, again] });
+  const library = open("library-conversion");
+  const empty = open("empty");
+  assert.equal(settleConversionDraft(empty, library, empty.getSnapshot().draft, [], true), undefined, "unrelated conversations cannot take the retry");
+  const next = open("another-conversion");
+  assert.equal(settleConversionDraft(source, next, source.getSnapshot().draft, [], true), next.getSnapshot().draft);
+  assert.deepEqual(next.getSnapshot().draft.attachments, [failed]);
+  assert.equal(settleConversionDraft(source, library, source.getSnapshot().draft, [], true), library.getSnapshot().draft, "a library conversion can retry without attachments");
+});
+
+for (const scenario of ["first", "same-chat", "first with matching retry files"] as const) {
+  test(`a browser conversion preserves a draft another tab wrote while files were converting (${scenario})`, async t => {
+    const { settleConversionDraft } = await import("@/features/chat/use-tools");
+    const { ConversationSession, DRAFT_CHAT } = await import("@/features/chat/conversation-session");
+    const { createChatTransport } = await import("@/features/chat/api-client");
+    const records = new Map<string, string>();
+    const browser = globalThis as { window?: unknown };
+    const previous = browser.window;
+    browser.window = { localStorage: {
+      get length() { return records.size; },
+      key: (index: number) => [...records.keys()][index] ?? null,
+      getItem: (key: string) => records.get(key) ?? null,
+      setItem: (key: string, value: string) => { records.set(key, value); },
+      removeItem: (key: string) => { records.delete(key); },
+    } };
+    t.after(() => { if (previous === undefined) delete browser.window; else browser.window = previous; });
+    const open = (id: string) => {
+      const session = new ConversationSession(id, createChatTransport(null), { history: "ready" });
+      session.hydrate();
+      return session;
+    };
+    const file = (filename: string) => ({ type: "file" as const, filename, mediaType: "application/pdf", url: "/api/media/" + crypto.randomUUID() });
+    const done = file("converted.pdf"), failed = file("retry.pdf");
+    const submitted = { text: "", attachments: [done, failed] };
+    const first = scenario !== "same-chat";
+    const source = open(first ? DRAFT_CHAT : "existing-conversion");
+    const target = first ? open("first-conversion") : source;
+    source.setDraft(submitted);
+    const operation = await source.beginDirect("conversion", async () => target);
+    try {
+      const other = open(source.id);
+      // Removing the converted file can leave exactly the same files as the
+      // retry. The other tab still owns that edit in the original composer.
+      const newer = scenario === "first with matching retry files"
+        ? { text: "", attachments: other.getSnapshot().draft.attachments.slice(1) }
+        : { text: "Next question", attachments: [file("other.pdf")] };
+      other.setDraft(newer);
+      const before = open(source.id).getSnapshot().draft;
+      assert.equal(before.text, newer.text);
+      assert.deepEqual(before.attachments, newer.attachments);
+      const retry = settleConversionDraft(source, target, submitted, [done], true);
+      const reopened = open(source.id).getSnapshot();
+      assert.equal(reopened.draft.text, newer.text);
+      assert.deepEqual(reopened.draft.attachments, newer.attachments);
+      assert.deepEqual(source.getSnapshot().draft.attachments, [failed]);
+      assert.equal(source.getSnapshot().draft.text, "");
+      if (first) {
+        assert.equal(retry, undefined);
+        assert.equal(target.hasDraft, false);
+        const destination = open(target.id);
+        assert.equal(destination.hasDraft, false);
+        assert.deepEqual(destination.getSnapshot().queue, []);
+      }
+    } finally { operation.finish(); }
+    if (scenario === "first with matching retry files") {
+      // Leaving the new-chat composer after the conversion uses the normal
+      // automatic transfer, which must respect the same source ownership.
+      const next = open("next-conversation");
+      if (source.leaveComposer()) assert.equal(source.moveDraftTo(next), false);
+      assert.deepEqual(open(source.id).getSnapshot().draft.attachments, [failed]);
+      assert.equal(open(next.id).hasDraft, false);
+    }
+  });
+}
+
+test("chat and saved regeneration ignore a hidden library selection when the message has a document attachment", async t => {
+  const { createMediaAsset } = await import("@/lib/media/storage");
+  const { wordDocument } = await import("../helpers/document-fixtures");
+  const { DOCUMENT_ATTACHMENT_TYPES } = await import("@/lib/media/limits");
+  const { encodePersistedUserMessage } = await import("@/lib/ai/ui-message");
+  const { documentDownload } = await import("@/lib/document-processor/schema");
+  const asset = await createMediaAsset({ bytes: await wordDocument("Attached copy"), mediaType: DOCUMENT_ATTACHMENT_TYPES[1], kind: "attachment", description: "new.docx" });
+  const file = { url: "/api/media/" + asset.id, mediaType: asset.mediaType, filename: "new.docx" };
+  const hidden = { id: "hidden-library", filename: "obsolete.md" };
+  const convert = { tool: { id: "convertDocument", label: "转换" }, format: "html" as const, targetLocale: "en-US" as const, document: hidden };
+  const read = { tool: { id: "readDocument", label: "读取" }, document: hidden };
+  const calls = script(t, [
+    { text: "Read." },
+    { tool: { name: "convertDocument", input: { attachmentId: asset.id, format: "html", targetLocale: "zh-CN" } } },
+    { text: "Converted." },
+  ]);
+  const chat = await createChat({ title: "Read attachment" });
+  const request = user("read", "Open this", read);
+  request.parts.push({ type: "file", ...file });
+  await wireText(await post({ chatId: chat.id, messages: [request] }));
+  assert.ok(calls[0].tools.length > 1, "the attachment is already in context and does not force a library read");
+  const saved = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "user" } });
+  assert.deepEqual(decodePersistedUserMessage(saved.content)?.invocation, { tool: read.tool });
+
+  // An older client saved both sources even though only the attachment was visible.
+  const prior = await createChat({ title: "Regenerate conversion" });
+  const content = encodePersistedUserMessage({ type: "user-message", text: "Convert this", files: [file], invocation: convert });
+  await db.message.create({ data: { chatId: prior.id, role: "user", clientMessageId: "prior", content } });
+  assert.equal(decodePersistedUserMessage(content)?.invocation?.document, undefined);
+  const replay = await post({ chatId: prior.id, storedHistory: true, trigger: "regenerate-message", messages: [user("prior", "Convert this")] });
+  assert.equal(replay.status, 200);
+  await wireText(replay);
+  assert.deepEqual(calls[1].tools, ["convertDocument"]);
+  for (const call of calls.slice(0, 2)) {
+    assert.ok(call.prompt.includes(asset.id));
+    assert.doesNotMatch(call.prompt, /hidden-library|obsolete\.md/);
+  }
+  const answer = await db.message.findFirstOrThrow({ where: { chatId: prior.id, role: "assistant" } });
+  const download = documentDownload(decodePersistedAssistantToolMessage(answer.content)?.tools[0].output);
+  assert.equal(download?.attachmentId, asset.id);
+  assert.equal(download?.targetLocale, "en-US");
 });

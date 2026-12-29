@@ -10,7 +10,7 @@ import type { ModelRef } from "@/lib/models/preferences-schema";
 import { createTestDatabase } from "../helpers/database";
 import { skipRetryWaits } from "../helpers/retry-waits";
 import { localAccessCookie } from "../helpers/local-access";
-import { CHAT_MODEL_REF, IMAGE_MODEL_REF, VIDEO_MODEL_REF, seedTestModelPreferences } from "../helpers/model-library";
+import { CHAT_MODEL_REF, IMAGE_MODEL_REF, seedTestModelPreferences } from "../helpers/model-library";
 const cleanup=createTestDatabase(); process.env.RIA_TEST_PROVIDER="1";
 const {db}=await import("@/db");
 const {getModelPreferences,saveModelPreferences,removeModel,withModelLease}=await import("@/lib/models/preferences");
@@ -252,7 +252,7 @@ test("only selecting a new embedding model starts indexing, including when a set
   await payload(await patchPreferences(preferenceChanges(base, { backupMaxCount: 5 })));
   await documentIndexingSettled();
   const current = await getModelPreferences();
-  await payload(await models.PUT(req("/api/models", "PUT", { ...current, defaultMode: "video" })));
+  await payload(await models.PUT(req("/api/models", "PUT", { ...current, defaultMode: "image" })));
   await documentIndexingSettled();
   assert.equal((await staleEmbeddingSummary()).stale, 1);
   assert.equal(providerState.embeddingCalls.length, 1);
@@ -281,7 +281,7 @@ test("a preference edit during a legacy upgrade preserves the migrated candidate
     return snapshot;
   }) as typeof read;
   const data = await getModelPreferences();
-  assert.equal(data.version, 3);
+  assert.equal(data.version, 4);
   assert.equal(data.chat.model, null);
   assert.deepEqual(data.legacyCandidates[0], { mode: "chat", ref: ref("old/chat") });
   assert.equal(data.backupRetentionDays, 42);
@@ -326,8 +326,8 @@ test("new installations start empty and old saved model IDs migrate only as cand
   const old={version:1,defaultMode:"chat",chat:{modelId:"old/chat",fallbackId:"old/fallback"},image:{modelId:"old/image",fallbackId:null},video:{modelId:"old/video",fallbackId:null},rates:{},backupRetentionDays:30,backupMaxCount:10};
   const upgraded=upgradeModelPreferences(old,"old/embed");
   assert.equal(upgraded.chat.model,null);assert.equal(upgraded.chat.fallback,null);assert.equal(upgraded.embedding,null);
-  assert.deepEqual(upgraded.legacyCandidates.map(candidate=>candidate.ref),[ref("old/chat"),ref("old/fallback"),ref("old/image"),ref("old/video"),ref("old/embed")]);
-  assert.deepEqual(upgraded.legacyCandidates.map(candidate=>candidate.mode),["chat","chat","image","video","embedding"]);
+  assert.deepEqual(upgraded.legacyCandidates.map(candidate=>candidate.ref),[ref("old/chat"),ref("old/fallback"),ref("old/image"),ref("old/embed")]);
+  assert.deepEqual(upgraded.legacyCandidates.map(candidate=>candidate.mode),["chat","chat","image","embedding"]);
   assert.equal(upgraded.embedding,null);
 });
 test("the library era upgrades to provider-qualified references instead of losing them",()=>{
@@ -337,7 +337,7 @@ test("the library era upgrades to provider-qualified references instead of losin
   const v2={version:2,defaultMode:"chat",chat:{modelId:"anthropic/claude-opus-4.6",fallbackId:null},image:{modelId:null,fallbackId:null},video:{modelId:null,fallbackId:null},embeddingModelId:"anthropic/claude-opus-4.6",library,
     rates:{"anthropic/claude-opus-4.6":{inputPerMillion:3,outputPerMillion:15,perRequest:null}},backupRetentionDays:30,backupMaxCount:10};
   const upgraded=upgradeModelPreferences(v2);
-  assert.equal(upgraded.version,3);
+  assert.equal(upgraded.version,4);
   assert.deepEqual(upgraded.chat,{model:ref("anthropic/claude-opus-4.6"),fallback:null});
   assert.deepEqual(upgraded.image,{model:null,fallback:null});
   assert.deepEqual(upgraded.embedding,ref("anthropic/claude-opus-4.6"));
@@ -356,23 +356,41 @@ test("a stored version 1 or 2 workspace upgrades in place on read",async()=>{
   for(const [settings,expected] of [
     // Version 1 predates the library, so the id cannot become an active
     // selection; it is preserved as a migration candidate.
-    [{version:1,defaultMode:"chat",chat:{modelId:CHAT_MODEL_REF.modelId,fallbackId:null},image:{modelId:"old/image",fallbackId:null},video:{modelId:"old/video",fallbackId:null},rates:{},backupRetentionDays:30,backupMaxCount:10},{model:null,candidates:["anthropic/claude-opus-4.6","old/image","old/video"].map(ref)}],
+    [{version:1,defaultMode:"chat",chat:{modelId:CHAT_MODEL_REF.modelId,fallbackId:null},image:{modelId:"old/image",fallbackId:null},video:{modelId:"old/video",fallbackId:null},rates:{},backupRetentionDays:30,backupMaxCount:10},{model:null,candidates:["anthropic/claude-opus-4.6","old/image"].map(ref)}],
     // Version 2 is a relabelling of a workspace that already had the model
     // added, so the selection stays active.
     [{version:2,defaultMode:"chat",chat:{modelId:CHAT_MODEL_REF.modelId,fallbackId:null},image:{modelId:null,fallbackId:null},video:{modelId:null,fallbackId:null},embeddingModelId:null,library:[libraryEntry],rates:{},backupRetentionDays:30,backupMaxCount:10},{model:CHAT_MODEL_REF,candidates:[]}],
   ]) {
     await db.workspacePreference.upsert({where:{id:"local"},create:{id:"local",settings},update:{settings}});
     const read=await getModelPreferences();
-    assert.equal(read.version,3);
+    assert.equal(read.version,4);
     assert.deepEqual(read.chat.model,expected.model);
     assert.deepEqual(read.legacyCandidates.map(candidate=>candidate.ref),expected.candidates);
-    // The upgrade is persisted, so the next read is an ordinary version 3 read. A setting left unset is not written.
+    // The upgrade is persisted, so the next read is an ordinary version 4 read. A setting left unset is not written.
     const {auxiliary:unset,callLimits:{imageRequestsPerMinute,...callLimits},...written}=read;
     assert.equal(unset,null);
     assert.equal(imageRequestsPerMinute,12);
     assert.deepEqual((await db.workspacePreference.findUnique({where:{id:"local"}})).settings,{...written,callLimits});
   }
 });
+test("model settings endpoints reject retired selections without rewriting the workspace", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected request"); });
+  const current = await getModelPreferences();
+  const movie = ref("old/movie");
+  const legacy = {
+    ...current, version: 3, defaultMode: "video", video: { model: movie, fallback: null },
+    library: [...current.library, { ...current.library[0], ...movie, modes: ["video"] }],
+  };
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings: legacy } });
+  assert.deepEqual((await payload(await models.GET(req("/api/models")))).data, current);
+  await payload(await models.PUT(req("/api/models", "PUT", legacy)), 400);
+  await payload(await models.PUT(req("/api/models", "PUT", { ...current, defaultMode: "video" })), 400);
+  await payload(await patchPreferences([{ path: ["video", "model"], before: null, after: movie }]), 400);
+  await payload(await patchPreferences([{ path: ["defaultMode"], before: "chat", after: "video" }]), 400);
+  assert.deepEqual(await getModelPreferences(), current);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
 test("model removal waits for an active provider lease",async()=>{
   const settings=await getModelPreferences();
   let enteredResolve;const entered=new Promise(resolve=>{enteredResolve=resolve;});
@@ -424,7 +442,6 @@ test("removing a model clears only the references that named it",async()=>{
   // scoped to the one provider and model that was removed.
   assert.deepEqual(removed.chat.model,CHAT_MODEL_REF);
   assert.deepEqual(removed.image.model,IMAGE_MODEL_REF);
-  assert.deepEqual(removed.video.model,VIDEO_MODEL_REF);
   assert.deepEqual(removed.image.fallback,{providerId:other.providerId,modelId:other.modelId});
   // The lease key is provider and model together, so the other provider's entry
   // with the same name would be a different entry entirely and is not touched.
@@ -737,7 +754,7 @@ test("library availability separates unconfigured, unchecked, unreachable and de
   // A read that succeeded carries a timestamp; one that never ran does not.
   const read=(mode,models,{failure=null,fetchedAt=at}:{failure?:CatalogFailureReason|null;fetchedAt?:string|null}={}):CatalogState=>({providerId:"openrouter",mode,models,fetchedAt,stale:false,source:failure?"empty":"live",error:failure?"unreadable":null,failure,skipped:0});
   const neverRead=mode=>read(mode,[],{fetchedAt:null});
-  const catalogs=chat=>Object.fromEntries(["chat","image","video","embedding"].map(mode=>[mode,chat(mode)]));
+  const catalogs=chat=>Object.fromEntries(["chat","image","embedding"].map(mode=>[mode,chat(mode)]));
   await db.modelCatalogSnapshot.upsert({where:{providerId_mode:{providerId:"openrouter",mode:"chat"}},create:{providerId:"openrouter",mode:"chat",fetchedAt:new Date(),models:[row]},update:{fetchedAt:new Date(),models:[row]}});
   const current=await addCatalogModel("acme/present",["chat"]).then(()=>getModelPreferences());
   const key="openrouter:acme/present";
@@ -806,14 +823,235 @@ test("reindexing without a configured embedding model does nothing and calls no 
   assert.deepEqual((await db.memory.findMany({where:{}})).map(row=>row.embeddingModelId),[null,null]);
 });
 
+test("saved image models respect reference ranges and supported output formats across catalog refreshes", async t => {
+  const { addModel } = await import("@/lib/models/preferences");
+  const { getCatalog, readCachedCatalog } = await import("@/lib/models/catalog");
+  const { imageGenerationModels, generateStoredImage } = await import("@/lib/media/generation");
+  const image = ref("acme/paint"), edit = ref("acme/editor"), vector = ref("acme/vector");
+  const settings = await getModelPreferences();
+  await saveModelPreferences({ ...settings, image: { model: null, fallback: null } });
+  let restricted = true;
+  t.mock.method(globalThis, "fetch", async input => {
+    if (String(input).endsWith("/endpoints")) return Response.json({ endpoints: [
+      { supported_parameters: { input_references: { min: 0, max: 5 } } },
+    ] });
+    return Response.json({ data: [
+      { id: image.modelId, supported_parameters: { output_format: { values: ["png", "svg"] } } },
+      { id: edit.modelId, supported_parameters: { input_references: { min: restricted ? 1 : 0, max: restricted ? 1 : 3 } } },
+      { id: vector.modelId, supported_parameters: { output_format: { values: ["svg"] } } },
+    ] });
+  });
+  const live = await getCatalog("openrouter", "image", true);
+  assert.equal(live.source, "live");
+  assert.deepEqual((await readCachedCatalog("openrouter", "image")).models.map(item => item.imageConstraints),
+    [{ outputSupported: true }, { minReferences: 1, maxReferences: 1 }, { outputSupported: false }]);
+  await assert.rejects(addModel(vector), { code: "VALIDATION_ERROR" });
+  assert.deepEqual((await addModel(edit)).defaulted, []);
+  assert.equal((await getModelPreferences()).image.model, null);
+  assert.deepEqual((await addModel(image)).defaulted, ["image"]);
+  await assert.rejects(generateStoredImage({ model: edit, prompt: "draw" }, new AbortController().signal), { code: "VALIDATION_ERROR" });
+  await assert.rejects(imageGenerationModels(2, edit), { code: "VALIDATION_ERROR" });
+  assert.equal(await db.modelRequest.count({ where: { mode: "image" } }), 0);
+  assert.deepEqual((await imageGenerationModels(1, edit)).candidates, [edit]);
+  await saveModelPreferences({ ...await getModelPreferences(), image: { model: edit, fallback: image } });
+  assert.deepEqual((await imageGenerationModels(0)).candidates, [image]);
+  assert.deepEqual((await imageGenerationModels(2)).candidates, [image]);
+  await assert.rejects(imageGenerationModels(0, edit, false), { code: "VALIDATION_ERROR" });
+  restricted = false;
+  assert.equal((await getCatalog("openrouter", "image", true)).libraryChanged, true);
+  assert.deepEqual((await imageGenerationModels(2)).candidates, [edit, image]);
+  assert.deepEqual((await imageGenerationModels(0, edit, false)).candidates, [edit]);
+  assert.deepEqual((await getModelPreferences()).image, { model: edit, fallback: image });
+});
+
+test("adding an editor requires a feasible reference count and a verified endpoint", async t => {
+  const { addModel } = await import("@/lib/models/preferences");
+  const { MEDIA_LIMITS } = await import("@/lib/media/limits");
+  const editor = ref("acme/limited-editor");
+  const before = await getModelPreferences();
+  let probes = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    probes++;
+    return Response.json({ endpoints: [{ supported_parameters: { input_references: { max: 0 } } }] });
+  });
+  for (const [minReferences, maxReferences] of [[MEDIA_LIMITS.referenceCount + 1, 10], [2, 1], [1, 1]]) {
+    await storeSnapshot("image", [{ ...catalogRow(editor.modelId, ["image"]), imageConstraints: { minReferences, maxReferences } }]);
+    await assert.rejects(addModel(editor), { code: "VALIDATION_ERROR" });
+    assert.deepEqual(await getModelPreferences(), before);
+  }
+  assert.equal(probes, 1, "an impossible reference count never starts an endpoint check");
+});
+
+test("chat reclassification and image refresh keep the same limits in either order", async t => {
+  const { getCatalog } = await import("@/lib/models/catalog");
+  const { imageGenerationModels } = await import("@/lib/media/generation");
+  const chat = CHAT_MODEL_REF;
+  const limits = { minReferences: 1, maxReferences: 2, outputSupported: false };
+  t.mock.method(globalThis, "fetch", async input => {
+    if (String(input).endsWith("/endpoints")) return Response.json({ endpoints: [] });
+    return Response.json({ data: [{ id: chat.modelId, output_modalities: ["image"], supported_parameters: {
+      input_references: { min: 1, max: 2 }, output_format: { values: ["svg"] },
+    } }] });
+  });
+  for (const order of [["chat", "image"], ["image", "chat"]] as const) {
+    await db.modelCatalogSnapshot.deleteMany({});
+    await seedTestModelPreferences(db);
+    for (const mode of order) assert.equal((await getCatalog("openrouter", mode, true)).source, "live");
+    const item = (await getModelPreferences()).library.find(item => item.modelId === chat.modelId);
+    assert.deepEqual(item?.modes, ["image"]);
+    assert.deepEqual(item?.imageConstraints, limits);
+    await assert.rejects(imageGenerationModels(0, chat, false), { code: "VALIDATION_ERROR" });
+  }
+});
+
+test("a price-only image cache refreshes once before choosing a default", async t => {
+  const { getCatalog } = await import("@/lib/models/catalog");
+  const { addModel } = await import("@/lib/models/preferences");
+  const editor = ref("acme/editor");
+  await saveModelPreferences({ ...await getModelPreferences(), image: { model: null, fallback: null } });
+  await storeSnapshot("image", [{ ...catalogRow(editor.modelId, ["image"]), priceInfo: { rates: [], updatedAt: null, error: false } }]);
+  t.mock.method(globalThis, "fetch", async input => String(input).endsWith("/endpoints")
+    ? Response.json({ endpoints: [{ supported_parameters: { input_references: { min: 1, max: 1 } } }] })
+    : Response.json({ data: [{ id: editor.modelId, supported_parameters: { input_references: { min: 1, max: 1 } } }] }));
+  assert.equal((await getCatalog("openrouter", "image")).source, "live");
+  assert.equal((await getCatalog("openrouter", "image")).source, "cache");
+  assert.deepEqual((await addModel(editor)).defaulted, []);
+});
+
+test("image editing support cannot grant chat vision or replace chat limits and reasoning", async t => {
+  const { addModel } = await import("@/lib/models/preferences");
+  const { imageGenerationModels } = await import("@/lib/media/generation");
+  const id = "acme/separate-endpoints";
+  const reasoning = { mandatory: true, efforts: ["high"] };
+  await storeSnapshot("chat", [{ ...catalogRow(id, ["chat"]), outputs: ["text"], supportsTools: true,
+    contextLength: 32_768, maxOutputTokens: 4_096, reasoning }]);
+  await db.modelCatalogSnapshot.updateMany({ where: { mode: "chat" }, data: { fetchedAt: new Date(0) } });
+  await storeSnapshot("image", [{ ...catalogRow(id, ["image"]), outputs: ["image"], supportsImageInput: true }]);
+  t.mock.method(getModelProvider("openrouter"), "probeImageInput", async () => true);
+  const { data } = await addModel(ref(id));
+  assert.deepEqual([...data.modes].sort(), ["chat", "image"]);
+  assert.equal(data.endpointImageInput, true);
+  assert.deepEqual((await imageGenerationModels(1, ref(id))).candidates, [ref(id)]);
+  assert.equal(data.supportsImageInput, false);
+  assert.equal(data.supportsTools, true);
+  assert.equal(data.contextLength, 32_768);
+  assert.equal(data.maxOutputTokens, 4_096);
+  assert.deepEqual(data.reasoning, reasoning);
+  const model = new MockLanguageModelV3();
+  const observed = observeLanguageModel(model, ref(id), () => model);
+  await assert.rejects(async () => observed.doStream({ prompt: [{ role: "user", content: [
+    { type: "file", mediaType: "image/png", data: testPng },
+  ] }] }), { code: "VALIDATION_ERROR" });
+  assert.equal(model.doStreamCalls.length, 0);
+  assert.equal(await db.modelRequest.count(), 0);
+});
+
+test("adding an image model cannot undo a chat catalog correction made during its endpoint check", async t => {
+  const { getCatalog } = await import("@/lib/models/catalog");
+  const { addModel } = await import("@/lib/models/preferences");
+  const id = "acme/mixed";
+  await storeSnapshot("chat", [{ ...catalogRow(id, ["chat"]), outputs: ["text"] }]);
+  await storeSnapshot("image", [catalogRow(id, ["image"])]);
+  t.mock.method(globalThis, "fetch", async input => {
+    assert.match(String(input), /models\?output_modalities=text$/);
+    return Response.json({ data: [{ id, architecture: { output_modalities: ["text", "image", "video"] } }] });
+  });
+  const probe = t.mock.method(getModelProvider("openrouter"), "probeImageInput", async () => {
+    const fresh = await getCatalog("openrouter", "chat", true);
+    assert.equal(fresh.source, "live");
+    assert.deepEqual(fresh.models, []);
+    return true;
+  });
+  const added = await addModel(ref(id));
+  assert.equal(probe.mock.callCount(), 1);
+  assert.deepEqual(added.data.modes, ["image"]);
+  assert.equal(added.data.endpointImageInput, true);
+  await assert.rejects(preferredModel("chat", ref(id)), { code: "CONFIGURATION_ERROR" });
+});
+
+test("old media snapshots cannot advertise or re-add video generators during an offline refresh", async t => {
+  const { getCatalog, readCachedCatalogs } = await import("@/lib/models/catalog");
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response("offline", { status: 503 }));
+  await storeSnapshot("video", [
+    catalogRow("acme/legacy", ["video"]),
+    catalogRow("acme/video-only", ["video"]),
+    catalogRow("acme/text-only", ["video"]),
+  ]);
+  await storeSnapshot("chat", [
+    catalogRow("acme/legacy", ["chat"]),
+    { ...catalogRow("acme/camera", ["chat"]), outputs: ["text", "video"] },
+    { ...catalogRow("acme/text-first", ["chat"]), outputs: ["text"] },
+    { ...catalogRow("acme/text-first", ["chat"]), outputs: ["video"] },
+    { ...catalogRow("acme/video-first", ["chat"]), outputs: ["text", "VIDEO"] },
+    { ...catalogRow("acme/video-first", ["chat"]), outputs: ["text"] },
+    { ...catalogRow("acme/text-only", ["chat"]), outputs: ["text"] },
+  ]);
+  await storeSnapshot("image", [
+    { ...catalogRow("acme/mixed", ["image", "video"]), outputs: ["image", "video"] },
+    { ...catalogRow("acme/video-only", ["image"]), outputs: ["video"] },
+    { ...catalogRow("acme/text-in-image", ["image"]), outputs: ["text"] },
+  ]);
+  await storeSnapshot("embedding", [
+    { ...catalogRow("acme/text-in-embedding", ["embedding"]), outputs: ["text"] },
+    { ...catalogRow("acme/vector", ["embedding"]), outputs: ["embeddings", "video"] },
+  ]);
+  const cached = (await readCachedCatalogs()).openrouter;
+  assert.ok(!("video" in cached));
+  assert.deepEqual(cached.chat.models.map(model => model.modelId), ["acme/text-only"]);
+  assert.deepEqual(cached.image.models.map(model => [model.modelId, model.modes]), [["acme/mixed", ["image"]]]);
+  assert.deepEqual(cached.embedding.models.map(model => model.modelId), ["acme/vector"]);
+  for (const id of ["acme/legacy", "acme/camera", "acme/video-only", "acme/text-first", "acme/video-first", "acme/text-in-image", "acme/text-in-embedding"]) {
+    await payload(await libraryRoute.POST(req("/api/models/library", "POST", { action: "add", model: ref(id) })), 404);
+  }
+  const allowed = await payload(await libraryRoute.POST(req("/api/models/library", "POST", { action: "add", model: ref("acme/text-only") })));
+  assert.deepEqual(allowed.data.modes, ["chat"]);
+  assert.equal(fetch.mock.callCount(), 0);
+  const stale = await getCatalog("openrouter", "chat", true);
+  assert.equal(stale.source, "cache");
+  assert.equal(stale.failure, "http");
+  assert.deepEqual(stale.models, cached.chat.models);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.match(String(fetch.mock.calls[0].arguments[0]), /models\?output_modalities=text$/);
+});
+
+test("a conflicting video output in the same chat response overrides text in either order", async t => {
+  const { getCatalog, readCachedCatalog } = await import("@/lib/models/catalog");
+  const { addModel } = await import("@/lib/models/preferences");
+  let data: unknown[] = [];
+  t.mock.method(globalThis, "fetch", async () => Response.json({ data }));
+  for (const providerId of ["openrouter", "deepseek"] as const) {
+    const id = (slug: string) => providerId === "openrouter" ? `acme/${slug}` : slug;
+    const row = (slug: string, ...output_modalities: string[]) => providerId === "openrouter"
+      ? { id: id(slug), architecture: { output_modalities } }
+      : { id: id(slug), output_modalities };
+    const selected = { providerId, modelId: id("text-first") };
+    data = [row("text-first", "text")];
+    assert.equal((await getCatalog(providerId, "chat", true)).source, "live");
+    assert.deepEqual((await addModel(selected)).data.modes, ["chat"]);
+    data = [
+      row("text-first", "text"), row("text-first", "video"),
+      row("video-first", "text", "VIDEO"), row("video-first", "text"),
+      row("normal", "text"),
+    ];
+    const live = await getCatalog(providerId, "chat", true);
+    assert.equal(live.source, "live");
+    assert.equal(live.libraryChanged, true);
+    assert.deepEqual(live.models.map(model => model.modelId), [id("normal")]);
+    const cache = await readCachedCatalog(providerId, "chat");
+    assert.deepEqual(cache.models.map(model => model.modelId), [id("normal")]);
+    for (const slug of ["text-first", "video-first"]) {
+      await assert.rejects(addModel({ providerId, modelId: id(slug) }), { code: "NOT_FOUND" });
+    }
+  }
+});
+
 test("dynamic catalog snapshots preserve stale data and explicit membership controls model use",async t=>{
-  let failVideoRefresh=false, unauthorizedChatRefresh=false, invalidImageRefresh=false, includeValidImageRow=false, videoRows=[{id:"acme/video",name:"Video",description:"Video generation",supported_frame_images:["first_frame"],pricing_skus:{duration_seconds:"0.08"}}], chatRows:Record<string,any>[]=[{id:"acme/vision",name:"Vision",description:"Chat vision",architecture:{input_modalities:["text","image"],output_modalities:["text"]},supported_parameters:["tools"],context_length:64000,pricing:{prompt:"0.000001"}}];
+  let failImageRefresh=false, unauthorizedChatRefresh=false, invalidImageRefresh=false, includeValidImageRow=false, chatRows:Record<string,any>[]=[{id:"acme/vision",name:"Vision",description:"Chat vision",architecture:{input_modalities:["text","image"],output_modalities:["text"]},supported_parameters:["tools"],context_length:64000,pricing:{prompt:"0.000001"}}];
   t.mock.method(globalThis,"fetch",async input=>{
     const url=String(input);
     if(url.endsWith("/images/models/acme/paint/endpoints")) return Response.json({endpoints:[{supported_parameters:{input_references:{type:"range",min:0,max:2}}},{supported_parameters:{input_references:{type:"range",min:0,max:1}}}]});
     if(url.endsWith("/images/models/acme/no-input/endpoints")) return Response.json({endpoints:[{supported_parameters:{input_references:{type:"range",min:0,max:0}}}]});
-    if(url.endsWith("/videos/models")&&failVideoRefresh) return new Response("unavailable",{status:503});
-    if(url.endsWith("/videos/models")) return Response.json({data:videoRows});
+    if(url.endsWith("/images/models")&&failImageRefresh) return new Response("unavailable",{status:503});
     if(url.endsWith("/images/models")&&invalidImageRefresh) return Response.json({data:[{id:"acme/"+"x".repeat(201),name:"Invalid",description:"x".repeat(2001),architecture:{input_modalities:["text"],output_modalities:["image"]}},{id:"acme/price",name:"Price",description:"Invalid pricing",architecture:{input_modalities:["text"],output_modalities:["image"]},pricing:{["p".repeat(41)]:"v".repeat(81)}},...(includeValidImageRow?[{id:"acme/paint",name:"Paint",description:"Image generation",architecture:{input_modalities:["text","image"],output_modalities:["image"]}}]:[])]});
     if(url.endsWith("/images/models")) return Response.json({data:[{id:"acme/paint",name:"Paint",description:"Image generation",architecture:{input_modalities:["text","image"],output_modalities:["image"]},supported_parameters:{input_references:{type:"range",min:0,max:2}}},{id:"acme/no-input",name:"No input",description:"Image generation",architecture:{input_modalities:["text"],output_modalities:["image"]},supported_parameters:{input_references:{type:"range",min:0,max:0}}}]});
     if(url.includes("/models?output_modalities=text")) return unauthorizedChatRefresh?new Response("denied",{status:401}):Response.json({data:chatRows});
@@ -825,16 +1063,13 @@ test("dynamic catalog snapshots preserve stale data and explicit membership cont
   assert.equal(openrouterCatalog(cachedImage).image.providerId,"openrouter");
   await payload(await libraryRoute.POST(req("/api/models/library","POST",{action:"add",model:ref("acme/paint")})));
   await payload(await libraryRoute.POST(req("/api/models/library","POST",{action:"add",model:ref("acme/no-input")})));
-  await payload(await catalogRoute.POST(req("/api/models/catalog","POST",{mode:"video"})));
-  const video=await payload(await catalogRoute.POST(req("/api/models/catalog","POST",{mode:"video"})));
-  assert.equal(openrouterCatalog(video).video.models[0].supportsImageInput,true);
-  assert.equal(openrouterCatalog(video).video.models[0].pricing.duration_seconds,"0.08");
-  failVideoRefresh=true;
-  const stale=await payload(await catalogRoute.POST(req("/api/models/catalog","POST",{mode:"video"})));
-  assert.equal(openrouterCatalog(stale).video.stale,true);assert.equal(openrouterCatalog(stale).video.models[0].modelId,"acme/video");
+  failImageRefresh=true;
+  const stale=await payload(await catalogRoute.POST(req("/api/models/catalog","POST",{mode:"image",providerId:"openrouter"})));
+  assert.equal(openrouterCatalog(stale).image.stale,true);assert.equal(openrouterCatalog(stale).image.models[0].modelId,"acme/paint");
+  failImageRefresh=false;
   // A failed refresh keeps the last good copy and says why, rather than
   // reporting an empty catalog that reads as "every model was removed".
-  assert.equal(openrouterCatalog(stale).video.failure,"http");assert.equal(openrouterCatalog(stale).video.source,"cache");
+  assert.equal(openrouterCatalog(stale).image.failure,"http");assert.equal(openrouterCatalog(stale).image.source,"cache");
   invalidImageRefresh = true; includeValidImageRow = true;
   const invalidImage = await payload(await catalogRoute.POST(req("/api/models/catalog", "POST", { mode: "image" })));
   // A feed with a few malformed rows is not a failed fetch. The live snapshot is
@@ -862,7 +1097,7 @@ test("dynamic catalog snapshots preserve stale data and explicit membership cont
   await assert.rejects(()=>preferredModel("image",ref("acme/paint")),/不在“我的模型”/);
   // A rejected read is reported as a rejected read, and the last good copy
   // stays browsable rather than being presented as "every model is gone".
-  failVideoRefresh=false;unauthorizedChatRefresh=true;
+  unauthorizedChatRefresh=true;
   await storeSnapshot("chat",[catalogRow(CHAT_MODEL_REF.modelId,["chat"])]);
   const before=await payload(await models.GET(req("/api/models")));
   assert.deepEqual(before.availability[`openrouter:${CHAT_MODEL_REF.modelId}`],{state:"ready",reason:null});
@@ -931,7 +1166,8 @@ test("a provider-searching model is recognised from the catalog rather than left
   const view=await payload(await models.GET(req("/api/models")));
   assert.equal(view.data.library.find(item=>item.modelId==="acme/plain").providerSearch,false);
 });
-test("the first model added for a mode becomes its default, and later additions leave that choice alone",async()=>{
+test("the first model added for a mode becomes its default, and later additions leave that choice alone",async t=>{
+  t.mock.method(globalThis, "fetch", async () => Response.json({ endpoints: [] }));
   // A fresh installation: nothing added, nothing selected.
   await saveModelPreferences(defaultModelPreferences());
   await storeSnapshot("chat",[catalogRow("acme/first",["chat","embedding"]),catalogRow("acme/second",["chat"])]);
@@ -948,7 +1184,7 @@ test("the first model added for a mode becomes its default, and later additions 
   const again=await add("acme/first");
   assert.equal(again.alreadyAdded,true);assert.deepEqual(again.defaulted,[]);
   settings=await getModelPreferences();
-  assert.deepEqual(settings.chat.model,ref("acme/first"));assert.deepEqual(settings.image.model,ref("acme/paint"));assert.equal(settings.video.model,null);
+  assert.deepEqual(settings.chat.model,ref("acme/first"));assert.deepEqual(settings.image.model,ref("acme/paint"));assert.ok(!("video" in settings));
 });
 test("a cached read is priced as a cached read, not as a fresh input token",()=>{
   const {usageCost}=usageCostModule;
@@ -979,12 +1215,17 @@ test("model warnings name each library model a provider reported as not found, o
   assert.deepEqual(recentFailures,[{providerId:CHAT_MODEL_REF.providerId,modelId:CHAT_MODEL_REF.modelId,failedAt:new Date(now-day).toISOString()}]);
 });
 
-test("image and video models listed in the chat catalog are offered only for their own modes, and old entries are corrected from the catalog",async t=>{
+test("a chat refresh keeps text-only outputs, corrects image generators and removes unsupported video generators",async t=>{
   // The chat catalog lists a vision chat model, an image model that also writes text, and one that writes only text but is in the image catalog as well.
   const chatRows=[
     {id:"acme/vision",name:"Vision",description:"Chat that reads images",architecture:{input_modalities:["text","image"],output_modalities:["text"]},supported_parameters:["tools"]},
     {id:"google/nano-lite",name:"Nano Lite",description:"Image generation",architecture:{input_modalities:["text","image"],output_modalities:["image","text"]},supported_parameters:["tools"]},
-    {id:"acme/camera",name:"Camera",description:"Video generation",architecture:{input_modalities:["text"],output_modalities:["video"]}},
+    {id:"acme/camera",architecture:{input_modalities:["text"],output_modalities:["text","video"]}},
+    {id:"acme/video-only",architecture:{modality:"text->video"}},
+    {id:"acme/video-reader",architecture:{modality:"text+video->text"}},
+    {id:"acme/mixed",architecture:{output_modalities:["text","image","video"]}},
+    {id:"acme/mixed",architecture:{output_modalities:["video"]}},
+    {id:"acme/mixed",architecture:{output_modalities:["text"]}},
     {id:"acme/both",name:"Both",description:"Chat, and pictures through the image endpoint",architecture:{input_modalities:["text"],output_modalities:["text"]},supported_parameters:["tools"]},
   ];
   const imageRows=[
@@ -1004,7 +1245,10 @@ test("image and video models listed in the chat catalog are offered only for the
   const now=new Date().toISOString();
   legacy.library=[...legacy.library,{providerId:"openrouter",modelId:"google/nano-lite",name:"Nano Lite",description:"",modes:["chat","image"],supportsImageInput:true,endpointImageInput:null,supportsTools:true,contextLength:null,pricing:{},addedAt:now,lastSeenAt:now}];
   legacy.library.push({ ...legacy.library.at(-1)!, modelId: "acme/camera", name: "Camera", modes: ["chat"] });
-  legacy.chat={model:ref("google/nano-lite"),fallback:null};
+  legacy.library.push({ ...legacy.library.at(-1)!, modelId: "acme/mixed", modes: ["chat", "embedding"] });
+  legacy.chat={model:ref("google/nano-lite"),fallback:ref("acme/camera")};
+  legacy.auxiliary=ref("acme/camera");
+  legacy.embedding=ref("acme/mixed");
   await db.workspacePreference.update({where:{id:"local"},data:{settings:legacy as never}});
   // With no chat catalog read yet, nothing is guessed: the entry stays as it is.
   chatAvailable=false;
@@ -1014,11 +1258,19 @@ test("image and video models listed in the chat catalog are offered only for the
   chatAvailable=true;
   const chat=(await payload(await catalogRoute.POST(req("/api/models/catalog","POST",{mode:"chat"})))).catalogs.openrouter.chat;
   // Left out of the chat list on purpose, not counted as a skipped row.
-  assert.deepEqual(chat.models.map(model=>model.modelId).sort(),["acme/both","acme/vision"]);
+  assert.deepEqual(chat.models.map(model=>model.modelId).sort(),["acme/both","acme/video-reader","acme/vision"]);
   assert.equal(chat.skipped,0);
   const corrected=await getModelPreferences();
   assert.deepEqual(corrected.library.find(item=>item.modelId==="google/nano-lite")?.modes,["image"]);
-  assert.deepEqual(corrected.library.find(item=>item.modelId==="acme/camera")?.modes,["video"]);
+  assert.equal(corrected.library.some(item=>item.modelId==="acme/camera"),false);
+  assert.deepEqual(corrected.library.find(item=>item.modelId==="acme/mixed")?.modes,["embedding","image"]);
+  assert.deepEqual(corrected.embedding,ref("acme/mixed"));
+  assert.equal(corrected.chat.fallback,null);
+  assert.equal(corrected.auxiliary,null);
+  assert.equal(chat.libraryChanged,true);
+  for(const id of ["acme/camera","acme/video-only"]) {
+    await payload(await libraryRoute.POST(req("/api/models/library","POST",{action:"add",model:ref(id)})),404);
+  }
   assert.equal(corrected.chat.model,null,"the chat default that named it is cleared, so a chat model is asked for");
   // The server refuses it for chat, as the message box no longer offers it.
   await assert.rejects(preferredModel("chat",ref("google/nano-lite")),(error:{code?:string})=>error.code==="CONFIGURATION_ERROR");

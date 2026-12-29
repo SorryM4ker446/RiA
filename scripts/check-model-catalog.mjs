@@ -1,18 +1,18 @@
 import { readFileSync, statSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
+import { openRouterCatalogCapabilities, openRouterCatalogFields } from "../src/lib/models/catalog-outputs.ts";
 import {
-  OPENROUTER_MODELS, OPENROUTER_IMAGE_MODELS, OPENROUTER_VIDEO_MODELS,
-  DEFAULT_MODEL, DEFAULT_IMAGE_MODEL, DEFAULT_VIDEO_MODEL, MODEL_CATALOG_REVISION,
+  OPENROUTER_MODELS, OPENROUTER_IMAGE_MODELS,
+  DEFAULT_MODEL, DEFAULT_IMAGE_MODEL, MODEL_CATALOG_REVISION,
 } from "../src/config/model.ts";
 
 export const catalogGroups = [
   { mode: "chat", output: "text", models: OPENROUTER_MODELS, defaultId: DEFAULT_MODEL },
   { mode: "image", output: "image", models: OPENROUTER_IMAGE_MODELS, defaultId: DEFAULT_IMAGE_MODEL },
-  { mode: "video", output: "video", models: OPENROUTER_VIDEO_MODELS, defaultId: DEFAULT_VIDEO_MODEL },
 ];
 const modelSchema = z.strictObject({
-  id: z.string().min(3).max(200).regex(/^[\w.-]+\/[\w.:-]+$/),
+  id: openRouterCatalogFields.shape.id,
   label: z.string().trim().min(1), description: z.string().trim().min(1), supportsImageInput: z.boolean(),
 });
 
@@ -26,15 +26,23 @@ export function checkCatalog(groups = catalogGroups) {
 }
 
 export function compareCatalogSnapshot(snapshot, groups = catalogGroups) {
-  const parsed = z.object({ data: z.array(z.object({
-    id: z.string(), architecture: z.object({ input_modalities: z.array(z.string()), output_modalities: z.array(z.string()) }).optional(),
-  })).max(20_000) }).parse(snapshot);
-  const available = new Map(parsed.data.map((model) => [model.id, model]));
+  const parsed = z.object({ data: z.array(z.unknown()).max(20_000) }).parse(snapshot);
+  const available = Map.groupBy(parsed.data, model => model?.id);
   return groups.flatMap((group) => group.models.flatMap((model) => {
-    const remote = available.get(model.id);
-    const reason = !remote ? "missing-from-snapshot" : !remote.architecture ? "capabilities-unavailable"
-      : !remote.architecture.output_modalities.includes(group.output) ? "output-capability-changed"
-        : remote.architecture.input_modalities.includes("image") !== model.supportsImageInput ? "image-input-capability-changed" : null;
+    const rows = available.get(model.id);
+    const declared = rows?.flatMap(row => {
+      const entry = openRouterCatalogFields.safeParse(row);
+      if (!entry.success) return [];
+      const capabilities = openRouterCatalogCapabilities(entry.data, group.mode);
+      // A saved list can mix modes. Its endpoint cannot establish an omitted output.
+      return capabilities.outputDeclarations.length || capabilities.maxOutputTokens === 0 ? [capabilities] : [];
+    }) ?? [];
+    const conflict = group.mode === "chat" && declared.some(row => row.outputs.includes("video"));
+    const listing = !conflict && declared.find(row => row.supported);
+    const reason = !rows ? "missing-from-snapshot" : !declared.length ? "capabilities-unavailable"
+      : !listing ? "output-capability-changed"
+        : listing.imageInput === undefined ? "capabilities-unavailable"
+          : listing.imageInput !== model.supportsImageInput ? "image-input-capability-changed" : null;
     return reason ? [{ mode: group.mode, id: model.id, reason }] : [];
   }));
 }

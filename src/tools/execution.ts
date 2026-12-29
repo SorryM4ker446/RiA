@@ -17,6 +17,7 @@ import { logToolExecution } from "@/lib/server/tool-log";
 import { LOCAL_WORKSPACE_ID } from "@/lib/local/workspace";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
+import { TERMINAL_LOG_LIMITS } from "@/lib/terminal/tool-inputs";
 import { asSchema, jsonSchema, type JSONValue, type ModelMessage, type ToolSet } from "ai";
 import { modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
 import { contextBudget, type ContextBudget } from "@/lib/models/context-budget";
@@ -25,10 +26,12 @@ import type { AnyToolDescriptor, ReportCursors, ToolApprovalRefusal, ToolSkipRea
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import { listAvailableRegisteredTools, toolAvailability, unavailabilityError, skipReasonFor } from "./registry";
 import { EXTERNAL_FILE_DISCOVERY, EXTERNAL_FILE_TOOLS, TERMINAL_FOLDER_TOOLS } from "./terminal-companions";
+import { terminalForTurn } from "./terminal";
 import type { LocalFileImages } from "@/lib/project-files/content";
+import { workspaceRefusal } from "@/lib/project-files/refusal";
 import { localImageReceiptSchema } from "@/lib/project-files/image-receipt";
 import { templateAllowsTool } from "./template-access";
-import { conversationApprovalRule, conversationWorkspace, requireConversationWorkspace, workspaceApprovalRule } from "@/lib/local-files/workspace";
+import { conversationApprovalRule, conversationWorkspace, requireConversationWorkspace, workspaceApprovalRule, workspaceForModel } from "@/lib/local-files/workspace";
 import { appliedInstructions } from "@/lib/chat/steering";
 import { reviewAction, userWords, type ReviewHistory } from "@/lib/approvals/auto-review";
 import { approvalReasonFor } from "@/tools/definitions/ask-user";
@@ -94,6 +97,14 @@ function summarizeToolResult(toolId: string, output: unknown) {
     if (image) return image;
   }
   const summary = summarizeForRecord(output);
+  // A log search echoes the query even when it found nothing. Keep the
+  // returned positions in the run record without copying the log text.
+  if (toolId === "readTerminalLog" && output && typeof output === "object"
+    && "search" in output && typeof output.search === "string" && "lines" in output
+    && Array.isArray(output.lines) && output.lines.length <= TERMINAL_LOG_LIMITS.searchMatches) {
+    const matchedLines = output.lines.map(row => row?.line);
+    if (matchedLines.every(line => Number.isSafeInteger(line) && line > 0)) return { ...summary, matchedLines };
+  }
   // A later edit verifies the recorded read using this receipt, even if the
   // result grows beyond the fields retained by the generic summary.
   if (toolId === "readExternalProjectFile" && output && typeof output === "object" && "fileProof" in output
@@ -102,14 +113,20 @@ function summarizeToolResult(toolId: string, output: unknown) {
     if ("encoding" in output && typeof output.encoding === "string") summary.encoding = output.encoding;
   }
   if (!isTerminalOutputTool(toolId) || !output || typeof output !== "object" || Array.isArray(output)) return summary;
-  const { status, exitCode, log } = output as Record<string, unknown>;
+  const { status, exitCode, id, grantId, historical, modelOutputOmitted, truncated, log } = output as Record<string, unknown>;
   const reference = terminalLogReferenceSchema.safeParse(log).data;
-  const { status: _status, exitCode: _exitCode, log: _log, ...rest } = summary;
-  // These values must survive when the run record is the only saved evidence.
+  // A check's input has no grantId. Recovery needs both identifiers and
+  // the excerpt flags even if the reply was interrupted before storage.
+  for (const key of ["status", "exitCode", "id", "grantId", "historical", "modelOutputOmitted", "truncated", "log"]) delete summary[key];
   return {
     ...(typeof status === "string" ? { status } : {}),
     ...(typeof exitCode === "number" || exitCode === null ? { exitCode } : {}),
-    ...rest,
+    ...(historical === true ? { historical } : {}),
+    ...(modelOutputOmitted === true ? { modelOutputOmitted } : {}),
+    ...(typeof truncated === "boolean" ? { truncated } : {}),
+    ...(typeof id === "string" ? { id } : {}),
+    ...(typeof grantId === "string" ? { grantId } : {}),
+    ...summary,
     ...(reference ? { log: reference } : {}),
   };
 }
@@ -434,7 +451,8 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
       await settleStep({ state: "skipped", ...(changed ? { output } : { errorCode: error.reason }) });
       return { output, input };
     }
-    const errorCode = error instanceof ApiError ? error.code : "INTERNAL_ERROR";
+    const failure = folderTool ? workspaceRefusal(error) ?? error : error;
+    const errorCode = failure instanceof ApiError ? failure.code : "INTERNAL_ERROR";
     logToolExecution({
       toolId: tool.id,
       trigger,
@@ -443,7 +461,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
       errorCode,
     });
     await settleStep({ state: "failed", errorCode });
-    throw error;
+    throw failure;
   } finally {
     // Reached by every early return above that has not already settled the
     // step. Those returns are all refusals to execute the tool, so this
@@ -474,7 +492,9 @@ function directReportCursors(): ReportCursors {
 }
 
 export async function createModelTools(options?: TurnConstraints & { budget?: ContextBudget; modelRef?: ModelRef; chatId?: string | null; toolIds?: string[]; runId?: string | null; usesMemory?: boolean; documentCollections?: string[]; unattended?: boolean; scheduled?: boolean; compactionAllowance?: CompactionAllowance;
+  conversionSchema?: typeof import("@/lib/document-processor/schema").documentConvertSchema;
   acceptsReportCursor?: ReportCursors["accepts"];
+  nextReportCursor?: ReportCursors["next"];
   beforeReview?: () => Promise<void>;
   onStepRecordFailure?: () => void;
   activeModel?: () => ModelRef; reviewMessages?: () => ModelMessage[] | undefined; reviewUserText?: readonly string[]; deferImageOutput?: boolean;
@@ -489,7 +509,8 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
   subagent?: { delegation?: Delegation; id?: string; parentToolCallId: string; userText: readonly string[];
     onStep?: (id: string) => void; hold?: (name: string, input: unknown) => { notRun: true; reason: string } } }) {
   const resultBudgetUsed = new Map<string, number>();
-  const reportCursors = options?.acceptsReportCursor ? { accepts: options.acceptsReportCursor } : directReportCursors();
+  const reportCursors = options?.acceptsReportCursor
+    ? { accepts: options.acceptsReportCursor, next: options.nextReportCursor } : directReportCursors();
   const preflightRefusals = new WeakMap<object, ToolApprovalRefusal>();
   // Only the SDK call that passed the conversation gate may consume its decision.
   // A serialized autoReview is display data, never permission to run.
@@ -506,10 +527,10 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
     && !(tool.id === "askUser" && options?.unattended)
     && !((EXTERNAL_FILE_TOOLS.has(tool.id) || tool.id === EXTERNAL_FILE_DISCOVERY) && (!options?.chatId || options.scheduled || options.unattended)));
   const ownWords = (messages: ModelMessage[]) => options?.subagent ? options.subagent.userText : userWords(messages);
-
-  const window = options?.budget?.contextWindow ?? (descriptors.some(tool => tool.extensionId) ? await knownContextWindow(options?.modelRef) : null);
-  // Without discovery in an exact allowlist, offer the approved tools directly.
-  const extensions = descriptors.some(tool => tool.id === FIND_TOOLS_ID) ? planToolLoading(descriptors, window) : null;
+  if (options?.conversionSchema) {
+    const conversion = descriptors.findIndex(tool => tool.id === "convertDocument");
+    if (conversion >= 0) descriptors[conversion] = { ...descriptors[conversion], inputSchema: options.conversionSchema };
+  }
 
   // Folder tools are told about the conversation's one workspace, never every
   // granted folder, so the model cannot pick a folder the user did not choose.
@@ -517,6 +538,11 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
   const workspace = delegation ? delegation.workspace
     : canDelegate || descriptors.some(tool => tool.reviewAction || TERMINAL_FOLDER_TOOLS.has(tool.id))
       ? await conversationWorkspace(options?.chatId) : null;
+  const terminal = descriptors.findIndex(tool => tool.id === "runTerminalCommand");
+  if (workspace && terminal >= 0 && process.platform === "win32") descriptors[terminal] = await terminalForTurn(options?.signal);
+  const window = options?.budget?.contextWindow ?? (descriptors.some(tool => tool.extensionId) ? await knownContextWindow(options?.modelRef) : null);
+  // Without discovery in an exact allowlist, offer the approved tools directly.
+  const extensions = descriptors.some(tool => tool.id === FIND_TOOLS_ID) ? planToolLoading(descriptors, window) : null;
   // A review can wait for other reviews and for model capacity. Keep the
   // guard stable for tools in this batch and check it at provider dispatch.
   const checkReview = options?.beforeReview ?? createModelRuntime({
@@ -532,7 +558,7 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
     : undefined;
   const dispatch = createModelSchedule(descriptors, workspace?.path, options?.chatId, delegation?.directoryScope);
   const automatic = new WeakMap<object, AutomaticApproval>();
-  const terminalFolders = workspace ? [{ id: workspace.id, label: workspace.label, realPath: workspace.path, approvalRule: workspace.approvalRule }] : [];
+  const terminalFolders = workspace ? [workspaceForModel(workspace)] : [];
   const folderMismatch = () => new ApiError({ code: "FORBIDDEN", message: t(workspace ? "server.workspace.notCurrent" : "server.workspace.notChosen") });
   const authorizeFolder = async (grantId: string) => {
     if (!workspace || workspace.id !== grantId) throw folderMismatch();
@@ -545,7 +571,8 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
     if (!tool || !options?.chatId) {
       throw new ApiError({ code: "FORBIDDEN", message: t(EXTERNAL_FILE_TOOLS.has(id) ? "server.externalFile.unavailable" : "lib.chat.invocation.toolUnavailable") });
     }
-    await tool.verifyApproval?.(input, { chatId: options.chatId, signal: options.signal, authorizeFolder });
+    try { await tool.verifyApproval?.(input, { chatId: options.chatId, signal: options.signal, authorizeFolder }); }
+    catch (error) { throw TERMINAL_FOLDER_TOOLS.has(id) ? workspaceRefusal(error) ?? error : error; }
   }
 
   function consumeClaim(id: string, callId: string | undefined) {
@@ -581,7 +608,12 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
         try { await authorizeFolder(grantId); }
         catch (error) { return { success: false, error: error instanceof Error ? error : new Error(String(error)) }; }
       }
-      return await schema.validate?.(value) ?? { success: true, value };
+      try { return await schema.validate?.(value) ?? { success: true, value }; }
+      catch (error) {
+        const refusal = workspaceRefusal(error);
+        if (!refusal) throw error;
+        return { success: false, error: refusal };
+      }
     } });
   };
   const tools: ToolSet = Object.fromEntries(descriptors.map(tool => [tool.id, {
@@ -658,7 +690,14 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
         preflightRefusals.set(input as object, { error: folderMismatch() });
         return false;
       }
-      const refusal = await tool.bindForApproval?.(input, { chatId: options?.chatId, imageScope: options?.imageScope, request: options?.reviewUserText?.at(-1) });
+      let refusal: void | ToolApprovalRefusal;
+      try {
+        refusal = await tool.bindForApproval?.(input, { chatId: options?.chatId, imageScope: options?.imageScope, request: options?.reviewUserText?.at(-1) });
+      } catch (error) {
+        const failure = TERMINAL_FOLDER_TOOLS.has(tool.id) && workspaceRefusal(error);
+        if (!failure) throw error;
+        refusal = { error: failure };
+      }
       if (refusal) {
         // The SDK executes with this same parsed input when no approval is requested.
         // Carry the refusal through that path without re-admitting the call.

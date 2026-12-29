@@ -10,6 +10,7 @@ import { saveKnowledgeEntryFields, saveKnowledgeEntryModelFields, type SaveKnowl
 import { preferredModel, getModelPreferences } from "@/lib/models/preferences";
 import { attemptAccess } from "@/lib/models/attempt-access";
 import { runInternalAgent } from "@/lib/agents/internal";
+import { reportBodyForAnalysis } from "@/lib/agents/report-status";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 import { createTask } from "./definitions/create-task";
 import { searchKnowledge } from "./definitions/search-knowledge";
@@ -170,8 +171,14 @@ const TOOL_CATALOG = {
         const view = await readSubagent(chatId, input.id);
         if (!view) throw new ApiError({ code: "NOT_FOUND", message: t("server.subagent.notFound") });
         if (input.search && input.searchOffset && !reportCursors?.accepts(view.id, input.search, input.searchOffset)) {
-          throw new ApiError({ code: "VALIDATION_ERROR", details: { reason: "unknown-report-cursor" },
-            message: "Unknown searchOffset for this report and query. Use a returned nextSearchOffset with the same id and search, or omit searchOffset to start from the beginning." });
+          const next = reportCursors?.next?.(view.id, input.search);
+          const resume = next !== undefined && next > 0 && Number.isSafeInteger(next)
+            && reportCursors?.accepts(view.id, input.search, next);
+          throw new ApiError({ code: "VALIDATION_ERROR",
+            details: { reason: "unknown-report-cursor", ...(resume && { nextSearchOffset: next }) },
+            message: resume
+              ? `Unknown searchOffset. To continue the visible pages use searchOffset ${next} with the same id and search. Omit offsets for a different query.`
+              : "Unknown searchOffset for this report and query. Use a returned nextSearchOffset with the same id and search, or omit searchOffset to start from the beginning." });
         }
         const { reportPage, searchReport } = await import("@/lib/agents/report-context").catch(failComponentLoad);
         signal?.throwIfAborted();
@@ -196,12 +203,15 @@ const TOOL_CATALOG = {
       signal?.throwIfAborted();
       const view = chatId && await readSubagent(chatId, input.id);
       if (!view) throw new ApiError({ code: "NOT_FOUND", message: t("server.subagent.notFound") });
-      if (view.status !== "done" || view.error || !view.report?.trim()) {
+      const body = reportBodyForAnalysis(view);
+      if (!body) {
         throw new ApiError({ code: "VALIDATION_ERROR", message: "Analysis requires a complete, successful report. Check its status and available evidence." });
       }
       const { analyzeReport } = await import("@/lib/agents/report-analysis").catch(failComponentLoad);
-      const result = await analyzeReport(view.report, input, signal);
-      return { id: view.id, status: view.status, notRunCount: view.notRun.length, ...result };
+      const result = await analyzeReport(body, input, signal);
+      const note = view.notRun.length
+        ? "Report body only. Actions held for approval did not run and are excluded. " + result.note : result.note;
+      return { id: view.id, status: view.status, notRunCount: view.notRun.length, ...result, note };
     },
   }),
   // Offered only when extension tools are deferred; each request then gives it the deferred tools of that request.

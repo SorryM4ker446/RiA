@@ -414,6 +414,11 @@ test("workspace tools browse, search, read, approve and undo an edit without off
   await expect(page.getByRole("button", { name: /README\.md/ }).first()).toBeVisible();
 
   await page.reload();
+  const saved = (await browserData(page, `/api/conversations/${chat.id}/messages`)).filter(row => row.role === "assistant").at(-1);
+  const reply = decodePersistedAssistantToolMessage(saved.content);
+  const pages = reply?.tools.filter(tool => tool.toolName === "searchProjectFiles");
+  expect(pages?.map(tool => (tool.output as { status?: string })?.status)).toEqual(["truncated", "found"]);
+  expect(reply?.completion?.delivery).toBe("reported");
   await openExecutionDetails(page);
   const record = page.getByRole("dialog", { name: "执行记录", exact: true });
   await record.getByText(/编辑项目文件/).first().click();

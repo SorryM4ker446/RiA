@@ -1,6 +1,6 @@
 # Desktop terminal tool
 
-RiA provides `runTerminalCommand` for Windows PowerShell and dedicated tools for reading and editing project text. The model receives the ID and canonical path of the conversation's primary workspace and chooses tools for the request. PowerShell supports file operations and installed development tools subject to the conversation's approval rule and the Windows user's permissions.
+RiA provides `runTerminalCommand` for [PowerShell on Windows](#powershell-selection) and dedicated tools for reading and editing project text. The model receives the ID and canonical path of the conversation's primary workspace and chooses tools for the request. PowerShell supports file operations and installed development tools subject to the conversation's approval rule and the Windows user's permissions.
 It uses the same tool registry, assistant tool restrictions, approval workflow
 and execution records as other chat tools. It is unavailable in the web runtime.
 
@@ -20,12 +20,43 @@ and execution records as other chat tools. It is unavailable in the web runtime.
    approval covers the whole call rather than individual script statements.
 4. In a conversation with a model that supports tools, ask for a command, for
    example: “Run `Get-ChildItem` in the workspace, list the files and explain the result.”
-5. When a command waits for approval, review the compact approval card above the **Workspace / Execution records** toolbar. Its default view shows the operation, canonical working directory and approve/reject controls. Choose **View details** to expand the exact command in a bounded scroll area, then **Collapse details** to collapse it. Expansion follows the shared motion tokens and respects reduced motion. **Execution details** opens the corresponding execution record; full commands, inputs, outputs, status, sources and diagnostics remain there. Execution records do not open automatically. Each call needs its own decision; queued approvals are presented one at a time and each new item starts collapsed. Under **Full access** execution starts automatically and the same execution records remain available.
-6. Open **Execution details** to see live stdout, stderr and the exit code. Use
+5. When a command waits for approval, check the PowerShell version and canonical
+   working directory on the card above the **Workspace / Execution records**
+   toolbar. The scrollable preview opens with the exact command. Choose
+   **Collapse details** to close it and **View details** to reopen it.
+   Queued approvals appear one at a time and each needs its own decision. Under
+   **Full access** commands start automatically.
+6. Choose **Execution details** to open the record for the command. Records stay
+   closed until you open them and remain available under **Full access**. They
+   show the PowerShell version, inputs, live stdout and stderr, exit code,
+   status, sources and diagnostics. Use
    **Stop command** to stop a long command. Stopping a reply interrupts an attached
    foreground command. A [background command](#background-commands) can keep
    running after the reply ends. Stop it from its own card and check its exit
    status before repeating work.
+
+## PowerShell selection
+
+The first time the desktop service prepares the terminal tool for a workspace,
+it selects the newest usable stable PowerShell (`pwsh.exe`) it can find.
+RiA checks the machine's PowerShell installation records, numbered directories
+under `Program Files\PowerShell` and the current user's registered Microsoft
+PowerShell Store packages under `WindowsApps`. A name in the workspace, a
+`PATH` entry or a Windows execution alias alone cannot select the interpreter.
+
+RiA runs a short startup check without a profile or a user command. It checks
+the reported edition, version and installation directory, skips unavailable
+and prerelease builds, and compares versions numerically. If no stable
+`pwsh.exe` passes, it checks the system's Windows PowerShell 5.1. If that
+also fails, RiA reports that PowerShell is unavailable. Other workspace tools
+remain available.
+
+The model sees the selected version before it writes a command. The desktop
+service caches a successful selection across conversations. Foreground,
+background and interactive commands, sub-agents with terminal access and
+scheduled tasks use the same interpreter. Restart the desktop service after
+installing, upgrading or removing PowerShell to refresh the selection. RiA
+leaves your system's default terminal unchanged.
 
 ## Approval rules
 
@@ -79,8 +110,9 @@ the chosen one fails). That call starts from a fresh context and sees only:
   review judges each action together with the others of its step and with these, so
   steps that are harmless one by one but add up (copying credentials into the
   workspace, then pushing) are caught;
-- the command and working directory, the file operation with its paths and any
-  proposed new text, or the extension, tool and arguments.
+- the command, PowerShell version and installation ID, and working directory,
+  the file operation with its paths and any proposed new text, or the extension,
+  tool and arguments.
 
 Text from a web page, file, command output or tool result therefore cannot argue
 for its own action. The review answers **allow** only for work that plainly serves
@@ -198,6 +230,23 @@ explicit executable path such as `& './.venv/Scripts/python.exe'`, or activate a
 project environment in the same command that uses it. Each call starts a fresh
 shell, and a running background command keeps the environment it started with.
 
+### Checking which tool PowerShell will use
+
+Ask RiA which program a command such as `node` or `python` resolves to in the
+selected folder. The `inspectTool` option of `runTerminalCommand` takes a single
+name in place of a script. It uses the same approval rules and starts a fresh
+foreground PowerShell. The command preview shows the lookup it will run.
+
+The result lists the first match and up to seven alternatives among loaded
+commands and executables on the search path. It reports where relevant settings
+came from and checks nearby Node or Python version declarations up to the
+workspace root. It omits variable values, the full search path and unrelated
+manifest fields. A shim or Windows app alias may point elsewhere. The lookup
+does not run the program, install anything or retry an earlier command.
+Checking a program's actual version requires a separate command.
+
+### Environment settings
+
 RiA reads eligible Windows system variables and standard runtime settings at
 each launch. A Windows user setting takes priority over the matching system
 value. For standard runtime settings, values already in the launch environment,
@@ -211,7 +260,24 @@ provider credentials and variables with sensitive names are
 excluded. A command can still read resources available to the Windows user and
 anything it explicitly prints becomes terminal output.
 
-Each command starts a fresh Windows PowerShell process without a profile.
+Each command starts a fresh process of the selected PowerShell without a
+profile. RiA filters other PowerShell installations' built-in `Modules`
+directories from the inherited `PSModulePath`. It keeps the selected
+installation's modules and preserves the order of custom module directories.
+This also lets Windows PowerShell 5.1 load its own built-ins when
+[PowerShell 7 starts an intermediary process](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_psmodulepath#starting-windows-powershell-from-powershell-7).
+
+RiA captures stdout and stderr separately. A script that merges them with
+`2>&1` can trigger `NativeCommandError` under Windows PowerShell 5.1's
+[error handling rules](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_preference_variables#erroractionpreference)
+and RiA's `$ErrorActionPreference = 'Stop'`. This can interrupt the script
+even when the native program would have exited successfully. For errors the
+wrapper catches, stderr identifies the PowerShell version, the stage
+(`startup`, `parse` or `execute`) and the error type. RiA preserves the approved
+script and its redirections. It never switches interpreters to replay a failed,
+cancelled or timed-out command, or a command whose outcome is unknown. Check
+the output and any effects before requesting another attempt.
+
 Shell variables and directory changes do not persist between calls. Standard
 input is closed by default. With `interactive: true`, the command runs in the
 background. Its card lets you send lines, close input or stop the process.
@@ -233,7 +299,7 @@ terminal command has no time limit unless one is named. The model may give a
 command `timeoutSeconds` (up to 24 hours), meant for servers, watchers and calls
 that may hang; at that limit the command and its ordinary child processes are
 stopped and the result says `timed-out`, with the output so far. The limit is
-part of what is approved and is shown next to "PowerShell" on the approval card
+part of what is approved and is shown with the PowerShell version on the approval card
 and the result. In a conversation a command without one runs until it exits or
 the user stops it. In a scheduled task, where nobody can stop it, a command
 without one is stopped after an hour. A command also ends when the request is
@@ -244,8 +310,13 @@ included.
 
 Each new command gets its own terminal session, including commands issued after
 stopping an answer and continuing the task. Terminal call arguments replayed to
-the model omit their saved approval binding. When the user approves a pending
-command, RiA executes it once using the original binding.
+the model omit their saved approval binding. A pending approval covers one
+launch with the original PowerShell installation and version. RiA checks that
+identity when resuming an approval and again before launch. If the installation
+has changed or disappeared, RiA stops the launch and checks for an available
+interpreter on a new request. An older approval with no recorded interpreter
+cannot authorize a launch. Reject a stale approval and request the command
+again. Historical results retain their recorded version, if any.
 
 `runTerminalCommand` defaults to the workspace root. For a package or test suite
 with its own directory, pass `cwd` as a workspace-relative path. The approval,
@@ -256,8 +327,7 @@ RiA checks the grant, directory identity and instructions again before launch.
 When a command or file change was allowed automatically, RiA rechecks the
 conversation rule and the execution's remaining permission after waiting.
 Changing the rule can prevent a queued operation from starting.
-An older pending root approval retains its saved root binding. Commands use the
-Windows user's process permissions.
+Commands use the Windows user's process permissions.
 
 ### Background commands
 
@@ -344,21 +414,44 @@ commands in every saved message and continuation request. Live session responses
 still include the command, and older chat results containing it remain readable.
 Terminal results are not automatically saved as knowledge or memory.
 
-A Windows Job Object stops ordinary child processes when the shell is stopped
-or ends. A parent-process watcher ends the shell when the local service exits.
-This is process cleanup, not a security sandbox; processes created indirectly by
-external services are outside that ordinary descendant relationship.
+Each Windows terminal command has its own Job Object. When the command ends,
+Windows stops the remaining processes in that job, including ordinary workers
+whose launchers have already exited.
 
-Live session records are process-local, limited to 24 and retained for up to
-30 minutes after completion. A finished terminal step's execution record
+For Microsoft Store PowerShell, RiA starts a supervisor and a worker using
+the same selected executable. The supervisor creates the worker in the job
+with the Windows desktop app policy that keeps child processes in the package
+environment. Only the worker reads and runs the approved script. If Windows
+cannot apply the required startup attributes, the script does not run.
+A separate control pipe signals a stop, timeout or service exit and leaves
+standard input available for interactive commands. Other PowerShell installs
+use a parent-process watcher. Processes started through an external service
+or explicitly detached from the job can outlive the command.
+
+The process-local session table retains finished records for up to 30 minutes
+and evicts finished entries to keep the table within 32 records. Running
+commands remain active even when their count exceeds 32. A finished terminal step's execution record
 keeps its process status, numeric exit code and saved log reference so a resumed
 turn can use them even if the reply was interrupted before it was saved.
-After restart, RiA can also recover the final result of a background command
-from its durable record, including when it ended after the chat turn. A launch
+After expiry, eviction or restart, `checkTerminalCommand` can read the saved exit
+of a background command in its original conversation. RiA checks the current
+workspace and authorization revision before suggesting a saved result or
+retained log in an expired command's notice. The card labels the historical
+result. With `historical: true`, `stdout` and `stderr` hold up to the last
+440 characters of each stream. `newStdout` and
+`newStderr` are empty. A retained log can supply more output through
+`readTerminalLog`. The saved result cannot resume a wait, accept input or
+stop a process. A launch
 without a saved result has an unknown outcome. Use **Continue this execution** in [execution records](execution-history.md#chat-tool-details)
 to resume the original task after other turns. Restoring a portable
 backup revokes directory permissions, including terminal permission, so old
 approvals cannot execute against restored grants.
+
+A successful status check can report a failed process. Chat and delivery
+track that exit once per command ID. A successful retry of the same command
+with the same options and authorization clears the unresolved command warning.
+Earlier attempts stay visible. A stopped retry leaves the failure unresolved,
+and files changed during any attempt still need verification.
 
 The isolated test runtime uses PowerShell on Windows and a non-interactive `sh`
 process group on other platforms to exercise CI contracts. This does not enable
@@ -371,6 +464,12 @@ can enable **Read project file** to browse, search, and read, and **Edit project
 file** to write under the conversation's approval rule. Terminal commands have
 their own selection. Older templates and conversation snapshots keep the file
 tools they previously received through the terminal selection.
+
+Workspace file tools accept `src/main.ts`, `./src/main.ts` and
+`.\src\main.ts` for the same file. Directory tools also accept `.`, `./`
+and `.\` for the workspace root. Use `.` segments only at the start.
+Parent segments (`..`), paths outside the workspace, links that escape it
+and protected files remain unavailable.
 
 - `listProjectDirectory` lists one directory level and labels files, directories,
   and links. Continue with `nextOffset` and the directory `version`. Restart at
@@ -401,8 +500,10 @@ tools they previously received through the terminal selection.
   `grantId`, even after an empty page. Each cursor advances once and remains valid
   for up to two minutes in the same conversation and local server. Start a new
   search if the cursor expires or the active directory or file has changed.
-  A final `incomplete` result reports unavailable or skipped entries, such as
-  files larger than the read limit. This is a live search as files are read, and
+  A reply can count a paged search as complete when it follows every cursor
+  under the same grant and reaches a clean end. A gap or a final `incomplete`
+  result leaves the search unverified. The latter reports unavailable or skipped
+  entries, such as files larger than the read limit. This is a live search, and
   each text match carries the hash of the version it came from.
 - `navigateProjectCode` is a read-only companion to workspace file reads. It uses
   the bundled TypeScript language service for the lowercase extensions
@@ -444,7 +545,9 @@ tools they previously received through the terminal selection.
   numbered lines, the encoding, line-ending style, BOM and a 16-hex-digit content hash.
   Pass `startLine` and `startColumn` to open one line at a search match or resume
   at its `nextColumn`. Supply `expectedHash` to keep the continuation on the
-  same version. Empty files and positions outside the file are reported separately.
+  same version. If the file changes, the read returns a conflict. To use the new
+  version, reread without the old hash and use the returned hash for subsequent
+  ranges or edits. Empty files and positions outside the file are reported separately.
 - In an authorized workspace, ask to read a PDF page as embedded text, a page image,
   or locally recognized OCR text. Page images require a model that accepts images.
   OCR results include the page number and a confidence score. Ask for an SVG as
@@ -667,7 +770,8 @@ Results are part of the existing tool output, so they survive chat reload,
 service restart and backup without a separate store or database migration.
 Older results without observations remain readable without inventing file lists.
 
-Observation is limited to the working directory and skips junctions/symlinks,
+Observation covers the selected workspace, even when the command starts in a
+subfolder. It skips junctions/symlinks,
 `.git`, `node_modules`, `.next`, `.venv` and `__pycache__`. Each walk considers up
 to 100,000 entries for up to 10 seconds and reads up to 1 GiB of changed files. At
 most 100 change rows are shown per command.
@@ -676,8 +780,22 @@ Interrupted, unreadable or truncated observations are explicitly labeled as
 partial. Partial walks do not treat an unobserved file as proof of absence.
 Concurrent manual edits or writes from other programs can appear in the same window.
 The snapshots supply observations for the card and preserve no file contents for undo.
-Observation covers the working directory. Revoking permission prevents a new
-post-command observation.
+Revoking permission prevents a new post-command observation.
+
+### Checking an output file
+
+A complete change list includes a 16-digit hexadecimal content hash for each
+created or modified file. RiA can match a subsequent workspace read to that
+version. A later edit or removal invalidates the earlier check.
+
+For an archive or another output that the file reader cannot inspect, the model
+can send a separate foreground validation command with `verifyFile` set to the
+workspace-relative path. The command should test the contents, exit with an
+error if validation fails and print the full SHA-256 digest of the tested bytes
+on its own line on success. RiA checks for a single digest, complete output,
+successful exit and matching snapshots of the nonempty file before and after
+validation. A `matched` result identifies the file version. The checks the
+command actually performed determine whether the output works.
 
 ### Restoring selected changes after a terminal command
 
@@ -837,6 +955,16 @@ results, RiA prompts the model to change approach. A fourth identical cycle
 requests a final answer with tools disabled for that stream. An immediate
 status check counts, even if the elapsed time has changed. A real command
 wait, newly printed output or an answer from the user breaks the cycle.
+
+For repeated foreground failures, RiA checks the approved script, directory,
+permission revision, options, exit code and both output streams. Each retry
+gets a new command ID and its own approval decision. The comparison ignores
+those attempt IDs, timestamps and log expiry. The fourth-cycle limit applies
+when the command ended, output is complete and a complete workspace snapshot
+shows no changes. Similar failures after a parameter change, possible writes
+or truncated output prompt the model to check the log and actual effects.
+After approval RiA resumes progress tracking from confirmed results in the
+same unfinished reply. Earlier approvals never authorize another launch.
 
 Changing the search terms can still return the same evidence. After three
 cycles of equivalent search results, errors or blocked actions, RiA suggests

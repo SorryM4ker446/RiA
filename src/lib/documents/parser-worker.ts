@@ -10,6 +10,7 @@ import { serializeWordDocument } from "./word-structure";
  */
 export function documentParserMessages() {
   return {
+    structureTooLarge: t("server.documents.structureTooLarge"),
     expandedTooLarge: t("lib.documents.expandedTooLarge"),
     notValidDocx: t("lib.documents.notValidDocx"),
     macroDocx: t("lib.documents.macroDocx"),
@@ -27,7 +28,7 @@ const { parentPort, workerData } = require('node:worker_threads');
 const { pathToFileURL } = require('node:url');
 const { dirname, join } = require('node:path');
 globalThis.fetch = async () => { throw new Error('Network access is disabled during document import'); };
-const { bytes, format, escapeMarkdown, allowTextless, limits, messages, pdfPath, pdfWorkerPath, mammothPath, zipPath } = workerData;
+const { bytes, format, escapeMarkdown, allowTextless, limits, messages, pdfPath, pdfWorkerPath, mammothPath, zipPath, xmlPath } = workerData;
 // A page with less text than this is read by OCR after the import: a scan, or text drawn as
 // outlines. Pages are not checked for images: building their operator lists decodes every
 // image and took twenty times as long as reading the text.
@@ -38,7 +39,26 @@ const fail = (message, code = 'VALIDATION_ERROR') => { throw Object.assign(new E
 const tooLarge = () => fail(messages.expandedTooLarge, 'PAYLOAD_TOO_LARGE');
 const normalize = text => text.replace(/\r\n?/g, '\n').replace(/\u0000/g, '').trim();
 const serializeWordDocument = ${serializeWordDocument.toString()};
+// Use the declared document language. A single run may specify both Latin
+// and East Asian proofing languages, so run properties are not a reliable signal.
+function wordLanguage(parts) {
+  const { DOMParser, onWarningStopParsing } = require(xmlPath);
+  const text = Buffer.concat(parts).toString("utf8");
+  if (/<!doctype\b/i.test(text)) return;
+  try {
+    const xml = new DOMParser({ onError: onWarningStopParsing }).parseFromString(text, "application/xml");
+    const root = xml.documentElement;
+    if (root.localName !== "coreProperties" || root.namespaceURI !== "http://schemas.openxmlformats.org/package/2006/metadata/core-properties") return;
+    const tags = root.getElementsByTagNameNS("http://purl.org/dc/elements/1.1/", "language");
+    if (tags.length !== 1 || tags[0].parentNode !== root) return;
+    const language = new Intl.Locale(tags[0].textContent.trim()).language;
+    if (language === "en" || language === "zh") return language === "en" ? "en-US" : "zh-CN";
+  } catch {
+    // Invalid optional metadata must not prevent reading a valid document body.
+  }
+}
 async function parse() {
+  let targetLocale = workerData.targetLocale;
   let pages, ocrPages = [];
   if (format === 'pdf') {
     report('pdf-import');
@@ -85,11 +105,18 @@ async function parse() {
     let expandedBytes = 0;
     for (const file of entries) {
       if (file.name.toLowerCase().endsWith('vbaproject.bin')) fail(messages.macroDocx);
+      let core = !targetLocale && file.name === 'docProps/core.xml' ? [] : null;
+      let coreSize = 0;
       // Count actual streamed output, not attacker-controlled ZIP size metadata.
       await new Promise((resolve, reject) => {
         const stream = file.nodeStream();
         stream.on('data', chunk => {
           expandedBytes += chunk.length;
+          if (core) {
+            coreSize += chunk.length;
+            if (coreSize <= 64 * 1024) core.push(chunk);
+            else core = null;
+          }
           if (expandedBytes > limits.expandedBytes) {
             stream.pause();
             stream.destroy();
@@ -99,12 +126,13 @@ async function parse() {
         stream.on('end', resolve);
         stream.on('error', reject);
       });
+      if (core) targetLocale = wordLanguage(core);
     }
     let structuredText = '';
     await require(mammothPath).convertToHtml({ buffer: Buffer.from(bytes) }, {
       externalFileAccess: false, includeEmbeddedStyleMap: false,
       transformDocument: document => {
-        structuredText = serializeWordDocument(document, limits.characters, escapeMarkdown);
+        structuredText = serializeWordDocument(document, limits.characters, escapeMarkdown, targetLocale, messages.structureTooLarge);
         return { ...document, children: [] };
       },
     });
@@ -119,7 +147,7 @@ async function parse() {
   if (pages.reduce((sum, page) => sum + page.text.length, 0) > limits.characters) tooLarge();
   // A scanned PDF has no text yet; an import keeps it and reads its pages by OCR afterwards.
   if (!pages.some(page => page.text.trim()) && !(allowTextless && ocrPages.length)) fail(messages.noSearchableText);
-  return { pages, ocrPages };
+  return { pages, ocrPages, targetLocale };
 }
 parse().then(result => parentPort.postMessage(result), error => parentPort.postMessage({
   code: ['PAYLOAD_TOO_LARGE', 'VALIDATION_ERROR'].includes(error.code) ? error.code : 'VALIDATION_ERROR',

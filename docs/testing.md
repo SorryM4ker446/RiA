@@ -8,7 +8,7 @@ On a clean checkout, run `npm ci`, `npm run db:generate` and `npx playwright ins
 
 | Command | What it runs | Against |
 | --- | --- | --- |
-| `npm run test:server` | `tests/server/*.test.ts` — route handlers, persistence, the model and tool layers, scheduling, retrieval, security boundaries, and client-side modules that do not need a browser | Real Next.js handlers called with `NextRequest`, a temporary SQLite database per file, deterministic model doubles; no network |
+| `npm run test:server` | `tests/server/*.test.ts` — route handlers, persistence, the model and tool layers, scheduling, retrieval, security boundaries, and client-side modules that do not need a browser | Real Next.js handlers called with `NextRequest`, a temporary SQLite database per file, deterministic model doubles and loopback fixtures |
 | `npm run test:e2e` | Chromium cases selected by [playwright.config.ts](../playwright.config.ts), excluding the Electron window files and on-demand suites | A production build served by the standalone server, an isolated database per run, offline model responses |
 | `npm run test:desktop` | `tests/desktop/*.test.ts` — the Electron main process, desktop migrations, packaging and installer checks | The runner first runs the real Electron fixtures (`*-window` and `settings-store`) and the draft writer (`chat-storage-worker`) one file at a time. The remaining tests run two files at a time so parallel migrations cannot saturate the disk during window startup or synchronous draft transfers. |
 | `npm run test:desktop:smoke` | The real Electron window against the prepared standalone runtime: start-up, the page bridge, authentication, persistence across service restarts, backups, media, documents, notifications. `-- --maximized` starts the window maximised | The packaged-style runtime in an isolated profile; no model calls |
@@ -23,7 +23,7 @@ On a clean checkout, run `npm ci`, `npm run db:generate` and `npx playwright ins
 | `npm run typecheck` | Application code (strict `tsconfig.json`) and tests (`tests/tsconfig.json`, which extends it) | — |
 | `npm run lint` | ESLint over the repository | — |
 
-The following suites run on demand outside the ordinary test and CI runs. The browser visual, performance and real-model suites compile the desktop migrator and prepare a fresh standalone runtime once during setup. Each scenario starts its own isolated service and checks readiness. A failed build stops the run before any scenario starts.
+The following suites run on demand. Windows CI also runs the interrupted reply scenarios in Electron after building the desktop runtime. The browser visual, performance and real-model suites compile the desktop migrator and prepare a fresh standalone runtime once during setup. Each scenario starts its own isolated service and checks readiness. A failed build stops the run before any scenario starts.
 
 | Command | What it does |
 | --- | --- |
@@ -36,7 +36,7 @@ Regenerate Prisma after a schema change. After a dependency change, verify a cle
 
 ## How each layer works
 
-**Server tests** call the application's own route handlers; no HTTP server runs. Each file creates and removes its own SQLite database. Model calls go to deterministic doubles, and the `offline-http.ts` preload refuses any outbound `fetch` that a test has not matched. The TypeScript loader (`tests/helpers/register-typescript.ts`) resolves `@/` imports and maps `next/server` and `next/headers` to their entry points; it must not call `require.resolve()` inside its resolve hook, which re-enters the hook on newer Node versions. The application has no test switch of its own.
+**Server tests** call the application's route handlers directly. Extension tests can start a loopback service to count real HTTP requests and simulate lost replies. Each file creates and removes its own SQLite database. Model calls go to deterministic doubles. The isolated standalone server's `offline-http.ts` preload refuses outbound `fetch` calls except for matched fixtures and an explicitly allowed loopback service. The TypeScript loader (`tests/helpers/register-typescript.ts`) resolves `@/` imports and maps `next/server` and `next/headers` to their entry points. Calling `require.resolve()` inside its resolve hook re-enters the hook on newer Node versions. The application has no test switch of its own.
 
 **Browser tests** compile the desktop migrator and build the application into `.desktop-runtime`. The default suite starts one shared service per run. Each run gets its own `.desktop-data/test/e2e-<UUID>/` (database, media, storage state), an OS-chosen loopback port, and a pinned test-only access cookie installed by the global setup. Tests that need their own service (restarts, a clean database, real HTTP all the way down) start one with `startStandaloneServer` from `tests/helpers/standalone-server.ts`, which owns a directory under `.desktop-data/test/http-*` and removes only that. Builds and offline services clear inherited model credentials. The offline fixture supplies model responses. Use `-- --grep "@integration"` for the flows that go through real HTTP and SQLite. Use `--repeat-each=3` to check that a test repeats cleanly.
 
@@ -54,6 +54,7 @@ Build once for the current source. Run the caption and smoke checks together wit
 npm run desktop:build
 npm run test:desktop:window
 npm.cmd run test:desktop:window:e2e -- --grep "@desktop"
+npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-turn-recovery.spec.ts
 npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-subagent-context.spec.ts
 npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-conversation-filters.spec.ts
 npm.cmd run test:desktop:window:e2e -- --grep "@perf"
@@ -75,13 +76,13 @@ Window runs print the test list and write `test-results/e2e-<UUID>/results.json`
 
 ## Continuous integration
 
-CI runs static and database checks, four server-test shards, five browser shards, and desktop packaging and smoke tests as separate jobs. A server shard is reproduced locally with:
+CI runs static and database checks, five server-test shards, five browser shards, and desktop packaging and smoke tests as separate jobs. To reproduce the first server shard locally, run
 
 ```bash
-node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 --test-shard=1/4 tests/server/*.test.ts
+node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 --test-shard=1/5 tests/server/*.test.ts
 ```
 
-Run shards 1 to 4 for the whole server suite. With `CI=true`, use `npm.cmd run test:e2e -- --shard=1/5` through `--shard=5/5` for the browser matrix. Each shard uses two workers, no retries and the same timeouts as local runs. Report local and hosted results separately. See [CI validation](ci-validation.md) for matching CI's Node, npm and environment.
+Run shards 1 to 5 for the whole server suite. With `CI=true`, use `npm.cmd run test:e2e -- --shard=1/5` through `--shard=5/5` for the browser matrix. Each shard uses two workers, no retries and the same timeouts as local runs. Report local and hosted results separately. See [CI validation](ci-validation.md) for matching CI's Node, npm and environment.
 
 ## Writing reliable tests
 
@@ -103,7 +104,7 @@ Run shards 1 to 4 for the whole server suite. With `CI=true`, use `npm.cmd run t
 | Delegation, context modes and background reports | `subagents`, `subagent-reports` | `subagents` | `subagent-migration`, `desktop-subagent-context`, `desktop-turns` |
 | Chat page behaviour | `chat-client`, `chat-modules`, `composer-invocation`, `ui-fixes` | `chat-actions`, `composer-tools`, `message-navigation`, `thinking`, `stream-responsiveness`, `interaction-*` | — |
 | Context, compaction, memory | `context*`, `background-compaction`, `memory-document`, `memory-lifecycle`, `prompt-*` | `context-organizing`, `memory-document`, `usage-source` | `summary-migration`, `desktop-memory` (window) |
-| Tools, terminal, approvals | `tool-*`, `terminal*`, `approval-rules`, `run-steps`, `agent-budget` | `terminal`, `tool-execution`, `execution-*`, `chat-permissions` | `terminal-migration` |
+| Tools, terminal, approvals | `tool-*`, `terminal*`, `approval-rules`, `approval-evidence`, `project-files*`, `workspace-path-context`, `workspace-changes`, `restart-recovery`, `run-steps`, `agent-budget` | `terminal`, `tool-execution`, `execution-*`, `chat-permissions` | `terminal-migration`, `desktop-turns`, `desktop-workspace-paths` |
 | Documents and knowledge | `document*`, `knowledge-*`, `retrieval-diagnostics` | `document*`, `knowledge-*` | `document-*-migration` |
 | Tasks and scheduling | `tasks`, `scheduler-fixes` | `tasks-ui` | `task-*` |
 | Models, providers, usage | `model-*`, `providers-fixes`, `deepseek-*`, `openrouter-*`, `catalog-pricing` | `model-*`, `account-settings` | `model-usage-migration` |
@@ -113,27 +114,144 @@ Run shards 1 to 4 for the whole server suite. With `CI=true`, use `npm.cmd run t
 | Security and access | `security`, `access-fixes`, `local-entry`, `directory-grants` | `auth-security`, `server-diagnostics` | `bundle-boundary`, `service-environment` |
 | Interface, motion, language | `motion-tokens`, `locale`, `locale-messages`, `tooltip-placement` | `ui-transitions`, `settings-*`, `title-bar-layout`, `sidebar-*`, `i18n`, `keyboard` | `window-*`, `startup-*`, `workspace-transparency`, `desktop-window`, `desktop-overlay-motion`, `desktop-command-palette` |
 
+### Integration checks
+
+Use these cases to check what actually ran, which result reached the model and what the user can recover. The server files run in the ordinary Node test shards. Each offline model supplies requests and text. RiA handles the approval, execution and persistence. For a focused run, use the test file directly.
+
+```powershell
+node --import ./tests/helpers/register-typescript.ts --test tests/server/approval-evidence.test.ts
+```
+
+| User action and suite | Conditions under test | Independent checks |
+| --- | --- | --- |
+| Retry a command · [command-progress](../tests/server/command-progress.test.ts), [repeated-tools](../tests/server/repeated-tools.test.ts), [terminal-background](../tests/server/terminal-background.test.ts) | Repeat a failed command, change the command or wait for background output. Resume after approval or a restart. | Inspect the next prompt and available tools. Count approvals, processes and persisted results. A fourth identical failure with complete evidence prevents a fifth launch. |
+| Recover an interrupted reply · [turn-reader](../tests/server/turn-reader.test.ts), [model-dispatch](../tests/server/model-dispatch.test.ts), [chat-lifecycle](../tests/server/chat-lifecycle.test.ts), [desktop-turn-recovery](../tests/e2e/desktop-turn-recovery.spec.ts) | Drop the initial or resumed connection. Stop while reconnecting, release a normal reply or send an upstream error without closing the stream. | Compare visible text, stop controls, request counts, usage and saved command results before and after reload. A failed model stream settles once and pending tools stay idle. |
+| Read and edit workspace files · [desktop-workspace-paths](../tests/e2e/desktop-workspace-paths.spec.ts), [approval-evidence](../tests/server/approval-evidence.test.ts), [project-files-chat](../tests/server/project-files-chat.test.ts) | Reread a changed file using a different relative spelling and the old hash. After an edit preview, replace the target with identical bytes, change its contents or revoke access. Compare a declined edit with an approved edit. | Match the conflict and fresh hash in the model request and reloaded execution details. A stale decision never reaches the writer. Compare the target and its neighbour byte for byte, count edit executions and verify the checkpoint hashes. |
+| Recover after a write · [approval-evidence](../tests/server/approval-evidence.test.ts), [restart-recovery](../tests/server/restart-recovery.test.ts) | Disconnect the reader after the edit commits or reject the SQLite step receipt. Repeat the decision and the original submission. Separately, seed interrupted runs from an earlier process. | Reattachment reads the same run. The file changes once, the next prompt gets its hash and an unsaved step stays unverified. Repeating an unresolved delegated write requires another decision. |
+| Switch conversations or reload · [parallel-conversations](../tests/e2e/parallel-conversations.spec.ts) in Chromium, [desktop-turns](../tests/e2e/desktop-turns.spec.ts) and [desktop-restore](../tests/e2e/desktop-restore.spec.ts) in Electron | Interleave answers, delay a stop from another window and approve in one window. Compare a normal edit with a truncated proposal and restart after a workspace restore. | Check the active controls, saved messages and file contents. A stale stop leaves the next turn active. Old drafts and queues stay outside the restored workspace. |
+| Delegate and schedule work · [subagents](../tests/server/subagents.test.ts), [tasks](../tests/server/tasks.test.ts), [scheduler-fixes](../tests/server/scheduler-fixes.test.ts) | Release child reports after the parent answers. Stop a scheduled invocation during a separate manual turn. Race two polls or exhaust the daily budget. | Check notice ownership, delivery counts, the manual turn's abort signal, run status and model usage by source. A skipped run sends no model request. |
+| Continue after a model error · [context-compaction](../tests/server/context-compaction.test.ts), [model-call-controls](../tests/server/model-call-controls.test.ts) | Refuse an oversized prompt before or after visible output. Follow a multi-file task across reload. | Inspect the smaller prompt and retained instructions. Count attempts and use the temporary workspace's execution log to detect repeated work. |
+| Approve an extension call · [approval-evidence](../tests/server/approval-evidence.test.ts), [extensions](../tests/server/extensions.test.ts) | A loopback HTTP service accepts the entire POST and either replies or drops the connection. Submit the same decision again. | Count requests at the receiver. A single POST reaches it. Lost replies leave an error in the next prompt and an unverified result in storage. |
+| Replace or restore documents · [document-ocr](../tests/server/document-ocr.test.ts), [backup-documents](../tests/server/backup-documents.test.ts) | Deliver an old OCR result, change a document during backup or abort a restore inside the replacement transaction. | Compare the current PDF bytes, chunks and workspace version. Reopen the previous backup and verify a later restore succeeds. |
+
+Record the first failed assertion with the scenario, event order, run or tool call ID and actual counts. Use synthetic data for traces. Check suite selection with `--list` and use the execution report for passes and skips. Report local runs, hosted jobs, installed Windows checks and paid provider results separately. Offline usage rows establish request attribution only.
+
 ## Real model scenarios
 
 Run `npm run test:real -- --list` to list the available cases without providing a key, building the runtime or calling a model.
 
 `npm run test:real` runs paid `@real` scenarios in Chromium. Choose `openrouter` or `deepseek` and an exact chat model ID from that provider's current catalogue. The runner reads `RIA_REAL_API_KEY` or asks for the key without echoing it. Keep keys out of commands and reports. The fixture checks the OpenRouter key status and requires a positive remaining limit when the provider returns one. It checks that the selected provider's catalogue refresh succeeded and lists the model before registering it.
 
-Each scenario starts its own service with a temporary database and the selected chat model (`tests/helpers/real-model.ts`). Use one worker. The runner collects the application's reported usage after each test and keeps the total in the run's temporary directory across worker replacements. Once known charges reach `--max-usd` (default $0.05), it skips the remaining tests. A test can include multiple attempts and exceed this threshold. Calls of unknown cost are counted separately. Use a provider limit for a hard cap. If a worker exits without settling a started test, the next worker stops before making more calls.
+Each test starts an isolated service with a temporary database and the selected chat model. Use one worker. The service reserves part of `--max-usd` (default $0.05) before each model request, including retries, fallbacks and calls from sub-agents. Text estimates use the serialized input size, the quoted rates and the output limit. A large output limit alone can exceed the available budget. An unpriced request reserves the entire remainder. Actual prices, media and provider tools can exceed estimates. Use a provider limit for a hard cap.
+
+The service records requests and receipts in `test-results/e2e-*/real-*.requests.jsonl`. It releases unused reservations on settlement and stops sending on missing charges, invalid receipts, rate limiting or a charge above the reservation. A restart with an open reservation also stops dispatch. At teardown the runner checks the ledger against SQLite and cumulative OpenRouter key usage. A delayed balance leaves the full recorded spend in the budget. Unexpected extra usage stops further tests. Keep the key dedicated to the run and check the final balance before starting another run.
+
+A local budget refusal records the estimate and available amount and prevents network retries and model fallback. A refusal linked to an application attempt is classified as `dispatch-stopped`. The trace retains the attempt. Call counts, token totals and unknown charges exclude confirmed local refusals with no outbound request or reported cost. The runner stops the isolated service before checking its committed usage so SQLite can recover an interrupted transaction.
+
+DeepSeek's catalogue provides no rate. Set both `RIA_REAL_INPUT_PER_MILLION` and `RIA_REAL_OUTPUT_PER_MILLION` in USD per million tokens to allow estimates from token receipts. These retain the configured cost source. Without prices or reported USD usage the first unknown charge stops the run.
 
 `real-conversations.spec.ts` checks message identities and saved replies across four simultaneous conversations, reload, stop and follow-up. `real-steering.spec.ts` holds a local extension's response while the user revises the request. It checks that the same turn uses the revised instruction, calls the extension once and restores the correct answer on reload. In delegation scenarios the evaluator waits for background reports and includes the resulting parent replies before removing the workspace.
 
 `real-eval.spec.ts` (`@eval`) scores observable results against fixed scenarios. Set `RIA_EVAL_REPEATS` (default 3) for repeated scenarios. Longer restart and verification cases run once. The configured Playwright reporter records the selected plan, Git revision, working tree status, provider, model and threshold before workers start. Attempts append start and result events to `RIA_EVAL_OUT` (default `.desktop-data/eval/latest.jsonl`). Keep the configured reporter when collecting results. Replacing it with `--reporter=list` loses the plan.
 
+For interrupted evaluations, use a new `RIA_EVAL_OUT` and pass `--resume-from <prior.jsonl>` with the same model, provider, selection and repeat count. The previous file must contain one suite. The runner rejects a nonempty output file. Only planned rounds with no start or result are eligible. A budget stop leaves subsequent rounds unstarted even within the same test. Completed, failed and interrupted attempts stay in the original log. For another interruption, resume from the latest run. Check prior spend and set the remaining budget explicitly. A resume starts a new budget.
+
+For ordinary knowledge questions, `sourceReturned` records whether the search supplied a passage from the requested document. `sourceLinked` checks for its exact URL in the reply. `cited` also requires the filename as the Markdown label. The structured output cases check their requested format separately, including schemas that have no place for a source.
+
+### Selecting evaluations
+
+All 94 scored tests are registered by default. They cover 118 distinct scenarios. Select them with `-g "@eval"` or narrow the run by tag. Both `@eval` and unfiltered `test:real` include the 33 practical tests and 15 sub-agent context comparisons. A full run can incur additional charges, especially for multi-turn work. Use `-g "@eval" --grep-invert "@context-modes"` for the 79 tests outside the context comparisons.
+
+The counts below refer to Playwright tests. A test can score multiple scenarios and carry several tags. Matching more than one tag in the same run selects the test once.
+
+| Area | Tags and test counts |
+| --- | --- |
+| Fixed comparisons and practical work | `@baseline` (12), `@practical` (33), `@workflow` (40) |
+| Conversation and sources | `@conversation` (3), `@quick-chat` (1), `@research` (2), `@knowledge` (3), `@memory` (3) |
+| Files and terminal | `@workspace-files` (7), `@workspace-tasks` (8), `@terminal-evidence` (9), `@terminal-operations` (14) |
+| Builds and revisions | `@build-diagnostics` (4), `@toolchain` (1), `@project-verification` (2), `@edit-conflict` (2), `@document-revision` (1) |
+| Tool use and longer tasks | `@tool-selection` (2), `@approvals` (4), `@checklist` (4), `@scheduled-tasks` (2), `@compaction` (4), `@recovery` (9) |
+| Delegation and background reports | `@delegation` (21), `@handoff-verification` (2), `@context-modes` (15), `@report-retrieval` (4), `@report-analysis` (14) |
+| Image requirements | `@image-model` (3) needs an image model. `@vision` (2) needs a chat model with image input. `@image-inspection` (2) compares inspection with and without image input. |
+
+Preview the selection without contacting a provider. Use the runner directly for expressions containing shell metacharacters on Windows.
+
+```powershell
+npm.cmd run test:real -- --list -g "@eval"
+npm.cmd run test:real -- --list -g "@baseline"
+npm.cmd run test:real -- --list -g "@practical"
+npm.cmd run test:real -- --list -g "@eval" --grep-invert "@context-modes"
+
+# Terminal operations and workspace tasks, with shared repairs counted once.
+node scripts/on-demand.mjs real --list -g "@terminal-operations|@workspace-tasks"
+# All terminal operations and log evidence cases, including delegated checks.
+node scripts/on-demand.mjs real --list -g "@terminal-operations|@terminal-evidence"
+# Only the delegated log audit.
+node scripts/on-demand.mjs real --list -g "(?=.*@delegation)(?=.*@terminal-evidence)"
+# Only code review with forked context.
+node scripts/on-demand.mjs real --list -g "(?=.*@task-review)(?=.*@mode-fork)"
+```
+
 For a repeatable comparison, select `@baseline` in `real-eval.spec.ts`. With `RIA_EVAL_REPEATS=1`, the 12 tests register 15 scored attempts. They cover conversation, code repair and navigation, cited handoffs, corrections, unattended work, restart, repeated compaction, tool discovery and delegation. The background evidence case seeds finished reports in the temporary database. It measures the parent finding a detail in the middle of a report. It excludes generating the reports and running the children. Use the same checkout configuration, model, provider, context settings, inputs and repeat count on both sides. Record the revision and preserve separate result files for each run.
 
-To compare [sub-agent context modes](subagents.md#choosing-context), set `RIA_EVAL_SUBAGENT_CONTEXT=1` and select `tests/e2e/real-eval.spec.ts -g "@subagent-context"` with the real-model runner. This selects nine independent tests, one run per combination of mode and task. Each seeds the same earlier messages for a code review, a revision or a lookup. Select `-g "@handoff-transfer"` separately for six further checks covering a strict CSV export and a comparison that explicitly requires prior values and attribution.
+### Sub-agent context comparisons
 
-Start with `-g "subagent-context-review-fork"` to measure one case. Check the selected and actual mode, child report and final answer, file integrity, extra reads, time to the first child tool and usage. The count of missing conversation inputs in the brief helps diagnose omissions. Inherited context may supply them, so this metric alone does not determine the score. The content checks cover the entire report and response, including surrounding explanations. Use a separate results file for each trial and unset the flag afterwards.
+Select `@context-modes` for all 15 comparisons of [sub-agent context modes](subagents.md#choosing-context). Each task starts with the same earlier messages across modes and runs once per mode per Playwright repetition. The 15 comparisons are separate from both `@baseline` and `@practical`.
 
-To compare report retrieval, run `tests/e2e/real-eval.spec.ts -g "inside a long background report|long background ledgers|repeated background records" --repeat-each=2` with the same real-model options on each build. The cases cover a single detail, distracting identifiers, chronological order and matching two conditions. Each checks the exact answer, original evidence from the selected report, delivery and absence of new work. Compare total input across all model requests and the largest individual request. Keep failures in the totals and report provider charges separately because prompt caching can vary.
+| Selection | Tags | Tests |
+| --- | --- | ---: |
+| Code review, revision and lookup | `@subagent-context` | 9 |
+| Strict CSV export and a comparison requiring prior values and attribution | `@handoff-transfer` | 6 |
+| One mode across all tasks | `@mode-fresh`, `@mode-summary`, `@mode-fork` | 5 per tag |
+| One task across all modes | `@task-review`, `@task-revision`, `@task-lookup`, `@task-catalog`, `@task-comparison` | 3 per tag |
 
-`reportReads` counts successful reads by ID, including searches. `firstEvidenceRead` gives the first read that supplied the required passage, or zero if none did. It does not prove the model checked every candidate. `multipleExcerpts` counts searches with several passages. Nearby hits can share a passage. Inspect empty searches, other reports, repeat queries and continuation counts separately. Search continuation uses `nextSearchOffset` with the same ID and literal. Full JSON pages use a separate `nextOffset`.
+Check the selected and actual mode, child report and final answer, file integrity, extra reads, time to the first child tool and usage. The count of missing conversation inputs in the brief helps diagnose omissions. Inherited context may supply them, so this metric alone does not determine the score. The content checks cover the entire report and response, including surrounding explanations. Use a separate results file for each trial.
+
+### Background report evaluation
+
+To compare report retrieval, run `-g "@report-retrieval" --repeat-each=2` with the same real-model options on each build. The cases cover a single detail, distracting identifiers, chronological order and matching two conditions. Each checks the exact answer, original evidence from the selected report, delivery and absence of new work. Compare total input across all model requests and the largest individual request. Keep failures in the totals and report provider charges separately because prompt caching can vary.
+
+`reportReads` counts successful reads by ID, including searches. `firstEvidenceRead` gives the first read by which all required passages were available, or zero if incomplete. `multipleExcerpts` counts searches with several passages. Nearby hits can share a passage. Search continuation uses `nextSearchOffset` with the same ID and literal. Full JSON pages use a separate `nextOffset`. `rejectedSearchCursors` counts explicit cursor rejections even after recovery. `repeatedCalculations` counts repeated queries on the same source, ignoring filter order and changes to the proposed answer. A repeated call may be useful after context loss.
+
+The report summary separates the following checks. Run `node --import ./tests/helpers/register-typescript.ts --test tests/harness/evaluation.test.ts tests/harness/report-evaluation.test.ts tests/harness/report-visibility.test.ts tests/harness/real-budget.test.ts` to check scoring, visible evidence and request accounting offline.
+
+- **Ordered values** checks the sequence of identifiers or numbers in the last answer step, including duplicates. When step data is absent it uses the saved visible text. **Format** checks the entire visible reply for the requested number of values, syntax and separator. These checks describe the text even if delivery failed. Review ambiguous prose manually, especially negations or discussion of several candidates.
+- **Answer reported** requires a successful saved message with a `reported` disposition and success of any linked final run. **Strict passes** retain the exact reply, source evidence, allowed tools, delivery of the seeded reports and execution checks. A correct reply can still carry an unverified disposition. A held action from the current task can block delivery. Reading an earlier report in a new manual question leaves its held actions unexecuted and allows the answer to be reported.
+- **Direct coverage** counts required passages in saved `checkSubagents` results from the target report. The evaluator replays searches, follows returned cursors and respects the saved limit on visible matches. **Evidence** also accepts matching excerpts from a replayed `analyzeReport` result, including adjacent records. A scan total adds no direct coverage. Saved results cannot prove every passage reached the model after context compression.
+- **Verified calculation** requires one call with the correct source, a declared query and its full expected scope, a matching result and a successful replay on the original body. The individual columns can reflect different calls. A replay can reproduce an incorrect query or an unavailable result. The evaluator accepts reordered literal filters and ignores the proposed `verify` value when comparing conditions. A different extraction pattern needs an explicit alternative for this strict check.
+- **Any scan** counts tasks with at least one calculation call among attempts with a known call count. Direct reads are measured separately on attempts with no scan. **Usable** requires a non-null value reproduced on the target body. Whole-answer query and evidence ratios include only attempts with a scan and a declared whole-answer calculation. A dash indicates that the metric was not measured.
+- **Same evidence** includes verified calculations. For other queries the evaluator replays the declared plan, checks its expected scope and answer, then compares the operation, unit, qualifying line numbers, relevant neighbors, every occurrence by line, column and length before ranking or deduplication, and the selected position. The first and last nonblank lines in range must match before record and row filters apply. Inclusive endpoints and adjacent exclusive markers can delimit the same interval. An empty set of occurrences requires strict verification. Agreement applies only to that source version. It cannot prove that the conditions generalize to other reports. Neither score changes the strict pass criteria.
+- **Calculation attempts** include saved calls that never produced a result. The summary separates invalid recorded inputs, tool errors, missing receipts, mismatched report identifiers and reproducible but inconclusive scans. A redacted input alone cannot establish that the arguments were invalid. Per-call diagnostics retain issue categories and known field names without argument values or error text. A later successful calculation can still supply evidence.
+- **Component checks** score each requested position independently, both for strict verification and for matching source evidence. The order in which the calls finish is irrelevant. The summary separately checks the order of values in the final answer. Correct values after verification show agreement and do not establish how the model arrived at the answer.
+- **Final request** checks that the query and result survived together. A compact calculation can retain its result without retaining any example passages. A zero count can also have no examples. A missing final request leaves visibility unknown.
+- **Passed and reported** requires both a strict pass and a reported reply among attempts with a measured disposition. The next column counts correct reported replies with a matching calculation or complete set of component results in the final request, among measured attempts with known visibility. The last column shows how often these replies lacked required passages across the turn. A full scan can supply the value while showing only two examples. The original evidence requirement still applies.
+- **Repeated calls and stops** count repeated scans, searches, repeated continuations and rejected cursors separately. Changed conditions can justify another scan. Recovery can justify a repeated read. A saved empty final step can coincide with an output limit or provider failure. Missing replies and unrecorded stop data stay outside the corresponding measurements.
+
+### Practical workflows
+
+Select all 33 with `-g "@practical"` or choose a group below. Each practical test runs once per Playwright repetition. These cases are separate from `@baseline`. The terminal and workspace groups share three repair tests, so their union selects 19 tests.
+
+| Selector | Tasks | Evidence |
+| --- | --- | --- |
+| `@report-analysis` | 14 | Immediate neighbors, reverse and filtered order, empty selections, repeated and compound tags, signed totals with exclusive and inclusive endpoints, and IDs shared across groups. Includes several IDs per row, whole-row exceptions, cancelling amounts outside an interval and reverse selection after checking neighbors. Proposed edits stay outside the evidence. |
+| `@terminal-operations` | 14 | A permanent failure, one permitted retry, a background stderr diagnostic, separate working directories, a pricing repair, build diagnostics, two project repairs, a delegated log audit and two decisions about rerunning incomplete work. |
+| `@handoff-verification` | 2 | Inspect two saved background results by ID. The same success text appears in a completed report and a truncated one. Reuse completed work and rerun only the incomplete check. |
+| `@build-diagnostics` | 4 | Three Node fixtures simulate compiler diagnostics inside real child processes. Distinguish a masked failure from a warning, then trace a first error and a distant result on the same stderr log. The fourth test runs the local toolchain. |
+| `@toolchain` | 1 | Probe for GCC and Python 3. Run the available checks in order, separating a successful C syntax check from a failing Python assertion. Missing tools must be reported as unavailable. Compare runs with matching `gccAvailable` and `pythonAvailable` values. |
+| `@workspace-tasks` | 8 | Pricing, reconciliation after a cutoff correction, a narrowed configuration rollout, project verification, conflicting edits and document revision. Check each turn, including original files, write receipts, readbacks and final contents. |
+| `@project-verification` | 2 | Diagnose without edits. After approval, track progress, change three files in one batch, review the run diff and execute targeted and full tests. In one variant a separate assertion still fails. Report the actual scope of success and stop. |
+| `@edit-conflict` | 2 | A concurrent edit changes either an independent field or the approved field. Refresh before writing or recover from a version conflict. Preserve the newer value and stop if the target itself changed. |
+| `@document-revision` | 1 | Across four turns, draft a notice, correct it, create a checklist and return to the notice after another editor adds a note. Preserve both the user edit and the checklist. |
+
+The delegated log audit links one foreground child to its saved command and two searches in the original stdout. The parent must read the release policy and apply it to the difference between the two readings. The separate long PowerShell output test under `@terminal-evidence` requires the failing test and the adjacent assertion from the same log.
+
+Search steps record the returned line numbers in `matchedLines`. An echoed term alone cannot prove a hit. Older child records without these positions cannot verify the delegated searches. For a retry, the next command must come from a later model step after the temporary failure. Calls requested together can execute in sequence while the model still lacks the first result. A background line count needs an affirmative answer and complete output from the same command. Source CSV files can be read as cells. After a write, verification requires reading back the exact saved CSV text.
+
+Run the scripted route tests locally with `node --import ./tests/helpers/register-typescript.ts --test tests/server/practical-evaluation.test.ts`. These use synthetic model decisions, the chat route, local tools, temporary files, real processes and SQLite. On Windows the terminal uses the desktop PowerShell path. The toolchain test uses installed tools only. The long PowerShell script integration test runs on Windows. The summary counts command calls, status checks, stops and log reads separately. A successful status check can report a failed process. Each saved diagnostic must match the command, stream, original line number and text.
+
+### Running model comparisons
+
+Real-model scenarios keep thinking enabled and leave reasoning effort at the selected model's default. Check for overrides before reusing an older evaluation script.
 
 Check the provider's remaining quota first. Run the ordinary conversation alone, inspect its report and compare the charge with provider billing before deciding how many more tests to run.
 
@@ -141,11 +259,17 @@ Check the provider's remaining quota first. Run the ordinary conversation alone,
 $modelId = Read-Host "OpenRouter model ID"
 $env:RIA_EVAL_REPEATS = "1"
 $env:RIA_EVAL_OUT = ".desktop-data/eval/sample.jsonl"
-npm.cmd run test:real -- --provider openrouter --model $modelId --max-usd 0.05 --max-failures=1 tests/e2e/real-eval.spec.ts -g "workflow: answer a general knowledge"
+npm.cmd run test:real -- --provider openrouter --model $modelId --max-usd 0.05 --max-failures=1 -g "@quick-chat"
 node scripts/eval-report.mjs $env:RIA_EVAL_OUT
 ```
 
-Each invocation of `test:real` starts a fresh spending threshold. For the baseline comparison, keep the same model and repeat count and choose a budget based on the sample.
+Each invocation of `test:real` starts a fresh spending budget, including a resumed run. For the baseline comparison, keep the same model and repeat count and choose a budget based on the sample.
+
+Check the test outcomes and billing message above the scenario table. Several answers can pass in a single Playwright test whose teardown later fails. A missing test outcome is shown as unknown. A provider usage counter can lag the final request. Reconcile the request receipts with the updated provider usage before starting a new run. A billing stop remains visible even when all the graded answers passed.
+
+An image edit requires a new generated image saved in the same conversation. Both the tool input and the saved generation record must refer to the original. A skipped call supplies no image, even if it contains the requested reference.
+
+Resuming skips an image edit if the previous workspace held the only copy of its source image. The report counts the edit as unstarted with reason `dependency-unavailable`. The separate question about drawing can still run. Resuming never submits the original image generation again.
 
 ```powershell
 $env:RIA_EVAL_OUT = ".desktop-data/eval/baseline.jsonl"
@@ -153,38 +277,41 @@ npm.cmd run test:real -- --provider openrouter --model $modelId --max-usd 0.05 -
 node scripts/eval-report.mjs $env:RIA_EVAL_OUT
 ```
 
-For a single handoff trial, use the same model and enable the extra scenarios only for this run.
+For a single handoff trial, select the task and context mode together.
 
 ```powershell
 $env:RIA_EVAL_OUT = ".desktop-data/eval/review-fork.jsonl"
-$env:RIA_EVAL_SUBAGENT_CONTEXT = "1"
-try {
-  npm.cmd run test:real -- --provider openrouter --model $modelId --max-usd 0.05 --max-failures=1 tests/e2e/real-eval.spec.ts -g "subagent-context-review-fork"
-} finally {
-  Remove-Item Env:RIA_EVAL_SUBAGENT_CONTEXT
-}
+node scripts/on-demand.mjs real --provider openrouter --model $modelId --max-usd 0.05 --max-failures=1 -g "(?=.*@task-review)(?=.*@mode-fork)"
 node scripts/eval-report.mjs $env:RIA_EVAL_OUT
 ```
 
 The usage table shows provider input and output totals from linked requests, linked summary calls, folds within turns, discovery calls, reads of earlier evidence, agent checks and failed tools. A fold may use several calls. Independent background summaries may lack a usage link. Tool definition size is an estimate averaged across the last step of each saved reply. It includes extension definitions once and never adds to billed tokens. Missing measurements appear as a dash or a count of available samples.
 
+Scoring and usage accounting follow the same saved reply and its linked executions in the conversation. A scheduled prompt must match a single saved user message. If the submission cannot be linked and new charges exist, the evaluator marks the cost incomplete. It never assigns unrelated charges to the attempt.
+
 Run `node scripts/eval-report.mjs <file>` to compare suites. Each table shows the planned count and the actual starts. The pass denominator includes failures, timeouts, interruptions and attempts that never settled. Unstarted cases remain visible separately, including skips and setup failures. Historical one-line results have an unknown planned count. Individual checks count the values actually measured. Small samples show raw elapsed milliseconds. P50 and P95 appear at 20 measured durations. Cost per success divides the cost of all attempts by passes and is omitted if any cost is unknown.
 
 The evaluator matches each submitted message to its saved reply and linked runs in the isolated SQLite database. A restart scenario checks the interrupted execution and its continuation explicitly. The trace retains execution status, offered tools when available, steps, approvals, model calls, context limits and compaction counts. Calls without a usage link are counted separately and excluded from the attributed totals. Their presence marks cost comparisons as incomplete. The JSONL omits answer text, tool inputs and outputs, reasoning and free-form error text. Model and application failures with identifiable causes are separated from environment problems, unmet acceptance checks and unclassified exceptions.
 
-The `workflow:` scenarios cover cited handoffs, code and spreadsheet verification, long context, restart recovery, corrected file organization instructions and a manually triggered unattended task. Where the fixture provides independent evidence, checks count false completion claims, missed constraints, duplicate operations, successful recovery and scripted user interventions. Keep the same model, budget, repeat count and scenario filter when comparing changes.
+When an application request can be linked unambiguously, its transport record distinguishes the saved thinking preference, actual outgoing controls, response model and provider, quantization and reasoning usage. Missing fields remain unknown. Each record includes the tool definition digest, tool count, response batch size and applicable limits. Concurrent calls with ambiguous ownership remain in the spending ledger.
+
+Only synthetic report scenarios explicitly configured to retain replies write a separate `<RIA_EVAL_OUT>.reports.jsonl` file. Match it to the main trace by `attemptId`. It contains the complete visible reply, the last step's text, delivery state and per-call calculation checks. Keep this file local. The summary command reads only the main log.
+
+Report scoring preserves the original whole-turn checks. For a verified final request, `finalFullReport` measures the target body, `finalEvidence` measures required passages and `finalCandidatesComplete` checks the independently specified candidate set before selection or deduplication. A retained tool excerpt or a replayed example can support a passage. Summary text alone cannot. Missing or ambiguous final requests set `finalVisibilityKnown` to false. Unmeasured candidate sets stay out of the denominator.
+
+The `@workflow` scenarios cover cited handoffs, code and spreadsheet verification, long context, restart recovery, corrected file organization instructions and a manually triggered unattended task. This filter also selects the practical workspace and report analysis cases. Where the fixture provides independent evidence, checks count false completion claims, missed constraints, duplicate operations, successful recovery and scripted user interventions. Keep the same model, budget, repeat count and scenario filter when comparing changes.
 
 ```powershell
 $env:RIA_EVAL_OUT = ".desktop-data/eval/workflows.jsonl"
-npm.cmd run test:real -- --provider openrouter --model $modelId --max-usd 0.15 --max-failures=1 tests/e2e/real-eval.spec.ts --grep "workflow:"
+npm.cmd run test:real -- --provider openrouter --model $modelId --max-usd 0.15 --max-failures=1 -g "@workflow"
 ```
 
-The picture scenarios need an image model of the same provider, added to the library and made the default with `--image-model`. The `pictures:` scenario checks drawing, editing by media ID and answering a how-to question without a generation. The `picture inspection` scenarios check the reply with and without visual input. Both use the same real chat model. The latter disables image input in its temporary model library. The usage report includes an OpenRouter image charge when the provider supplies it. The spending threshold uses known costs after each test, so check provider billing when a call has unknown cost.
+The picture scenarios need an image model of the same provider, added to the library and made the default with `--image-model`. The `pictures:` scenario checks drawing, editing by media ID and answering a how-to question without a generation. The `picture inspection` scenarios check the reply with and without visual input. Both use the same real chat model. The latter disables image input in its temporary model library. The usage report includes an OpenRouter image charge when the provider supplies it. Image generation reserves the remaining budget before dispatch. An unknown charge stops subsequent requests until a new run. Check provider billing before resuming.
 
 ```powershell
 $imageId = Read-Host "OpenRouter image model ID"
 $env:RIA_EVAL_OUT = ".desktop-data/eval/pictures.jsonl"
-npm.cmd run test:real -- --provider openrouter --model $modelId --image-model $imageId --max-usd 0.10 --max-failures=1 tests/e2e/real-eval.spec.ts -g "picture inspection"
+npm.cmd run test:real -- --provider openrouter --model $modelId --image-model $imageId --max-usd 0.10 --max-failures=1 -g "@image-inspection"
 ```
 
 ## What tests do not cover

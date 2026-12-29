@@ -32,7 +32,6 @@ const media = await import("@/app/api/media/[id]/route");
 const mediaStats = await import("@/app/api/media/route");
 const mediaCleanup = await import("@/app/api/media/cleanup/route");
 const imageRoute = await import("@/app/api/image/route");
-const videoRoute = await import("@/app/api/video/route");
 const chatRoute = await import("@/app/api/chat/route");
 const messageRoute = await import("@/app/api/conversations/[id]/messages/[messageId]/route");
 const { proxy } = await import("@/proxy");
@@ -148,26 +147,21 @@ test("body limits are enforced even without Content-Length", async () => {
   assert.equal((await imageRoute.POST(tooLarge)).status, 413);
 });
 
-test("image and video generation persist assets and pass reference image bytes to providers", async () => {
+test("image generation persists assets and passes reference image bytes to providers", async () => {
   const input = await createImage();
   const url = `/api/media/${input.id}`;
   process.env.OPENROUTER_API_KEY = "test-provider-placeholder";
-  for (const [route, path, body, kind] of [
-    [imageRoute, "/api/image", { prompt: "Image", inputImages: [{ url, mediaType: "image/png" }] }, "generated-image"],
-    [videoRoute, "/api/video", { prompt: "Video", inputImage: { url, mediaType: "image/png" } }, "generated-video"],
-  ] as const) {
-    const response = await route.POST(request(path, "POST", body));
-    assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
-    const result = await response.json();
-    assert.equal(result.dataUrl, undefined);
-    assert.equal(result.videoUrl, undefined);
-    const stored = await storage.getMediaAsset(result.asset.assetId);
-    assert.equal(stored.kind, kind);
-    assert.equal(stored.description, body.prompt);
-    assert.ok(existsSync(join(process.env.MEDIA_DIRECTORY, stored.relativePath)));
-  }
+  const body = { prompt: "Image", inputImages: [{ url, mediaType: "image/png" }] };
+  const response = await imageRoute.POST(request("/api/image", "POST", body));
+  assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
+  const result = await response.json();
+  assert.equal(result.dataUrl, undefined);
+  assert.equal(result.videoUrl, undefined);
+  const stored = await storage.getMediaAsset(result.asset.assetId);
+  assert.equal(stored.kind, "generated-image");
+  assert.equal(stored.description, body.prompt);
+  assert.ok(existsSync(join(process.env.MEDIA_DIRECTORY, stored.relativePath)));
   assert.ok(providerState.imageCalls.at(-1).files[0].data instanceof Uint8Array);
-  assert.ok(providerState.videoCalls.at(-1).image.data instanceof Uint8Array);
 });
 
 test("generation rejects remote, data and traversal image references", async () => {
@@ -335,6 +329,24 @@ test("missing legacy media stays intact and legacy video paths cannot traverse d
   for (const content of contents) await db.message.create({ data: { chatId: chat.id, role: "assistant", content } });
   assert.deepEqual((await listChatMessages(chat.id)).map((row) => row.content), contents);
   assert.equal(await db.mediaAsset.count({ where: {} }), 0);
+});
+
+test("opening a video with a library URL reuses and indexes its bytes without accepting an image as video", async () => {
+  const chat = await newChat();
+  const video = await storage.createMediaAsset({ bytes: testVideo, mediaType: "video/mp4", kind: "generated-video" });
+  const image = await createImage();
+  const old = (id: string) => encodeMediaMessage({ type: "video-result", videoUrl: `/api/media/${id}`, modelId: "old", text: "Video" });
+  const source = await db.message.create({ data: { chatId: chat.id, role: "assistant", content: old(video.id) } });
+  const mismatch = await db.message.create({ data: { chatId: chat.id, role: "assistant", content: old(image.id) } });
+  for (let read = 0; read < 2; read++) {
+    const rows = await listChatMessages(chat.id);
+    const clip = rows.find(row => row.id === source.id);
+    const invalid = rows.find(row => row.id === mismatch.id);
+    assert.equal(decodeMediaMessage(clip.content)?.assetId, video.id);
+    assert.equal(invalid.content, old(image.id));
+    assert.deepEqual(await db.messageMedia.findMany({ where: { message: { chatId: chat.id } } }), [{ messageId: clip.id, assetId: video.id }]);
+    assert.equal(await db.mediaAsset.count(), 2);
+  }
 });
 
 test("existing legacy videos import into protected storage and raw public URLs are blocked", async () => {

@@ -136,6 +136,41 @@ test("previews stay live but malformed or interrupted tool batches cannot execut
   }
 });
 
+for (const terminal of ["error", "finish-error"] as const) {
+  test(`a fatal ${terminal} cancels an open transport before publishing pending actions`, async () => {
+    let cancels = 0;
+    let waitedForEof = false;
+    const parts: LanguageModelV3StreamPart[] = [
+      { type: "text-start", id: "t" }, { type: "text-delta", id: "t", delta: "Partial" },
+      { type: "text-end", id: "t" }, calls[0],
+      terminal === "error" ? { type: "error", error: new Error("Broken stream") } : finish("error", "error"),
+    ];
+    const provider = new MockLanguageModelV3({ doStream: async () => ({
+      stream: new ReadableStream<LanguageModelV3StreamPart>({
+        pull(controller) {
+          const part = parts.shift();
+          if (part) controller.enqueue(part);
+          // A non-blocking check for an already queued usage receipt is
+          // allowed. Waiting for the provider's next event would hang.
+          else queueMicrotask(() => {
+            if (!cancels) { waitedForEof = true; controller.close(); }
+          });
+        },
+        cancel() { cancels++; },
+      }, { highWaterMark: 0 }),
+    }) });
+    const { reviewed, written, options } = request(provider);
+    const result = streamText({ ...options, onError: () => {} });
+    await result.consumeStream();
+    assert.equal(waitedForEof, false);
+    assert.equal(cancels, 1);
+    assert.equal(provider.doStreamCalls.length, 1);
+    assert.deepEqual(reviewed, []);
+    assert.deepEqual(written, []);
+    assert.deepEqual(slotUsage(), { inUse: 0, waiting: 0 });
+  });
+}
+
 function gateway(deltas: unknown[], reason: string | null = "tool_calls", onSubmit?: () => void, text?: string) {
   return streamGateway([
     ...deltas.map((tool_calls, index) => ({ delta: { tool_calls, content: index === 0 ? text : undefined }, finish_reason: null })),

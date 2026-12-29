@@ -24,7 +24,7 @@ const { readChatRequest } = await import("@/lib/chat/request");
 const { createGrant } = await import("@/lib/local-files/grants");
 const routes: Record<string, any> = {};
 for (const name of ["backups", "backups/[id]", "backups/import", "backups/import/[id]", "models", "usage"]) routes[name] = await import(`@/app/api/${name}/route`);
-for (const name of ["chat", "image", "video", "tools/run", "tools", "memory", "retrieval", "knowledge", "knowledge/[id]", "tasks", "tasks/[id]", "tasks/[id]/run", "tasks/[id]/stop", "tasks/runs", "tasks/notifications", "conversations", "conversations/bulk-delete", "conversations/[id]/export", "conversations/[id]", "conversations/[id]/messages", "conversations/[id]/messages/[messageId]", "media", "media/library", "media/[id]/details", "media/[id]/regenerate", "media/[id]/locate", "media/upload", "media/cleanup", "media/[id]", "local-access", "health"]) {
+for (const name of ["chat", "image", "tools/run", "tools", "memory", "retrieval", "knowledge", "knowledge/[id]", "tasks", "tasks/[id]", "tasks/[id]/run", "tasks/[id]/stop", "tasks/runs", "tasks/notifications", "conversations", "conversations/bulk-delete", "conversations/[id]/export", "conversations/[id]", "conversations/[id]/messages", "conversations/[id]/messages/[messageId]", "media", "media/library", "media/[id]/details", "media/[id]/regenerate", "media/[id]/locate", "media/upload", "media/cleanup", "media/[id]", "local-access", "health"]) {
   routes[name] = await import(`@/app/api/${name}/route`);
 }
 let cookie;
@@ -78,7 +78,7 @@ test("all protected handlers authenticate before parsing invalid bodies", async 
 });
 
 test("JSON handlers validate format and retain size limits outside chat", async () => {
-  const names = ["media/[id]/regenerate", "chat", "image", "video", "tools/run", "memory", "retrieval", "knowledge", "conversations", "conversations/bulk-delete", "conversations/[id]/messages"];
+  const names = ["media/[id]/regenerate", "chat", "image", "tools/run", "memory", "retrieval", "knowledge", "conversations", "conversations/bulk-delete", "conversations/[id]/messages"];
   for (const name of names) {
     resetLimits();
     await expectError(await routes[name].POST(request(name, undefined, { raw: "{" }), ctx), 400, "VALIDATION_ERROR");
@@ -156,21 +156,18 @@ test("chat validates nested messages and options before writes or provider calls
 });
 
 test("media schemas reject invalid options before configuration, storage or generation", async () => {
-  const calls = [providerState.imageCalls.length, providerState.videoCalls.length];
-  for (const name of ["image", "video"]) {
-    const invalid: unknown[] = [null, [], {}, { prompt: " " }, { prompt: 3 }, { prompt: "x", unknown: true }, { prompt: "x".repeat(4001) }];
-    invalid.push(...(name === "video"
-      ? [{ prompt: "x", duration: 1.5 }, { prompt: "x", fps: 121 }, { prompt: "x", aspectRatio: "4:3" }, { inputImage: { url: "data:image/png;base64,AA==" } }]
-      : [{ inputImages: [{ url: "/api/media/../../x" }] }, { inputImages: Array(5).fill({ url: "/api/media/a" }) }]));
-    for (const body of invalid) {
-      resetLimits();
-      await expectError(await routes[name].POST(request(name, body)), 400, "VALIDATION_ERROR");
-    }
-    await expectError(await routes[name].POST(request(name, { prompt: "valid" })), 503, "CONFIGURATION_ERROR");
+  const calls = providerState.imageCalls.length;
+  const invalid: unknown[] = [null, [], {}, { prompt: " " }, { prompt: 3 }, { prompt: "x", unknown: true }, { prompt: "x".repeat(4001) },
+    { prompt: "x", duration: 5 }, { prompt: "x", fps: 24 }, { prompt: "x", inputImage: { url: "/api/media/a" } },
+    { inputImages: [{ url: "/api/media/../../x" }] }, { inputImages: Array(5).fill({ url: "/api/media/a" }) }];
+  for (const body of invalid) {
+    resetLimits();
+    await expectError(await routes.image.POST(request("image", body)), 400, "VALIDATION_ERROR");
   }
-  for (const name of ["image", "video"]) await expectError(await routes[name].POST(request(name, { prompt: "valid", model: { providerId: "openrouter", modelId: "unknown/model" } })), 503, "CONFIGURATION_ERROR");
+  await expectError(await routes.image.POST(request("image", { prompt: "valid" })), 503, "CONFIGURATION_ERROR");
+  await expectError(await routes.image.POST(request("image", { prompt: "valid", model: { providerId: "openrouter", modelId: "unknown/model" } })), 503, "CONFIGURATION_ERROR");
   assert.equal(await db.mediaAsset.count(), 0);
-  assert.deepEqual([providerState.imageCalls.length, providerState.videoCalls.length], calls);
+  assert.equal(providerState.imageCalls.length, calls);
 });
 
 test("tool configuration is checked only after input validation and before planning", async (t) => {
@@ -185,7 +182,7 @@ test("tool configuration is checked only after input validation and before plann
 
 // Each case names the rate-limit policy, the route it protects and one body
 // the route is willing to parse, so the quota is measured on real requests.
-const quotaCases: [string, string, unknown][] = [["chat", "chat", { messages: [textMessage()] }], ["tools", "tools/run", { tool: "convertDocument", input: {} }], ["image", "image", { prompt: "x" }], ["video", "video", { prompt: "x" }], ["upload", "media/upload", {}]];
+const quotaCases: [string, string, unknown][] = [["chat", "chat", { messages: [textMessage()] }], ["tools", "tools/run", { tool: "convertDocument", input: {} }], ["image", "image", { prompt: "x" }], ["upload", "media/upload", {}]];
 for (const [policy, name, body] of quotaCases) {
   test(`${policy} requests enforce a bounded quota with retry information`, async (t) => {
     let now = Date.now();

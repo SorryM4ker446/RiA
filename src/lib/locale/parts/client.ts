@@ -58,7 +58,6 @@ export const clientMessages = {
   "chatApi.deleteMessageFailed": "删除消息失败",
   "chatApi.listToolsFailed": "读取工具目录失败",
   "chatApi.imageGenerateFailed": "图片生成失败",
-  "chatApi.videoGenerateFailed": "视频生成失败",
   "chatApi.readImageFailed": "读取图片失败，无法加入图片附件。",
   "chatApi.persistMessageFailed": "保存消息失败",
   "chatApi.uploadAttachmentFailed": "附件上传失败",
@@ -68,6 +67,9 @@ export const clientMessages = {
 
   // --- chat state hook ------------------------------------------------------
   "chatState.requestFailed": "聊天请求失败，请稍后重试。",
+  "chatState.reconnecting": "连接中断，正在重新接收本轮回复。任务可能仍在后台执行。",
+  "chatState.disconnected": "暂时无法接收回复。任务可能仍在后台执行，可尝试重新连接或停止任务。",
+  "chatState.resumeRead": "重新连接",
   "chatState.loadOlderFailed": "读取更早消息失败",
   "chatState.deleteFailed": "删除失败",
   // Saved as the assistant message body when a stream is cut off, so the text
@@ -106,20 +108,11 @@ export const clientMessages = {
   // and the id is interpolated bare between them.
 
   // --- media generation hook -----------------------------------------------
-  "mediaGen.kindImage": "图片",
-  "mediaGen.kindVideo": "视频",
   "mediaGen.needModel": "请先在设置的“模型”中添加并选择模型。",
-  // "图片生成" / "视频生成" — the kind word above is reused because the noun is
-  // the same one the media filters already show.
-  "mediaGen.defaultTitleSuffix": "生成",
-  "mediaGen.generatingPrefix": "正在生成",
-  "mediaGen.completedSuffix": "生成完成",
-  "mediaGen.failedSuffix": "生成失败，请稍后重试。",
-  "mediaGen.failedShortSuffix": "生成失败",
-  "mediaGen.videoReferenceLimit": "视频生成最多使用 1 个参考图。",
+  "mediaGen.imageCompleted": "图片生成完成",
+  "mediaGen.imageFailed": "图片生成失败，请稍后重试。",
   "mediaGen.untitledFile": "未命名文件",
   "mediaGen.reuseEdit": "继续编辑",
-  "mediaGen.reuseVideoRef": "用作视频参考",
   "mediaGen.attachImageFailed": "加入图片附件失败",
 
   // --- conversations hook (src/features/chat/use-conversations.ts) ---------

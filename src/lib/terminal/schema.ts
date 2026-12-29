@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { autoReviewSchema } from "@/lib/approvals/auto-review-schema";
+import { inspectionCommand, inspectionName } from "./inspect-command";
+import { workspacePathKey } from "@/lib/project-files/relative-name";
 
 // outputBytes bounds the in-memory capture; tailBytes of it keep each stream's latest output.
 // There is no cap on commands running at once: each conversation and task may
@@ -8,6 +10,7 @@ import { autoReviewSchema } from "@/lib/approvals/auto-review-schema";
 // with a real model on a test log whose one failure sat in the middle, 16 KiB found it every time and used about
 // a quarter of the input, while 64 KiB hid the gap and the model reported no failure; the rest is in the log.
 export const TERMINAL_LIMITS = { outputBytes: 64 * 1024, tailBytes: 8 * 1024, modelOutputBytes: 16 * 1024, retainedSessions: 32, retentionMs: 30 * 60_000 } as const;
+export const terminalExcerptCharacters = 440;
 /**
  * The longest a command may be given, and what a command in a run nobody is
  * watching gets when it names no time of its own. In a conversation the person
@@ -23,39 +26,44 @@ export const terminalLogReferenceSchema = z.object({
 });
 export type TerminalLogReference = z.infer<typeof terminalLogReferenceSchema>;
 
-export const backgroundTerminalResultSchema = z.object({
-  status: z.enum(["completed", "failed", "stopped", "timed-out"]),
-  exitCode: z.number().int().nullable(),
-  finishedAt: z.iso.datetime(),
-  stdout: z.string(),
-  stderr: z.string(),
-  outputOmitted: z.boolean(),
-  cwd: z.string().optional(),
-  log: terminalLogReferenceSchema.optional(),
-});
-
-export type BackgroundTerminalOutcome = Pick<z.infer<typeof backgroundTerminalResultSchema>, "status" | "exitCode" | "log" | "cwd"> & { command: string };
 export const terminalBindingSchema = z.strictObject({
   interactive: z.literal(true).optional(),
+  // Absent on pre-versioned history. The executable path stays server-side.
+  shell: z.strictObject({ id: z.string().regex(/^[a-f0-9]{64}$/), label: z.string().min(1).max(100) }).optional(),
   sessionId: z.uuid(), grantId: z.string().min(1).max(200), revision: z.string().min(1), cwd: z.string().min(1).max(4000),
   workspaceRoot: z.string().min(1).max(4000).optional(), directoryIdentity: z.string().optional(),
   instructionsVersion: z.string().regex(/^[a-f0-9]{16}$/).nullable().optional(),
 });
-export const terminalInputSchema = z.strictObject({
+const terminalFields = z.strictObject({
   grantId: z.string().min(1).max(200).describe("grantId of the conversation's workspace folder."),
   cwd: z.string().trim().min(1).max(4000).optional().describe("Initial directory inside the workspace, as a relative or absolute path. Defaults to the workspace root."),
   instructionsVersion: z.string().regex(/^[a-f0-9]{16}$/).optional()
     .describe("Version from listProjectDirectory when the terminal directory has applicable scoped AGENTS.md instructions. Read and follow those instructions before running the command."),
-  command: z.string().trim().min(1).refine(value => !value.includes("\0"), "NUL is not allowed").describe("Complete Windows PowerShell command or script. Approval follows the conversation's approval rule."),
+  command: z.string().trim().min(1).refine(value => !value.includes("\0"), "NUL is not allowed").describe(
+    "Supply exactly one of command or inspectTool. For execution, use PowerShell for this single invocation. When asked to execute a supplied command, copy it verbatim here. " +
+    "Leave out wrappers, retry loops, output formatting and file writes unless explicitly requested. " +
+    "For a script you are asked to write, include only the authorized operations.",
+  ),
   timeoutSeconds: z.number().int().min(1).max(TERMINAL_MAX_TIMEOUT_SECONDS).optional()
     .describe("Optional. Stop the command after this many seconds and return what it printed so far with status timed-out. Set it for a command that may not exit on its own or may hang: a server, a watcher, a network call. Leave it out for builds and tests that end by themselves; in a conversation there is no limit, and a scheduled task stops a command after an hour."),
   interactive: z.boolean().optional()
     .describe("For a program that needs non-secret user input from a pipe. Runs in the background. Only the user can send lines or EOF on its terminal card. No TTY or Read-Host. Unavailable in unattended tasks."),
   runInBackground: z.boolean().optional()
     .describe("Optional. Start the command and return at once with its id while it keeps running: for a server, a watcher, or a long build or test run you want to keep working beside. Read what it printed with checkTerminalCommand (it can wait for the command to end), stop it with stopTerminalCommand; the next turn is told when it ends. Leave it out for commands whose result you need before going on."),
+  inspectTool: inspectionName.optional(),
+  verifyFile: z.string().trim().min(1).max(4000).refine(value =>
+    !/^[\\/]|[:\0\r\n]|(?:^|[\\/])\.\.(?:[\\/]|$)/.test(value) &&
+    workspacePathKey(value).split("/").every(segment => segment && segment !== "."))
+    .optional().describe("For a separate foreground validation of an existing artifact, give its workspace-relative path. Check the contents and print the full SHA-256 of the bytes tested on its own stdout line on success. RiA matches it against the unchanged file. This proves version identity only."),
   binding: terminalBindingSchema.optional(),
   autoReview: autoReviewSchema.optional(),
 });
+export const terminalModelInput = terminalFields.omit({ binding: true, autoReview: true }).partial({ command: true });
+export const terminalInputSchema = terminalFields.refine(input => !input.verifyFile ||
+  (!input.inspectTool && !input.interactive && !input.runInBackground), "File checks require a foreground validation command.")
+  .refine(input => !input.inspectTool ||
+  (inspectionName.safeParse(input.inspectTool).success && !input.interactive && !input.runInBackground &&
+    input.command === inspectionCommand(input.inspectTool)), "A tool inspection requires its exact foreground discovery command.");
 export const terminalLineLimit = 4096;
 export const terminalWriteSchema = z.strictObject({
   revision: z.number().int().nonnegative(),
@@ -72,8 +80,26 @@ export const terminalFileChangeSchema = z.object({
 export type TerminalFileChange = z.infer<typeof terminalFileChangeSchema>;
 export const terminalFileChangesSchema = z.object({ files: z.array(terminalFileChangeSchema).max(100), complete: z.boolean() });
 export type TerminalFileChanges = z.infer<typeof terminalFileChangesSchema>;
+export const backgroundTerminalResultSchema = z.object({
+  status: z.enum(["completed", "failed", "stopped", "timed-out"]),
+  exitCode: z.number().int().nullable(),
+  finishedAt: z.iso.datetime(),
+  stdout: z.string(),
+  stderr: z.string(),
+  outputOmitted: z.boolean(),
+  shell: z.string().max(100).optional(),
+  cwd: z.string().optional(),
+  log: terminalLogReferenceSchema.optional(),
+  fileChanges: terminalFileChangesSchema.optional(),
+});
+export type BackgroundTerminalOutcome = Pick<z.infer<typeof backgroundTerminalResultSchema>, "status" | "exitCode" | "log" | "cwd"> & { command: string };
 export type TerminalSessionView = {
+  fileCheck?: { path: string; status: "matched"; hash: string; bytes: number }
+    | { path: string; status: "unavailable" | "changed" | "digest-mismatch" };
+  toolResolution?: import("./tool-resolution").ToolResolution;
   id: string; grantId: string; command: string; cwd: string; shell: string;
+  /** File changes can be checked in a later reply without the launch binding. */
+  grantRevision?: string;
   /** Paths in fileChanges are relative to this folder, or to cwd for old records. */
   workspaceRoot?: string;
   status: "running" | "completed" | "failed" | "stopped" | "timed-out";
@@ -84,6 +110,8 @@ export type TerminalSessionView = {
   timeoutSeconds?: number;
   /** Started in the background: the call returned while the command kept running. */
   background?: true;
+  /** A saved result without a live terminal session. */
+  historical?: true;
   /** A single-use revision guards against retries and simultaneous sends. */
   stdin?: { revision: number; state: "open" | "sending" | "closed" };
   /** Present when a saved log is available. */
@@ -106,6 +134,8 @@ export type TerminalCommandResult = Omit<TerminalSessionView, "command">;
 /** Only the unread output is delivered by a status check or input write. */
 export type TerminalCommandUpdate = Omit<TerminalCommandResult, "stdout" | "stderr"> & {
   newStdout: string; newStderr: string; omittedBytes?: number;
+  /** Durable excerpts are never counted as new process output. */
+  stdout?: string; stderr?: string;
   modelOutputOmitted?: true; outputEvidence?: TerminalOutputEvidence;
 };
 export const terminalRuntimeAllowed = () => ["desktop", "test"].includes(process.env.APP_RUNTIME ?? "") && (process.platform === "win32" || process.env.APP_RUNTIME === "test");

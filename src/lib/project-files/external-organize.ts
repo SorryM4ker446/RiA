@@ -20,6 +20,7 @@ import { externalFileEntry, externalFileId, filePathKey } from "./external-targe
 import { PROJECT_FILE_LIMITS } from "./inputs/file";
 import { externalOrganizeInput } from "./inputs/external";
 import { publishEditConflict, readBoundVersion, verifyBoundVersion } from "./service";
+import { projectFileVersionHash } from "./text";
 
 export { externalOrganizeInput, externalOrganizeModelInput } from "./inputs/external";
 
@@ -181,7 +182,10 @@ export async function applyExternalOrganize(raw: Input, owner: Owner, signal?: A
         using saved = await checkpoint(entry, null, after);
         return await saved.record(copiedVersion) === "tracked";
       });
-      return [{ ...ref(entry), kind: "created", before: null, after: stats }];
+      // Only a destination inside the selected workspace can replace a
+      // terminal artifact that the model needs to check again.
+      const after = scoped(entry) ? { ...stats, hash: projectFileVersionHash(hash) } : stats;
+      return [{ ...ref(entry), kind: "created", before: null, after }];
     } });
     const remove = { path: source.absolute, action: "remove" as const, apply: async (): Promise<ChangedFile[]> => {
       using saved = await checkpoint(source, metadata!, null);

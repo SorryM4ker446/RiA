@@ -1,10 +1,11 @@
-import type { ModelRef } from "@/lib/models/preferences-schema";
+import { libraryModel, type ModelRef } from "@/lib/models/preferences-schema";
 import type { Extension } from "@prisma/client";
 import { db } from "@/db";
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
 import { getModelProvider } from "@/lib/models/providers";
+import { imageModelUnavailable } from "@/lib/media/limits";
 import { activeSkillPackages } from "@/lib/plugins/store";
 import { settingsHref } from "@/lib/settings/sections";
 import { terminalRuntimeAllowed } from "@/lib/terminal/schema";
@@ -58,8 +59,12 @@ export async function builtinToolAvailability(toolId: string, modelRef?: ModelRe
   }
   if (toolId === "generateImage") {
     // The default image model, as the image mode uses it, from a provider with a key.
-    const ref = (await getModelPreferences()).image.model;
-    const ready = Boolean(ref && await modelInLibrary("image", ref) && getModelProvider(ref.providerId).isConfigured());
+    const preferences = await getModelPreferences();
+    const { model, fallback } = preferences.image;
+    const primary = libraryModel(preferences, "image", model);
+    const unavailable = (item: typeof primary) => item && imageModelUnavailable(item.imageConstraints, item.endpointImageInput);
+    const candidate = unavailable(primary) ? libraryModel(preferences, "image", fallback) : primary;
+    const ready = Boolean(candidate && !unavailable(candidate) && getModelProvider(candidate.providerId).isConfigured());
     return ready ? { available: true, reason: null, configEntry: null } : { available: false, reason: "notConfigured", configEntry: settingsHref("models") };
   }
   if (toolId === "webSearch" && !searchConfigured(modelRef)) {

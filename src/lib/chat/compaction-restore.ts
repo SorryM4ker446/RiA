@@ -34,7 +34,7 @@ type RestoredFile = SummaryState["files"][number];
 
 function namesFile(request: string, file: RestoredFile) {
   const path = file.path.replaceAll("\\", "/").replace(/[.*+?^{}$()|[\]\\]/g, "\\$&");
-  return new RegExp("(?:^|[^\\p{L}\\p{N}_./-])(?<!\\b[a-z]:)" + path + "(?=$|[^\\p{L}\\p{N}_./-]|\\.(?:\\s|$))", "iu").test(request);
+  return new RegExp("(?:^|[^\\p{L}\\p{N}_./-])(?<!\\b[a-z]:)(?:\\./)*" + path + "(?=$|[^\\p{L}\\p{N}_./-]|\\.(?:\\s|$))", "iu").test(request);
 }
 
 /** Most recently modified first, with last use breaking ties. */

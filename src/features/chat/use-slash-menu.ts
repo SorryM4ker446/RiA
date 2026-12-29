@@ -1,5 +1,9 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
-import { localizeMessage, t } from "@/lib/locale";
+import { skillText } from "@/lib/plugins/display";
+import { toolText } from "@/tools/display";
+import { assistantText } from "@/lib/assistants/defaults";
+import { useLocale } from "@/lib/locale/client";
+import { t } from "@/lib/locale";
 import { useOpenSettings } from "@/features/settings/settings-context";
 import { SETTINGS_PARAM, type SettingsSectionId } from "@/lib/settings/sections";
 import { rememberSlashItem, recentSlashItems } from "@/features/chat/slash-recent";
@@ -30,6 +34,7 @@ export function useSlashMenu(options: Options) {
     modelMode, input, setInput, tools, skills, assistants, choice, chooseTool, toggleSkill, applyAssistant, canApplyAssistant, isPending, loadToolCatalog,
     removeLastChoice, handleTextareaKeyDown, textareaRef, allowedToolIds, modelCanCallTools, activeTemplateId,
   } = options;
+  const locale = useLocale();
   const openSettings = useOpenSettings();
   const listId = useId();
   const [caret, setCaret] = useState(0);
@@ -42,10 +47,10 @@ export function useSlashMenu(options: Options) {
     for (const tool of tools) {
       const user = tool.surface.user;
       if (!user || !tool.modeSupport.includes("chat") || (allowedToolIds && tool.surface.template !== "always" && !allowedToolIds.includes(tool.id))) continue;
-      const label = tool.extensionId ? toolLabel(tool) : localizeMessage(tool.displayName);
+      const label = toolLabel(tool, locale);
       const blocked = !tool.available ? t("chat.slash.needsSetup") : user.run === "model" && !modelCanCallTools ? t("chat.slash.modelCannotCall") : undefined;
       items.push({
-        key: `tool:${tool.id}`, group: tool.extensionId ? "plugins" : "tools", label, description: tool.extensionId ? tool.description : localizeMessage(tool.description),
+        key: `tool:${tool.id}`, group: tool.extensionId ? "plugins" : "tools", label, description: tool.extensionId ? tool.description : toolText(tool.id, "description", tool.description, locale),
         meta: tool.extensionName, icon: toolIcon(tool.id, Boolean(tool.extensionId)), chosen: choice.tool?.id === tool.id, blocked, terms: tool.id,
         // A tool waiting on setup leads there; one the model cannot call has nothing to offer.
         run: () => {
@@ -56,21 +61,25 @@ export function useSlashMenu(options: Options) {
         opensSetup: !tool.available,
       });
     }
-    for (const skill of skills) items.push({
-      key: `skill:${skill.packageId}:${skill.skillId}`, group: "skills", label: skill.name, description: skill.description, meta: skill.plugin, icon: SKILL_ICON,
-      chosen: choice.skills.some(item => item.packageId === skill.packageId && item.skillId === skill.skillId), run: () => toggleSkill(skill),
-    });
+    for (const skill of skills) {
+      const text = skillText(skill, locale);
+      items.push({
+        key: `skill:${skill.packageId}:${skill.skillId}`, group: "skills", label: text?.skillName ?? skill.name,
+        description: text?.skillDescription ?? skill.description, meta: text?.name ?? skill.plugin, icon: SKILL_ICON,
+        chosen: choice.skills.some(item => item.packageId === skill.packageId && item.skillId === skill.skillId), run: () => toggleSkill(skill),
+      });
+    }
     for (const template of assistants) {
-      const name = template.builtin ? localizeMessage(template.config.name) : template.config.name;
+      const { name, description } = assistantText(template.id, template.config, locale);
       items.push({
         key: `template:${template.id}`, group: "templates", label: name,
-        description: template.builtin ? localizeMessage(template.config.description) : template.config.description,
+        description,
         blocked: canApplyAssistant ? undefined : t("chat.slash.templateUnavailable"),
         icon: TEMPLATE_ICON, chosen: activeTemplateId === template.id, run: () => void applyAssistant(template.id),
       });
     }
     return items;
-  }, [requested, tools, skills, assistants, allowedToolIds, modelCanCallTools, choice.tool, choice.skills, activeTemplateId, chooseTool, toggleSkill, applyAssistant, canApplyAssistant, openSettings]);
+  }, [requested, locale, tools, skills, assistants, allowedToolIds, modelCanCallTools, choice.tool, choice.skills, activeTemplateId, chooseTool, toggleSkill, applyAssistant, canApplyAssistant, openSettings]);
   const visibleItems = useMemo(() => {
     if (!requested || !slash) return [];
     if (slash.query) return filterSlashItems(allItems, slash.query);

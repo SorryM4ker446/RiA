@@ -1,5 +1,5 @@
 import { failComponentLoad } from "@/lib/server/api-error";
-import { escapeMarkup, plainText, type DocumentNode, type DocumentTree } from "./ast";
+import { escapeMarkup, footnoteLabel, plainText, type DocumentNode, type DocumentTree } from "./ast";
 
 const namespace = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const relationships = "http://schemas.openxmlformats.org/package/2006/relationships";
@@ -53,14 +53,18 @@ export async function wordDocument(tree: DocumentTree, signal?: AbortSignal) {
           return index === 0 && item.checked != null ? result.replace(/(<w:p>(?:<w:pPr>.*?<\/w:pPr>)?)/, `$1${run(item.checked ? "☑ " : "☐ ")}`) : result;
         }).join("")).join("");
       }
-      case "footnoteDefinition": return paragraph(run(`注释 ${node.identifier}：${node.children.map(child => plainText(child, tree)).join("").trim()}`));
+      case "footnoteDefinition": return paragraph(run(`${footnoteLabel(node.label ?? node.identifier, tree)}${node.children.map(child => plainText(child, tree)).join("").trim()}`));
       default: return paragraph(inline(node), listProperties);
     }
   }
   const body = block(tree.root);
   const zip = new JSZip();
-  zip.file("[Content_Types].xml", xml('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>'));
-  zip.file("_rels/.rels", xml(`<Relationships xmlns="${relationships}"><Relationship Id="document" Type="${officeRelationships}/officeDocument" Target="word/document.xml"/></Relationships>`));
+  const language = tree.targetLocale;
+  if (language) zip.file("docProps/core.xml", xml(`<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:language>${language}</dc:language></cp:coreProperties>`));
+  const coreType = language ? '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>' : "";
+  const coreRelationship = language ? `<Relationship Id="core" Type="${relationships}/metadata/core-properties" Target="docProps/core.xml"/>` : "";
+  zip.file("[Content_Types].xml", xml('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>' + coreType + '</Types>'));
+  zip.file("_rels/.rels", xml(`<Relationships xmlns="${relationships}"><Relationship Id="document" Type="${officeRelationships}/officeDocument" Target="word/document.xml"/>${coreRelationship}</Relationships>`));
   zip.file("word/document.xml", xml(`<w:document xmlns:w="${namespace}"><w:body>${body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1273" w:bottom="1440" w:left="1273"/></w:sectPr></w:body></w:document>`));
   zip.file("word/_rels/document.xml.rels", xml(`<Relationships xmlns="${relationships}"><Relationship Id="styles" Type="${officeRelationships}/styles" Target="styles.xml"/><Relationship Id="numbering" Type="${officeRelationships}/numbering" Target="numbering.xml"/></Relationships>`));
   zip.file("word/styles.xml", xml(`<w:styles xmlns:w="${namespace}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Microsoft YaHei"/><w:sz w:val="22"/><w:lang w:val="en-US" w:eastAsia="zh-CN"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="320" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>${[1, 2, 3, 4, 5, 6].map(depth => `<w:style w:type="paragraph" w:styleId="Heading${depth}"><w:name w:val="heading ${depth}"/><w:basedOn w:val="Normal"/><w:pPr><w:keepNext/><w:spacing w:before="280" w:after="160"/><w:outlineLvl w:val="${depth - 1}"/></w:pPr><w:rPr><w:b/><w:sz w:val="${[36, 30, 26, 24, 22, 22][depth - 1]}"/></w:rPr></w:style>`).join("")}<w:style w:type="paragraph" w:styleId="CodeBlock"><w:name w:val="Code Block"/><w:basedOn w:val="Normal"/><w:pPr><w:shd w:fill="F4F4F5"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Quote"><w:name w:val="Quote"/><w:basedOn w:val="Normal"/><w:rPr><w:i/></w:rPr></w:style></w:styles>`));

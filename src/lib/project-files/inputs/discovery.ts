@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { LOCAL_FILE_LIMITS } from "@/lib/local-files/limits";
+import { workspacePathKey } from "../relative-name";
 import { projectGrantId, projectPath } from "./file";
 
 const scope = { grantId: projectGrantId, directory: projectPath.default(".") };
@@ -28,7 +29,7 @@ export const searchProjectFilesInput = z.strictObject({
   cursor: z.uuid().optional().describe("To continue an earlier search, pass its nextCursor with the same grantId and no search filters.")
 }).refine(input => {
   const hasFilters = !!(input.namePattern || input.literal || input.extensions || input.includeGlob || input.excludeGlob);
-  return input.cursor ? !hasFilters && input.regex === undefined && input.directory === "." : hasFilters && (!input.regex || !!input.literal);
+  return input.cursor ? !hasFilters && input.regex === undefined && workspacePathKey(input.directory) === "." : hasFilters && (!input.regex || !!input.literal);
 }, "Supply file filters or text (required for regex), or continue with a cursor and no filters.");
 
 export type SearchQuery = z.infer<typeof searchProjectFilesInput>;

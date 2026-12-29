@@ -57,7 +57,7 @@ on-demand files.
 The model applies relevant skills without gaining any additional permissions.
 Tool allowlists, directory grants, schema checks, budgets and the conversation's
 [approval rule for external tools](extensions.md#add-and-use-a-connection)
-still apply. Image/video modes do not load these chat skills.
+still apply. Image mode does not load these chat skills.
 This adds guidance, not a guarantee of model instruction-following quality.
 
 **Disable plugin** blocks its tools, cancels active operations, invalidates approvals and

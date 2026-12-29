@@ -13,7 +13,13 @@ import { createDesktopLogger, createDesktopLogSink } from "../../electron/logger
 
 type ProviderCall = { stream: boolean; messages: Array<{ role: string; content: unknown }>; toolCount?: number };
 
-export async function startStandaloneServer(options: { modelFixture?: boolean; modelContextLength?: number; desktopScheduler?: boolean; serverEntry?: string; extensionFixtureOrigin?: string; externalDesktop?: string } = {}) {
+export async function startStandaloneServer(options: { modelFixture?: boolean; modelContextLength?: number; desktopScheduler?: boolean; serverEntry?: string; extensionFixtureOrigin?: string; externalDesktop?: string;
+  metered?: { key: string; limit: number };
+} = {}) {
+  if (options.metered && (!options.desktopScheduler || options.modelFixture || options.serverEntry ||
+    !options.metered.key || !Number.isFinite(options.metered.limit) || options.metered.limit <= 0)) {
+    throw new Error("Invalid metered desktop service");
+  }
   const parent = resolve(".desktop-data/test");
   mkdirSync(parent, { recursive: true });
   const root = mkdtempSync(join(parent, "http-"));
@@ -69,13 +75,14 @@ export async function startStandaloneServer(options: { modelFixture?: boolean; m
   }
   async function start() {
     let launchError = false;
-    const entry = options.serverEntry ?? ".desktop-runtime/server.js";
+    const entry = options.metered ? "tests/helpers/delivery-live.ts" : options.serverEntry ?? ".desktop-runtime/server.js";
     // A desktop-scheduler server runs tasks by itself, so it needs the offline
     // model too whenever a test asks for one; without it a run would reach the network.
     const args = options.desktopScheduler && !options.modelFixture
       ? [entry]
       : ["--import", pathToFileURL(resolve("tests/helpers/offline-http.ts")).href, entry];
-    server = spawn(process.execPath, args, { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"] });
+    const childEnv = options.metered ? { ...env, OPENROUTER_API_KEY: options.metered.key, RIA_REQUEST_LIMIT_USD: String(options.metered.limit) } : env;
+    server = spawn(process.execPath, args, { env: childEnv, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"] });
     server.stdout?.pipe(createDesktopLogSink(logger, "server stdout"));
     server.stderr?.pipe(createDesktopLogSink(logger, "server stderr"));
     server.once("error", error => { launchError = true; logger.error("Server launch failed", error); });
@@ -108,7 +115,7 @@ export async function startStandaloneServer(options: { modelFixture?: boolean; m
     throw error;
   }
   return {
-    origin, root, cacheDirectory, providerCalls, close,
+    origin, root, cacheDirectory, providerCalls, close, stop,
     releaseProvider(gate: string) { server!.send("release:" + gate); },
     async restart(prepare?: () => void) { await stop(); prepare?.(); await start(); },
     readRows(sql: string, ...parameters: Array<string | number>) {

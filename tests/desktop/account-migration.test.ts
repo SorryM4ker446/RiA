@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 
 const { runDesktopMigrations } = createRequire(import.meta.url)("../../electron-dist/migrations.js");
+const { planWorkspaceUpgrade, prepareWorkspaceUpgrade } = createRequire(import.meta.url)("../../electron-dist/workspace-upgrade-core.js");
 
 const SINGLE_USER_MIGRATION = "20260901100000_single_user_workspace";
 
@@ -69,6 +70,12 @@ test("workspace upgrade keeps content, drops the account schema and leaves the o
       old.close();
     }
 
+    // A restored snapshot can remove the prepared choice before the
+    // migration starts. Never fall back to the oldest account in that case.
+    assert.throws(() => runDesktopMigrations(options), /Multiple accounts without a prepared choice/);
+    const plan = planWorkspaceUpgrade({ ...options, runtime: "test", checkoutRoot: root, mediaDirectory: null,
+      adoptOwnerId: "owner-keep", includeOtherWorkspaces: false });
+    prepareWorkspaceUpgrade(plan);
     const applied = runDesktopMigrations(options);
     assert.ok(applied.applied.includes(SINGLE_USER_MIGRATION));
     assert.ok(applied.backupFile && existsSync(applied.backupFile));

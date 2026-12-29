@@ -50,15 +50,15 @@ async function admit(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown
     const preferences = stored ? upgradeModelPreferences(stored.settings) : defaultModelPreferences();
     const limits = preferences.callLimits;
     const rate = preferences.rates[modelRefKey(input.ref)];
-    const isMedia = input.mode === "image" || input.mode === "video";
+    const isImage = input.mode === "image";
     let estimate: number | null;
-    if (isMedia) estimate = rate?.perRequest ?? null;
+    if (isImage) estimate = rate?.perRequest ?? null;
     else if (input.mode === "embedding") estimate = rate?.inputPerMillion == null
       ? null : estimateAdmissionInput(input.prompt) * rate.inputPerMillion / 1_000_000;
     else estimate = estimatedCallCost(input.prompt, input.maxOutputTokens, rate, input.tools);
     if (background) {
       if ((limits.backgroundMaxEstimatedUsd !== null || limits.backgroundDailyEstimatedUsd !== null) && estimate === null) {
-        const key = isMedia ? "errors.backgroundCostLimitsConfigureMediaRate"
+        const key = isImage ? "errors.backgroundCostLimitsConfigureMediaRate"
           : input.mode === "embedding" ? "errors.backgroundCostLimitsConfigureEmbeddingRate"
           : "errors.backgroundCostLimitsAreEnabledConfigureModelInput";
         throw new ApiError({ code: "BACKGROUND_LIMIT", message: t(key) });

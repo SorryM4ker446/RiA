@@ -20,12 +20,13 @@ type EditConflictReason = "version-changed" | "target-changed" | "text-not-found
 type MessageValues = Record<string, string | number | string[]>;
 
 export function editConflict(source: EditSource, reason: EditConflictReason, key: MessageKey,
-  { values = {}, ranges = [] }: { values?: MessageValues; ranges?: LineRange[] } = {}) {
+  { values = {}, ranges = [], reading = false }: { values?: MessageValues; ranges?: LineRange[]; reading?: boolean } = {}) {
   const spans = ranges.map(({ startLine, lineCount }) => lineCount === 1 ? String(startLine) : `${startLine}–${startLine + lineCount - 1}`);
   const message = (locale: Locale) => {
     const rangeHint = spans.length ? tf("server.editConflict.readRanges", { ranges: formatList(spans, locale) }, locale) : "";
     const args = Object.fromEntries(Object.entries(values).map(([name, value]) => [name, Array.isArray(value) ? formatList(value, locale) : value]));
-    return tf("server.editConflict.readAgain", { path: source.path, reason: tf(key, args, locale), rangeHint, tool: source.readTool }, locale);
+    return tf(reading ? "server.projectBrowse.readAgain" : "server.editConflict.readAgain",
+      { path: source.path, reason: tf(key, args, locale), rangeHint, tool: source.readTool }, locale);
   };
   return new ApiError({ code: reason === "version-changed" || reason === "target-changed" ? "CONFLICT" : "VALIDATION_ERROR",
     message: message("zh-CN"), messageEn: message("en-US"),

@@ -134,8 +134,8 @@ test("tasks and knowledge use real APIs, persist across restart and remain priva
   await app.restart();
   await page.reload();
   await expect(page.getByRole("heading", { name: "真实业务记录", exact: true })).toBeVisible();
-  await openExecutionDetails(page);
-  await expect(page.getByText(/工具详情：searchKnowledge/)).toBeVisible();
+  const details = await openExecutionDetails(page);
+  await expect(details.getByText("工具详情：知识检索 · 执行完成", { exact: true })).toBeVisible();
   await page.goto(`${app.origin}/tasks`);
   await expect(taskRow).toContainText("已安排");
 

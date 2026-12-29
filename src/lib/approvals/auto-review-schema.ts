@@ -9,7 +9,7 @@ export const autoReviewSchema = z.strictObject({ decision: z.enum(["allow", "ask
 export type AutoReview = z.infer<typeof autoReviewSchema>;
 
 export type ReviewedAction =
-  | { kind: "command"; command: string; cwd: string; workspaceRoot?: string; runInBackground?: boolean; interactive?: boolean }
+  | { kind: "command"; command: string; cwd: string; shell?: { label: string; id: string }; workspaceRoot?: string; runInBackground?: boolean; interactive?: boolean }
   | { kind: "organize"; operation: "create" | "mkdir" | "copy" | "rename" | "move" | "delete"; cwd?: string; path: string; destination?: string; content?: string;
       entries?: { operation: string; path: string; destination?: string; directory: boolean; overwrite: boolean }[] }
   | { kind: "extension"; toolId: string; revision: number; extension: string; tool: string; arguments: unknown }

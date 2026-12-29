@@ -6,7 +6,7 @@
 
 ![RiA answering a question from the user's own documents, with citations](docs/images/en/chat.png)
 
-RiA keeps your chats, documents, memory and settings on your PC. Connect OpenRouter or DeepSeek for chat. OpenRouter also provides image, video and embedding models. [What leaves your computer](#privacy)
+RiA keeps your chats, documents, memory and settings on your PC. Connect OpenRouter or DeepSeek for chat. OpenRouter also provides image and embedding models. [What leaves your computer](#privacy)
 
 Windows x64 · [Package version 0.1.29](package.json) · [Get started](#get-started) · [Documentation](docs/README.md) · [Releases](https://github.com/SorryM4ker446/RiA/releases)
 
@@ -64,7 +64,7 @@ Within one long conversation, RiA can summarize earlier turns as the context fil
 
 ## Your models, your keys
 
-![My models with chat, image, video and embedding models from OpenRouter](docs/images/en/models.png)
+![My models with chat, image and embedding models from OpenRouter](docs/images/en/models.png)
 
 Add models from OpenRouter or DeepSeek and choose defaults for each type of work. A chat model without tool support can still answer in text. You can configure a fallback and choose an **Internal sub-agent model** for summaries and approval reviews.
 
@@ -81,7 +81,7 @@ Check usage by request or by reply. Totals include calls made by delegated tasks
 | Feature | What you can do |
 | --- | --- |
 | Chat | Streaming answers, highlighted code, formulas, Mermaid diagrams and image, PDF or Word attachments. Search, tag, archive and export conversations and track unread replies. [Conversations](docs/conversation-management.md) |
-| Media | Image and video generation through supported OpenRouter models, kept in a private media library. [Media library](docs/media-library.md) |
+| Media | Generate images with OpenRouter. View, play and download older videos in the private media library. [Media library](docs/media-library.md) |
 | Tasks | Run a prompt once or on a schedule in its own conversation. Schedule backups or reminders separately, and choose which notifications to receive. [Tasks](docs/tasks.md) |
 | Desktop | Tray, global hotkey, command palette (**Ctrl+K**), notifications when an answer or a task finishes, in-app updates, light and dark themes, Chinese and English interface. [Desktop](docs/desktop.md) |
 | Your data | Backup and restore, storage cleanup, backups as a scheduled task, workspace reviews, and moving the data or the cache to another drive. [Backups](docs/workspace-backups.md) · [Storage](docs/media-storage.md) · [Data location](docs/data-location.md) |
@@ -93,7 +93,7 @@ Check usage by request or by reply. Totals include calls made by delegated tasks
 ## Get started
 
 1. On Windows x64, download `RiA-Setup-<version>-x64.exe` from [Releases](https://github.com/SorryM4ker446/RiA/releases) for the RiA installer, or choose `RiA-<version>-x64.msi` for Windows Installer. To build them locally, see [Build an installer](#build-an-installer).
-2. Open **Settings → API keys** and add an OpenRouter or DeepSeek key. OpenRouter is needed for images, video and embeddings.
+2. Open **Settings → API keys** and add an OpenRouter or DeepSeek key. OpenRouter is needed for images and embeddings.
 3. In **Settings → Models**, add models to **My models** and choose a default chat model. Pick one that supports tool calling for file operations, on-demand Skill references and knowledge search in chat. Add an embedding model for semantic search.
 4. Use **Workspace permissions** to grant a folder, then select it as the conversation’s workspace above the composer. Type `/` to choose tools, or import documents under **Knowledge** to make them available for search across chats.
 
@@ -180,4 +180,6 @@ For an older account-based database, start with the read-only `npm run workspace
 
 ## License
 
-[MIT](LICENSE)
+RiA is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`). The project also offers earlier versions under the same license to the extent it holds the necessary rights. Existing MIT permissions remain valid. See [NOTICE.txt](NOTICE.txt) for the scope of this grant and third-party notices.
+
+For an official Windows build distributed under GPL-3.0-only, follow the source code link in the [release](https://github.com/SorryM4ker446/RiA/releases) matching your version. The archive includes the build scripts. After installation, look for `LICENSE` and `NOTICE.txt` in `app-<version>/resources/` under the installation directory.

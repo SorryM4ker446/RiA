@@ -31,7 +31,7 @@ export function providerNameOf(providerId: string | undefined): string | undefin
 
 export function describeProviderStatus(status: unknown, providerName?: string): ApiError {
   const provider = providerName ?? t("lib.chat.providerGeneric");
-  // Payment required is what DeepSeek and OpenRouter both answer when an account has run out.
+  // A provider can refuse a charge under a key limit even when the account still has funds.
   if (status === 402) return new ApiError({ code: "UPSTREAM_FAILED", message: providerName ? tf("lib.chat.providerOutOfBalanceNamed", { provider: providerName }) : t("lib.chat.providerOutOfBalance") });
   // A missing or revoked key. The page offers the way to the key from `fix`.
   if (status === 401) return new ApiError({ code: "CONFIGURATION_ERROR", message: tf("lib.chat.providerKeyRejected", { provider }), details: { fix: "apiKeys" satisfies ProviderFix } });

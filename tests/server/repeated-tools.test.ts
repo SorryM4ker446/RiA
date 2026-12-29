@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { LanguageModelV3CallOptions, LanguageModelV3GenerateResult, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { NextRequest } from "next/server";
+import { ToolRunError } from "@/lib/chat/tool-failure";
 import { createModelProgress } from "@/tools/model-progress";
 import { repetitionAdvice } from "../helpers/tool-progress";
 import { createTestDatabase } from "../helpers/database";
@@ -141,6 +142,37 @@ const verified = {
   output: { ...calculation.output, verification: { matches: true } },
 };
 
+test("the third identical successful calculation allows an evidence-based answer without changing the stop rule", () => {
+  for (const call of [calculation, verified]) {
+    const steps = trace(call);
+    const third = repetitionAdvice(steps.slice(0, 3));
+    assert.equal(third.stop, false);
+    assert.match(String(third.messages[0]?.content), /repeated three times.*visible evidence covers the request, answer now.*unsupported parts/);
+    const fourth = repetitionAdvice(steps);
+    assert.equal(fourth.stop, true);
+    assert.match(String(fourth.messages[0]?.content), /Finish now/);
+  }
+  const missing = { ...calculation, output: { ...calculation.output, answer: null } };
+  for (const batch of [[missing], [calculation, log], [reportPage(0)]]) {
+    const third = repetitionAdvice(trace(...batch).slice(0, 3));
+    assert.match(String(third.messages[0]?.content), /repeated three times.*Change approach or report the blocker/);
+    assert.equal(third.stop, false);
+  }
+});
+
+test("reordered literal separators revisit one calculation while a different boundary is a new query", () => {
+  const repeated = [" 🪁|Z", "|🪁 Z", "Z🪁| |", "🪁Z |"];
+  const steps = (delimiters: string[]) => delimiters.map((splitOn, i) => trace({
+    ...calculation, input: { ...calculation.input, splitOn, equals: "sample" },
+  })[i]);
+  const same = steps(repeated);
+  assert.equal(repetitionAdvice(same).stop, true);
+  assert.deepEqual(same.map(step => step.toolCalls[0].input), repeated.map(splitOn => ({ ...calculation.input, splitOn, equals: "sample" })));
+  for (const changed of ["🪁|Z", " 🪁|z", " 🪁/Z"]) {
+    assert.equal(repetitionAdvice(steps([...repeated.slice(0, 3), changed])).stop, false);
+  }
+});
+
 test("different calculations returning the same inconclusive receipt suggest replanning without a forced stop", () => {
   const calls = ["one", "two", "three"].map(records => trace({
     ...calculation, input: { ...calculation.input, records },
@@ -154,6 +186,7 @@ test("different calculations returning the same inconclusive receipt suggest rep
 test("interleaved visits to the same report evidence prompt once and preserve strict repetition limits", () => {
   const [b] = trace(reportPage(50)), [c] = trace(reportPage(100));
   for (const call of [reportPage(0), calculation,
+    { ...reportPage(0), output: { ...reportPage(0).output, error: "operation-denied", notRunCount: 1 } },
     { name: "checkSubagents", input: { id: "survey" }, output: { status: "done", id: "survey", report: "sample" } },
     { name: "checkSubagents", input: { id: "survey", offset: 10 }, output: { status: "done", id: "survey", fragment: "sample" } }]) {
     const [a] = trace(call);
@@ -205,7 +238,8 @@ test("new pages, terms, reports and incomplete or mixed batches do not count as 
   ]) assert.deepEqual(repetitionAdvice([a, b, a, c, trace({ ...first, ...change })[0]]), { messages: [], stop: false });
   for (const [step] of [
     trace(verified, log), trace({ ...calculation, output: { ...calculation.output, answer: null } }),
-    ...[{ status: "running" }, { status: "failed" }, { error: "partial" }, { matches: [] }].map(change =>
+    ...[{ status: "running" }, { status: "failed" }, { error: "partial" }, { matches: [] },
+      { error: "operation-denied", notRunCount: 0 }, { error: "persistence-error", notRunCount: 1 }].map(change =>
       trace({ ...first, output: { ...first.output, ...change } })),
   ]) assert.deepEqual(repetitionAdvice([step, b, step, c, step]), { messages: [], stop: false });
 });
@@ -229,6 +263,84 @@ test("command retries compare the operation and outcome independently of per-att
   assert.equal(repetitionAdvice(completed).stop, false);
 });
 
+function failure(attempt: number, change: { input?: object; binding?: object; output?: object } = {}): Interaction {
+  const binding = { grantId: "folder", sessionId: "session-" + attempt, revision: "1", cwd: "/root", ...change.binding };
+  return { name: "runTerminalCommand", input: {
+    command: "build", grantId: binding.grantId, binding, autoReview: { reason: "Allowed " + attempt }, ...change.input,
+  }, output: {
+    id: binding.sessionId, grantId: binding.grantId, cwd: binding.cwd, shell: "sh", status: "failed", exitCode: 7,
+    startedAt: "start-" + attempt, finishedAt: "end-" + attempt, stdout: "out", stderr: "err", truncated: false,
+    fileChanges: { complete: true, files: [] },
+    log: { id: "log-" + attempt, expiresAt: "expires-" + attempt, complete: true, stdoutBytes: 3, stderrBytes: 3 },
+    ...change.output,
+  } };
+}
+
+test("foreground failures compare full inputs and both streams across one to four steps without editing receipts", () => {
+  const aliases = [undefined, ".", "./", ".\\"].map((cwd, i) => trace(failure(i, { input: cwd ? { cwd } : {} }))[0]);
+  assert.equal(repetitionAdvice(aliases).stop, true);
+  assert.equal(repetitionAdvice([...aliases.slice(0, 3), trace(failure(4, { input: { cwd: "./src" } }))[0]]).stop, false);
+  for (let period = 1; period <= 4; period++) {
+    const cycle = Array.from({ length: period * 4 }, (_, i) => trace(failure(i, { input: { command: "build-" + (i % period) } }), log)[0]);
+    const original = structuredClone(cycle);
+    const warning = repetitionAdvice(cycle.slice(0, period * 3));
+    assert.match(String(warning.messages[0]?.content), /three times/);
+    assert.equal(warning.stop, false);
+    assert.equal(repetitionAdvice(cycle.slice(0, -1)).stop, false);
+    assert.equal(repetitionAdvice(cycle).stop, true);
+    assert.deepEqual(cycle, original);
+  }
+  const prior = [1, 2, 3].map(i => trace(failure(i))[0]);
+  for (const change of [
+    { input: { command: "build tests" } }, { input: { timeoutSeconds: 10 } }, { binding: { revision: "2" } },
+    { binding: { cwd: "/other" } }, { binding: { grantId: "other" } }, { binding: { directoryIdentity: "v2" } },
+    { output: { status: "completed", exitCode: 0 } }, { output: { exitCode: 1 } }, { output: { stdout: "out!" } },
+    { output: { stderr: "earlier\nnew\nlater" } }, { output: { shell: "different" } },
+  ]) assert.equal(repetitionAdvice([...prior, trace(failure(4, change))[0]]).stop, false);
+});
+
+test("equivalent foreground options count toward the same failure limit without changing approval inputs", () => {
+  const variants = [{}, { interactive: false }, { runInBackground: false }, { interactive: false, runInBackground: false }];
+  const steps = variants.map((input, i) => trace(failure(i, { input }))[0]);
+  const original = structuredClone(steps);
+  assert.match(String(repetitionAdvice(steps.slice(0, 3)).messages[0]?.content), /three times/);
+  assert.equal(repetitionAdvice(steps).stop, true);
+  assert.deepEqual(steps, original);
+});
+
+test("changed commands and uncertain side effects prompt verification while keeping tools available", () => {
+  for (const change of [
+    (i: number) => ({ input: { command: "build " + i } }),
+    ...[{ truncated: true }, { modelOutputOmitted: true }, { log: { complete: false } }, { fileChanges: undefined },
+      { fileChanges: { complete: false, files: [] } }, { fileChanges: { complete: true, files: [{ path: "out" }] } },
+    ].map(output => () => ({ output })),
+  ]) {
+    const cycle = [1, 2, 3, 4].map(i => trace(failure(i, change(i)))[0]);
+    const warning = repetitionAdvice(cycle.slice(0, 3));
+    assert.match(String(warning.messages[0]?.content), /log.*effects/);
+    assert.equal(repetitionAdvice(cycle).stop, false);
+  }
+  const middle = [1, 2, 3, 4].map(i => trace(failure(i, { output: { stderr: "a".repeat(20000) + i + "z".repeat(20000) } }))[0]);
+  assert.deepEqual(repetitionAdvice(middle), { messages: [], stop: false });
+  for (const output of [{ background: true }, { status: "running" }, { finishedAt: null }, { status: "stopped" }]) {
+    assert.deepEqual(repetitionAdvice([1, 2, 3].map(i => trace(failure(i, { output }))[0])), { messages: [], stop: false });
+  }
+});
+
+test("a terminal exception can follow side effects, while invalid inputs never start a process", () => {
+  const errors = (invalid = false) => [1, 2, 3, 4].map(attempt => {
+    const toolCallId = "call-" + attempt;
+    const input = invalid ? { command: "" } : failure(attempt).input;
+    const error = invalid ? new Error("Invalid command") : new ToolRunError(new Error("Pipe closed"));
+    return { toolCalls: [{ toolName: "runTerminalCommand", input, toolCallId, invalid }],
+      toolResults: [], content: [{ type: "tool-error", toolCallId, error }] };
+  });
+  const uncertain = errors();
+  assert.equal(repetitionAdvice(uncertain).stop, false);
+  assert.match(String(repetitionAdvice(uncertain.slice(0, 3)).messages[0]?.content), /log.*effects/);
+  assert.equal(repetitionAdvice(errors(true)).stop, true);
+});
+
 test("only an outstanding bounded terminal wait interrupts a repeated check, even with parallel log reads", () => {
   for (const waiting of [check(5), check(5, "running", "wait-expired")]) {
     assert.deepEqual(repetitionAdvice(trace(waiting, log)), { stop: false, messages: [] });
@@ -241,6 +353,21 @@ test("only an outstanding bounded terminal wait interrupts a repeated check, eve
     assert.equal(repetitionAdvice(steps).stop, true);
     steps[3].toolResults[0].output = { newStdout: "ready" };
     assert.equal(repetitionAdvice(steps).messages.length, 0);
+  }
+});
+
+test("a bounded wait can still be pending while a process exit is waiting for its file snapshot", () => {
+  for (const status of ["completed", "failed", "timed-out", "stopped"]) {
+    const settling = (seconds: number, outcome?: string) => {
+      const call = check(seconds, status, outcome);
+      return { ...call, output: { ...call.output, finishedAt: null } };
+    };
+    for (const waiting of [settling(1), settling(1, "wait-expired")]) {
+      assert.deepEqual(repetitionAdvice(trace(waiting)), { stop: false, messages: [] });
+    }
+    for (const immediate of [settling(0), settling(1, "matched"), settling(1, "unavailable"), check(1, status)]) {
+      assert.equal(repetitionAdvice(trace(immediate)).stop, true);
+    }
   }
 });
 

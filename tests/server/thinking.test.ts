@@ -185,7 +185,7 @@ test("updates admitted together share a boundary and later updates keep their ow
 });
 
 test("only the tools kept in history count toward the restored update position", async () => {
-  const { getToolItemsFromResponseMessage, storedSteering } = await import("@/lib/chat/persistence");
+  const { getToolItemsFromResponseMessage, storedToolPositions } = await import("@/lib/chat/persistence");
   const parts = [
     { type: "dynamic-tool", toolName: "other", toolCallId: "temp", state: "output-available", input: {}, output: {} },
     { type: "dynamic-tool", toolName: "unknown", toolCallId: "invalid", state: "output-error", input: {}, errorText: "missing" },
@@ -196,8 +196,32 @@ test("only the tools kept in history count toward the restored update position",
     state: "applied" as const, id: crypto.randomUUID(), text: "Update", toolCount, started: [],
   }));
   assert.deepEqual(tools.map(tool => tool.toolCallId), ["invalid", "saved"]);
-  assert.deepEqual(storedSteering(live, [...parts], tools).map(record => record.toolCount), [0, 0, 1, 2, undefined]);
+  assert.deepEqual(storedToolPositions([...parts], tools, live).steering!.map(record => record.toolCount), [0, 0, 1, 2, undefined]);
   assert.deepEqual(live.map(record => record.toolCount), [0, 1, 2, 3, undefined]);
+});
+
+test("a report arriving after an omitted dynamic result keeps its position before the next approval", async () => {
+  const { prepareChatPersistence, persistChatResponse } = await import("@/lib/chat/persistence");
+  const { parseChatRequest } = await import("@/lib/chat/request");
+  const { id: chatId } = await createChat({ title: "Position" });
+  const input = await parseChatRequest({ chatId, messages: [{ role: "user", id: "q", parts: [{ type: "text", text: "Check." }] }] });
+  const conversation = await prepareChatPersistence(input);
+  const boundary = { afterTools: 2, reportIds: ["report"] };
+  await persistChatResponse({ input, conversation, isAborted: false, generationFailed: false,
+    steering: [{ id: crypto.randomUUID(), state: "applied", text: "Proceed.", started: [], toolCount: 2 }],
+    completion: { delivery: "waiting_approval" }, progressBoundary: boundary,
+    responseMessage: { id: "reply", role: "assistant", parts: [
+      { type: "dynamic-tool", toolName: "other", toolCallId: "omitted", state: "output-available", input: {}, output: {} },
+      { type: "tool-searchKnowledge", toolCallId: "saved", state: "output-available", input: {}, output: {} },
+      { type: "step-start" },
+      { type: "tool-createTask", toolCallId: "pending", state: "approval-requested", input: {}, approval: { id: "decision" } },
+    ] },
+  });
+  const { payload } = await saved(chatId);
+  assert.deepEqual(payload!.tools.map(tool => tool.toolCallId), ["saved", "pending"]);
+  assert.equal(payload!.steering?.[0]?.toolCount, 1);
+  assert.deepEqual(payload!.progressBoundary, { afterTools: 1, reportIds: ["report"] });
+  assert.equal(boundary.afterTools, 2);
 });
 
 test("a running turn names the call it is waiting on, and a sub-agent the work it was handed", () => {

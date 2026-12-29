@@ -10,6 +10,7 @@ import { activeTerminalSessionIds, forgetTerminalSessions } from "@/lib/terminal
 import { t } from "@/lib/locale";
 import { stageMediaFile } from "@/lib/media/storage";
 import { ASSISTANT_TOOL_MESSAGE_PREFIX } from "@/lib/ai/ui-message";
+import { documentDownload, documentExportUrl } from "@/lib/document-processor/schema";
 import { openBackup } from "@/lib/backups/files";
 import { createAccountBackup, parsePortableMessage, pruneAccountBackupsSafely, readBackupAsset, readBackupManifest, verifyBackupBlock } from "@/lib/backups/archive";
 import { unpackDocumentContent } from "@/lib/backups/documents";
@@ -18,7 +19,7 @@ import { hashDocumentContent } from "@/lib/documents/chunks";
 import { documentEmbeddingText, documentSearchText, documentTerms } from "@/lib/documents/lexical";
 import { decodeDocumentVector } from "@/lib/documents/vectors";
 import { entryVector } from "@/lib/knowledge/entry-embedding";
-import { PREFERENCE_ROW_ID, withModelSettingsLock } from "@/lib/models/preferences";
+import { INHERITED_QUEUE_REVIEW_ID, PREFERENCE_ROW_ID, withModelSettingsLock } from "@/lib/models/preferences";
 import { upgradeModelPreferences } from "@/lib/models/preferences-schema";
 import { isDefaultAssistantId } from "@/lib/assistants/schema";
 import { defaultApprovalRule } from "@/lib/approvals/preferences";
@@ -111,7 +112,27 @@ export async function restoreAccountBackup(id: string, signal?: AbortSignal) {
         if (!message) return documentLinks(text);
         const { prefix, payload } = message;
         if (prefix === ASSISTANT_TOOL_MESSAGE_PREFIX && Array.isArray(payload?.tools)) {
-          for (const tool of payload.tools) if (!["output-available", "output-error", "output-denied"].includes(tool.state)) { tool.state = "output-denied"; tool.errorText = t("lib.backups.approvalNotReplayed"); }
+          for (const tool of payload.tools) {
+            if (!["output-available", "output-error", "output-denied"].includes(tool.state)) {
+              tool.state = "output-denied"; tool.errorText = t("lib.backups.approvalNotReplayed");
+            }
+            if (tool.toolName !== "convertDocument") continue;
+            // A failed conversion still records the source that was requested.
+            if (typeof tool.input?.attachmentId === "string") tool.input.attachmentId = mapped(tool.input.attachmentId);
+            if (tool.state !== "output-available") continue;
+            // Validate the archived link before remapping its output. Only a
+            // download the original message could display may be rebuilt.
+            const file = documentDownload(tool.output);
+            if (file?.attachmentId) {
+              const attachmentId = mapped(file.attachmentId);
+              tool.output.attachmentId = attachmentId;
+              tool.output.downloadUrl = documentExportUrl({ attachmentId }, file.format, file.targetLocale);
+            } else if (file?.documentId && file.contentHash) {
+              // transform below remaps the structured source and revision.
+              const source = { documentId: mapped(file.documentId), contentHash: documentVersion(file.documentId, file.contentHash) };
+              tool.output.downloadUrl = documentExportUrl(source, file.format, file.targetLocale);
+            }
+          }
         }
         return prefix + JSON.stringify(transform(payload));
       } catch { return text; }
@@ -222,6 +243,7 @@ export async function restoreAccountBackup(id: string, signal?: AbortSignal) {
         facts: { ...review.facts, sources: review.facts.sources.map(event => ({ ...event, entityId: mapped(event.entityId) })) },
       })) });
       await recordWorkspaceVersion(tx, safety.id);
+      await tx.workspacePreference.deleteMany({ where: { id: INHERITED_QUEUE_REVIEW_ID } });
       await tx.workspacePreference.upsert({ where: { id: PREFERENCE_ROW_ID }, create: { id: PREFERENCE_ROW_ID, settings: restoredPreferences as Prisma.InputJsonValue }, update: { settings: restoredPreferences as Prisma.InputJsonValue } });
       /*
        * Schedules and the folders the user granted are permissions on a

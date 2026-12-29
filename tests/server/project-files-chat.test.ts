@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, beforeEach, test, type TestContext } from "node:test";
@@ -208,6 +208,177 @@ test("a selected PDF page reaches the model as pixels and is reread only from it
   await assert.rejects(loadRecordedImage("different-conversation", receipt.imageId), { code: "NOT_FOUND" });
   writeFileSync(file, await scannedPdf([{ text: "A replacement document" }]));
   await assert.rejects(loadRecordedImage(chat.id, receipt.imageId), { code: "NOT_FOUND" });
+});
+
+function fileReply(calls: { toolName: string; toolCallId: string; input: object }[]) {
+  return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+    controller.enqueue({ type: "stream-start", warnings: [] });
+    for (const call of calls) controller.enqueue({ type: "tool-call", ...call, input: JSON.stringify(call.input) });
+    if (!calls.length) {
+      controller.enqueue({ type: "text-start", id: "answer" });
+      controller.enqueue({ type: "text-delta", id: "answer", delta: "Checked the file." });
+      controller.enqueue({ type: "text-end", id: "answer" });
+    }
+    controller.enqueue({ type: "finish", finishReason: { unified: calls.length ? "tool-calls" : "stop", raw: undefined }, usage });
+    controller.close();
+  } }) };
+}
+
+for (const [path, canonical, reason] of [
+  ["queue.json", "queue.json", "version-changed"],
+  ["./queue.json", "queue.json", "version-changed"],
+  [".\\queue.json", "queue.json", "version-changed"],
+  [".\\jobs\\queue.json", "jobs/queue.json", "version-changed"],
+  ["./jobs/../queue.json", "queue.json", "traversal"],
+  ["jobs/./queue.json", "jobs/queue.json", "traversal"],
+  ["./.env", "queue.json", "sensitive"],
+  ["./missing.json", "queue.json", "not-found"],
+] as const) test("a chat read explains " + reason + " for " + path + " and recovers the current version", async t => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
+  mkdirSync(join(root, "jobs"));
+  const file = join(root, canonical);
+  const initial = '{"pending":1}', current = '{"pending":2}';
+  writeFileSync(file, initial);
+  const grant = await createGrant({ path: root });
+  const { id: chatId } = await db.chat.create({ data: { title: "Read queue", workspaceGrantId: grant.id, approvalRule: "full" } });
+  const prompts: LanguageModelV3Prompt[] = [];
+  const receipt = (index: number) => {
+    const part = prompts[index].flatMap(message => message.role === "tool" ? message.content : [])
+      .find(part => part.type === "tool-result" && part.toolCallId === "read-" + index);
+    assert.ok(part?.type === "tool-result" && part.toolName === "readProjectFile");
+    return part.output;
+  };
+  const conflict = reason === "version-changed";
+  const code = { "version-changed": "CONFLICT", traversal: "VALIDATION_ERROR", sensitive: "FORBIDDEN", "not-found": "NOT_FOUND" }[reason];
+  t.mock.method(languageModel, "doStream", async options => {
+    const index = prompts.push(options.prompt);
+    let input: { grantId: string; path: string; expectedHash?: string } | undefined;
+    if (index === 1) input = { grantId: grant.id, path: canonical };
+    if (index === 2) {
+      const read = receipt(1);
+      assert.equal(read.type, "json");
+      writeFileSync(file, current);
+      input = { grantId: grant.id, path, expectedHash: (read.value as { hash: string }).hash };
+    }
+    if (index === 3) input = { grantId: grant.id, path: conflict ? path : canonical };
+    return fileReply(input ? [{ toolCallId: "read-" + index, toolName: "readProjectFile", input }] : []);
+  });
+  const response = await route.POST(request({ chatId, messages: [ui("queue-user", "Check queue.json again if it changed.")] }));
+  assert.equal(response.status, 200);
+  const wire = await wireText(response);
+  assert.match(wire, /Checked the file/);
+  assert.equal(prompts.length, 4);
+  const row = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+  const saved = decodePersistedAssistantToolMessage(row.content)!;
+  const steps = await db.agentStep.findMany({ where: { run: { chatId }, toolName: "readProjectFile" }, orderBy: { position: "asc" } });
+  assert.deepEqual(steps.map(step => [step.toolCallId, step.state]), [["read-1", "done"], ["read-2", "failed"], ["read-3", "done"]]);
+  assert.deepEqual(saved.tools.map(tool => [tool.toolCallId, tool.state]),
+    [["read-1", "output-available"], ["read-2", "output-error"], ["read-3", "output-available"]]);
+  assert.equal((saved.tools[1].input as { expectedHash: string }).expectedHash, contentHash(Buffer.from(initial)));
+  const error = JSON.parse(saved.tools[1].errorText!).error;
+  assert.ok(wire.includes(JSON.stringify(saved.tools[1].errorText)), "the chat stream delivers the saved failure");
+  const failed = receipt(2);
+  assert.equal(steps[1].errorCode, code);
+  assert.equal(error.code, code);
+  assert.equal(error.details.reason, reason);
+  assert.equal(failed.type, "error-text");
+  assert.equal(failed.value, error.message);
+  if (conflict) {
+    assert.equal(error.details.path, canonical);
+    assert.equal(error.details.readTool, "readProjectFile");
+    assert.match(error.message, /queue\.json.*变化/);
+    assert.match(error.message, /readProjectFile/);
+    assert.match(error.message, /(?:省略|不传|去掉).*expectedHash/);
+    assert.match(error.messageEn, /readProjectFile.*omit.*expectedHash/);
+    assert.match(error.message, /重读|重新读取/);
+    assert.doesNotMatch(error.message, /生成新的编辑/);
+    assert.ok(error.message.includes(contentHash(Buffer.from(current))));
+  } else if (reason === "traversal") {
+    assert.match(error.message, /相对路径/);
+    assert.match(error.message, /\.\..*中间的 \./);
+  } else {
+    assert.match(error.message, reason === "sensitive" ? /受保护|凭据/ : /找不到/);
+  }
+  for (const [index, text] of [[1, initial], [3, current]] as const) {
+    const read = receipt(index);
+    assert.equal(read.type, "json");
+    const hash = contentHash(Buffer.from(text));
+    const output = read.value as { grantId: string; path: string; hash: string; lines: unknown[] };
+    assert.deepEqual([output.grantId, output.path, output.hash, output.lines], [grant.id, canonical, hash, [{ line: 1, text }]]);
+    assert.deepEqual(saved.tools[index - 1].output, output);
+    const recorded = steps[index - 1].output as { grantId: string; path: string; hash: string };
+    assert.deepEqual([recorded.grantId, recorded.path, recorded.hash], [grant.id, canonical, hash]);
+  }
+  assert.equal(readFileSync(file, "utf8"), current);
+});
+
+async function reviewFiles() {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
+  const file = join(root, "notes.txt");
+  writeFileSync(file, "before\n");
+  const { id: grantId } = await createGrant({ path: root });
+  const { id: chatId } = await db.chat.create({ data: { title: "Review files", workspaceGrantId: grantId, approvalRule: "ask" } });
+  const user = ui("files-user", "Review and organize notes.txt.");
+  const send = (reply?: unknown) => route.POST(request({ chatId, storedHistory: true, messages: reply ? [user, reply] : [user] }));
+  const saved = () => db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+  const steps = () => db.agentStep.count({ where: { run: { chatId } } });
+  return { root, file, grantId, send, saved, steps };
+}
+
+test("invalid workspace write targets explain the refusal before approval or execution", async t => {
+  const { root, file, grantId, send, saved, steps } = await reviewFiles();
+  const valid = { path: "./notes.txt", content: "changed\n", expectedHash: contentHash(readFileSync(file)) };
+  const calls = [
+    { toolCallId: "single", toolName: "editProjectFile", input: { grantId, path: "./.env", content: "changed" } },
+    { toolCallId: "batch", toolName: "editProjectFiles", input: { grantId, changes: [valid, { path: ".\\jobs\\..\\other.txt", content: "other" }] } },
+    { toolCallId: "copy", toolName: "organizeProjectFile", input: { grantId, operation: "copy", path: valid.path, destination: "./.git/config" } },
+  ];
+  const prompts: LanguageModelV3Prompt[] = [];
+  t.mock.method(languageModel, "doStream", async options => fileReply(prompts.push(options.prompt) === 1 ? calls : []));
+  const wire = await wireText(await send());
+  assert.match(wire, /Checked the file/);
+  assert.doesNotMatch(wire, /tool-approval-request|INTERNAL_ERROR/);
+  assert.equal(prompts.length, 2);
+  const results = prompts[1].flatMap(message => message.role === "tool" ? message.content : []);
+  const tools = decodePersistedAssistantToolMessage((await saved()).content)!.tools;
+  assert.deepEqual(tools.map(tool => [tool.toolCallId, tool.state]), calls.map(call => [call.toolCallId, "output-error"]));
+  for (const tool of tools) {
+    const failure = JSON.parse(tool.errorText!).error;
+    const traversal = tool.toolCallId === "batch";
+    assert.equal(failure.code, traversal ? "VALIDATION_ERROR" : "FORBIDDEN");
+    assert.equal(failure.details.reason, traversal ? "traversal" : "sensitive");
+    assert.ok(!failure.message.includes(root) && wire.includes(JSON.stringify(tool.errorText)));
+    const result = results.find(part => part.type === "tool-result" && part.toolCallId === tool.toolCallId);
+    assert.ok(result?.type === "tool-result" && result.output.type === "error-text");
+    assert.ok(result.output.value.includes(failure.message));
+  }
+  assert.equal(await steps(), 0);
+  assert.deepEqual(readdirSync(root), ["notes.txt"]);
+  assert.equal(readFileSync(file, "utf8"), "before\n");
+});
+
+test("a missing workspace source retains the copy approval without executing or asking the model again", async t => {
+  const { root, file, grantId, send, saved, steps } = await reviewFiles();
+  const copy = { toolCallId: "copy", toolName: "organizeProjectFile",
+    input: { grantId, operation: "copy", path: "./notes.txt", destination: ".\\copy.txt" } };
+  const model = t.mock.method(languageModel, "doStream", async () => fileReply([copy]));
+  assert.match(await wireText(await send()), /tool-approval-request/);
+  const row = await saved();
+  const [tool] = decodePersistedAssistantToolMessage(row.content)!.tools;
+  assert.equal(tool.state, "approval-requested");
+  assert.partialDeepStrictEqual(tool.input, { binding: { path: "notes.txt", destination: "copy.txt" } });
+  renameSync(file, join(root, "moved.txt"));
+  const refused = await send({ role: "assistant", id: row.clientMessageId ?? row.id, parts: [{
+    type: "tool-organizeProjectFile", toolCallId: tool.toolCallId, input: tool.input,
+    state: "approval-responded", approval: { id: tool.approval!.id, approved: true },
+  }] });
+  assert.equal(refused.status, 404);
+  assert.partialDeepStrictEqual((await refused.json()).error, { code: "NOT_FOUND", details: { reason: "not-found", approvalRetained: true } });
+  assert.equal((await saved()).content, row.content);
+  assert.equal(model.mock.calls.length, 1);
+  assert.equal(await steps(), 0);
+  assert.deepEqual(readdirSync(root), ["moved.txt"]);
+  assert.equal(readFileSync(join(root, "moved.txt"), "utf8"), "before\n");
 });
 
 test("a model reads, fails an inexact edit, sees why, corrects it and the file changes once", { timeout: 30_000 }, async t => {

@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { browserApi, browserData } from "../helpers/browser-api";
 import { configureOfflineModels } from "../helpers/model-fixture";
+import { seedHistoricalVideo } from "../helpers/historical-video";
 import { chooseOption } from "../helpers/select";
 import { openMenu } from "../helpers/row-menu";
 
@@ -47,12 +48,14 @@ test("media library shows real generation provenance and the full prompt, and do
   await configureOfflineModels(page, { image: "google/gemini-3.1-flash-image-preview" });
   const [input] = await upload(page);
   const chat = (await browserApi(page, "/api/conversations", "POST", { title: "媒体来源会话" })).body.data;
-  const first = await browserApi(page, "/api/image", "POST", { prompt: "离线月光图片", chatId: chat.id, inputImages: [{ url: input.url, mediaType: input.mediaType }] });
+  const first = await browserApi(page, "/api/image", "POST", { prompt: "离线月光图片", chatId: chat.id, aspectRatio: "16:9", inputImages: [{ url: input.url, mediaType: input.mediaType }] });
   expect(first.status).toBe(200);
   const id = first.body.asset.assetId;
   await page.getByRole("link", { name: "媒体资源库", exact: true }).click();
   const detail = await inspect(page, id);
   await expect(detail).toContainText("离线月光图片"); await expect(detail).toContainText("媒体来源会话（生成来源）");
+  await expect(detail).toContainText("数量：1 · 比例：16:9");
+  await expect(detail).not.toContainText("其他选项：模型默认");
   await expect(detail.getByRole("img")).toBeVisible();
   await expect.poll(() => detail.getByRole("img").evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(1);
   await page.screenshot({ path: info.outputPath("media-library-wide.png"), fullPage: true });
@@ -81,18 +84,18 @@ test("media library shows real generation provenance and the full prompt, and do
   expect((await readFile(file)).subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
   await app.restart(); await library(page, app.origin);
   await inspect(page, newId); await expect(detail).toContainText("参考图：1 张");
+  await expect(detail).toContainText("比例：16:9");
   await detail.getByRole("button", { name: "打开会话", exact: true }).click();
   await expect(page).toHaveURL(`${app.origin}/chat`);
   await expect(page.getByText("媒体来源会话", { exact: true }).first()).toBeVisible();
 });
 
-test("video library filters and generation options survive HTTP regeneration while quotas and credentials remain enforced", { tag: "@integration" }, async ({ page, browser, app }, info) => {
+test("historical videos keep their options, filters, downloads and credentials with generation disabled", { tag: "@integration" }, async ({ page, browser, app }, info) => {
   await register(page, app.origin);
-  await configureOfflineModels(page, { video: "bytedance/seedance-2.0" });
-  const first = await browserApi(page, "/api/video", "POST", { prompt: "离线视频", aspectRatio: "9:16", duration: 5, fps: 24 });
-  expect(first.status).toBe(200);
-  const id = first.body.asset.assetId;
-  await upload(page); await library(page, app.origin);
+  await upload(page);
+  let id: string;
+  await app.restart(() => { id = seedHistoricalVideo(app.root); });
+  await library(page, app.origin);
   await chooseOption(page.getByLabel("媒体类型", { exact: true }), "视频");
   await expect(page.getByRole("article")).toHaveCount(1);
   const detail = await inspect(page, id);
@@ -101,9 +104,18 @@ test("video library filters and generation options survive HTTP regeneration whi
   const pending = page.waitForEvent("download"); await detail.getByRole("button", { name: "下载原文件" }).click();
   const download = await pending; const file = info.outputPath(download.suggestedFilename()); await download.saveAs(file);
   expect((await readFile(file)).toString("ascii", 4, 8)).toBe("ftyp");
-  for (let i = 0; i < 2; i++) expect((await browserApi(page, `/api/media/${id}/regenerate`, "POST", { confirm: true })).status).toBe(201);
-  expect((await browserApi(page, `/api/media/${id}/regenerate`, "POST", { confirm: true })).status).toBe(429);
-  expect(app.providerCalls).toHaveLength(3);
+  await expect(detail).toContainText("无法重新生成此视频");
+  const removed = await page.evaluate(async () => (await fetch("/api/video", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: "离线视频", aspectRatio: "9:16", duration: 5, fps: 24 }),
+  })).status);
+  expect(removed).toBe(404);
+  expect((await browserApi(page, "/api/tools?mode=video")).status).toBe(400);
+  expect((await browserApi(page, "/api/models/catalog?mode=video")).status).toBe(400);
+  expect((await browserApi(page, `/api/media/${id}/regenerate`, "POST", { confirm: true })).status).toBe(409);
+  expect(app.readRows("SELECT id FROM media_assets")).toHaveLength(2);
+  expect(app.readRows("SELECT id FROM model_requests")).toHaveLength(0);
+  expect(app.providerCalls).toHaveLength(0);
   // A browser that never obtained the credential reaches no stored asset.
   const other = await browser.newContext({ storageState: NO_CREDENTIAL_STATE });
   try {
@@ -132,6 +144,7 @@ test("media pagination and confirmed deletion preserve referenced inputs and upd
   await page.keyboard.press("Escape");
   await detail.getByRole("button", { name: "关闭详情" }).click();
   detail = await inspect(page, generated.assetId);
+  await expect(detail).toContainText("数量：1 · 其他选项：模型默认");
   await detailAction(page, detail, "删除资源");
   await page.getByRole("dialog", { name: "永久删除这个资源？" }).getByRole("button", { name: "取消操作" }).click();
   expect(app.readRows("SELECT id FROM media_assets")).toHaveLength(29);
@@ -253,10 +266,11 @@ test("showing a media file in the file manager points the desktop app at that as
     Object.defineProperty(window, "riaDesktop", { value: { getSettings: async () => settings, getRuntimeInfo: async () => ({ appVersion: "0.1.2", packaged: false, dataDirectory: "fixture/data", mediaDirectory: "fixture/media", logFile: "fixture/log" }), revealPath: async (target: string) => { (window as unknown as { revealed: string[] }).revealed = [...((window as unknown as { revealed?: string[] }).revealed ?? []), target]; return { revealed: true }; } } });
   });
   await register(page, app.origin);
-  await configureOfflineModels(page, { image: "google/gemini-3.1-flash-image-preview", video: "bytedance/seedance-2.0" });
+  await configureOfflineModels(page, { image: "google/gemini-3.1-flash-image-preview" });
   const [attachment] = await upload(page);
   const image = (await browserApi(page, "/api/image", "POST", { prompt: "资源管理器里的图片" })).body.asset.assetId as string;
-  const video = (await browserApi(page, "/api/video", "POST", { prompt: "资源管理器里的视频", aspectRatio: "16:9", duration: 5, fps: 24 })).body.asset.assetId as string;
+  let video: string;
+  await app.restart(() => { video = seedHistoricalVideo(app.root); });
   await library(page, app.origin);
   for (const [id, extension] of [[image, "png"], [video, "mp4"], [attachment.assetId, "png"]] as const) {
     const detail = await inspect(page, id);

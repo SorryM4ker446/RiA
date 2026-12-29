@@ -1,11 +1,11 @@
 import { workspaceFetch, workspaceHeaders } from "@/lib/workspace-client";
 import { decodePersistedUserMessage } from "@/lib/ai/ui-message";
 import type { ApprovalRule } from "@/lib/approvals/rules";
-import { t } from "@/lib/locale";
+import { getLocale, t } from "@/lib/locale";
 import { getApiErrorMessage } from "@/lib/api-error-message";
 import { attachmentValidationError } from "@/lib/media/limits";
 import { decodeMediaMessage, type MediaReference } from "@/lib/media/message-codec";
-import { DefaultChatTransport } from "ai";
+import { DefaultChatTransport, type UIMessage } from "ai";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 import type { AssistantTemplate } from "@/lib/assistants/schema";
 import { unconfirmedResultFor, type ChatSummary, type MessagePosition, type MessageStatus, type StoredMessage, type UploadableFilePart } from "@/features/chat/page-utils";
@@ -61,9 +61,9 @@ export const chatApi = {
     }
   },
   // The page names a conversation only from its first message, which a model-written title may replace.
-  createConversation: (title?: string, assistantTemplateId?: string, modelPreferences?: ChatScopedPreferences, workspaceGrantId?: string) => requestJson<Data<ChatSummary>>("/api/conversations", t("chatApi.createConversationFailed"), jsonBody("POST", { title, assistantTemplateId, modelPreferences, workspaceGrantId, ...(title ? { titleSource: "auto" } : {}) })),
+  createConversation: (title?: string, assistantTemplateId?: string, modelPreferences?: ChatScopedPreferences, workspaceGrantId?: string) => requestJson<Data<ChatSummary>>("/api/conversations", t("chatApi.createConversationFailed"), jsonBody("POST", { title, assistantTemplateId, ...(assistantTemplateId ? { templateLocale: getLocale() } : {}), modelPreferences, workspaceGrantId, ...(title ? { titleSource: "auto" } : {}) })),
   listAssistants: (signal?: AbortSignal) => requestJson<Data<AssistantTemplate[]>>("/api/assistants", t("ui.chat.api-client.couldNotLoadAssistantTemplates"), { signal }),
-  setAssistant: (id: string, assistantTemplateId: string | null) => requestJson<Data<ChatSummary>>(conversationPath(id), t("ui.chat.api-client.couldNotApplyAssistantTemplate"), jsonBody("PATCH", { assistantTemplateId })),
+  setAssistant: (id: string, assistantTemplateId: string | null) => requestJson<Data<ChatSummary>>(conversationPath(id), t("ui.chat.api-client.couldNotApplyAssistantTemplate"), jsonBody("PATCH", { assistantTemplateId, ...(assistantTemplateId ? { templateLocale: getLocale() } : {}) })),
   setModelPreferences: (id: string, modelPreferences: ChatScopedPreferences) => requestJson<Data<ChatSummary>>(conversationPath(id), t("chatPrefs.saveFailed"), jsonBody("PATCH", { modelPreferences })),
   setPinned: (id: string, pinned: boolean) => requestJson<Data<ChatSummary>>(conversationPath(id), t("sidebar.failed"), jsonBody("PATCH", { pinned })),
   setArchived: (id: string, archived: boolean) => requestJson<Data<ChatSummary>>(conversationPath(id), t("sidebar.failed"), jsonBody("PATCH", { archived })),
@@ -108,11 +108,11 @@ export const chatApi = {
     if (payload.data === undefined) throw new Error(failed);
     return payload;
   },
-  async generateMedia(kind: "image" | "video", prompt: string, model: ModelRef, files: UploadableFilePart[], chatId?: string) {
+  async generateImage(prompt: string, model: ModelRef, files: UploadableFilePart[], chatId?: string) {
     const inputs = files.map(({ url, mediaType }) => ({ url, mediaType }));
-    const fallback = kind === "image" ? t("chatApi.imageGenerateFailed") : t("chatApi.videoGenerateFailed");
-    const payload = await requestJson<GeneratedMedia>(`/api/${kind}`, fallback, jsonBody("POST", {
-      prompt, model, ...(chatId ? { chatId } : {}), ...(kind === "image" ? { inputImages: inputs } : { inputImage: inputs[0] }),
+    const fallback = t("chatApi.imageGenerateFailed");
+    const payload = await requestJson<GeneratedMedia>("/api/image", fallback, jsonBody("POST", {
+      prompt, model, ...(chatId ? { chatId } : {}), inputImages: inputs,
     }));
     if (!payload.asset) throw new Error(fallback);
     return payload;
@@ -194,11 +194,22 @@ export async function filesToUploadParts(files: File[]): Promise<UploadableFileP
   return payload.data.map((asset) => ({ type: "file", url: asset.url, mediaType: asset.mediaType, filename: asset.filename }));
 }
 
+class ConversationTransport extends DefaultChatTransport<UIMessage> {
+  async resumeTurn(chatId: string, turnId: string, signal: AbortSignal) {
+    const response = await workspaceFetch(`/api/chat/${encodeURIComponent(chatId)}/stream`, {
+      method: "GET", cache: "no-store", signal, headers: { "x-ria-resume-turn-id": turnId },
+    });
+    if (response.status === 204) return null;
+    if (!response.ok || !response.body) throw new Error(t("chatState.requestFailed"));
+    return this.processResponseStream(response.body);
+  }
+}
+
 /** The session can open before its conversation settings arrive. Only the
  * conversation id is stable. Each request supplies its mode and, unless the
  * task owns that choice, its current model. */
 export function createChatTransport(activeChatId: string | null) {
-  return new DefaultChatTransport({
+  return new ConversationTransport({
     api: "/api/chat",
     headers: () => workspaceHeaders(),
     body: activeChatId ? { chatId: activeChatId } : {},

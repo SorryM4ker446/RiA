@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { reportWithHeldActions } from "@/lib/agents/report-status";
 
 const MAX_SEARCHES = 3;
 const reportKey = z.object({ id: z.string().trim().min(1).max(40), search: z.string().trim().min(1).max(120) });
@@ -15,6 +16,7 @@ type Passage = z.infer<typeof passage>;
 const page = z.object({
   id: z.string(), status: z.enum(["done", "failed", "stopped", "interrupted"]),
   error: z.union([z.literal(false), z.string()]).nullish(), more: z.boolean(),
+  notRunCount: z.number().int().nonnegative().optional(),
   searchOffset: z.number().int().nonnegative().optional(),
   nextSearchOffset: z.number().int().positive().optional(),
   search: z.string().optional(),
@@ -64,7 +66,8 @@ function displayedPage(call: ReportCall) {
  * Each continuation reached from the beginning remains usable. */
 export function completesReportRetry(positions: Set<number>, call: ReportCall) {
   const read = displayedPage(call);
-  if (!read || read.result.status !== "done" || read.result.error || !positions.has(read.request.searchOffset)) return false;
+  if (!read || read.result.status !== "done" || (read.result.error && !reportWithHeldActions(read.result))
+    || !positions.has(read.request.searchOffset)) return false;
   if (read.next === undefined) return true;
   positions.add(read.next);
   return false;
@@ -88,7 +91,7 @@ export function reportSearchProgress(previous: Search[] = [], calls: ReportCall[
   const active = new Map<Search, { evidence: ReportSearchEvidence; last: Passage }>();
   for (const call of calls) {
     const read = displayedPage(call);
-    if (!read || read.result.status !== "done" || read.result.error) continue;
+    if (!read || read.result.status !== "done" || (read.result.error && !reportWithHeldActions(read.result))) continue;
     const { request: { id, search, searchOffset }, result: { hitsPerPassage, literalHits, matches }, omitted, next, visible } = read;
     const index = searches.findIndex(entry => entry.id === id && entry.search === search);
     if (index < 0 ? searchOffset !== 0 : searches[index].nextSearchOffset !== searchOffset) continue;

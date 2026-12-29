@@ -7,7 +7,7 @@ import { DEFAULT_IMAGE_REQUESTS_PER_MINUTE } from "@/lib/models/preferences-sche
  * computer, so a quota is there to stop a runaway loop, not to ration what the
  * person asks for: importing a folder, attaching a handful of files or indexing
  * a large library must fit well inside them. Calls that spend money (images,
- * video, evaluation runs) stay tighter.
+ * evaluation runs) stay tighter.
  */
 export const RATE_LIMIT_POLICIES = {
   chat: { limit: 30, windowMs: 60_000 },
@@ -16,7 +16,6 @@ export const RATE_LIMIT_POLICIES = {
   // Read by every card of changed files as it appears, so it allows far more.
   fileUndoStatus: { limit: 600, windowMs: 60_000 },
   image: { limit: DEFAULT_IMAGE_REQUESTS_PER_MINUTE, windowMs: 60_000 },
-  video: { limit: 3, windowMs: 60_000 },
   upload: { limit: 120, windowMs: 60_000 },
   // A folder imported as a batch sends one request per document.
   documents: { limit: 60, windowMs: 60_000 },
@@ -28,7 +27,6 @@ export const RATE_LIMIT_POLICIES = {
   tasks: { limit: 30, windowMs: 60_000 },
   documentReferences: { limit: 120, windowMs: 60_000 },
   conversationSearch: { limit: 30, windowMs: 60_000 },
-  mediaRegeneration: { limit: 6, windowMs: 60_000 },
   conversationExport: { limit: 6, windowMs: 60_000 },
   conversationBulkDelete: { limit: 10, windowMs: 60_000 },
   backups: { limit: 6, windowMs: 60_000 },

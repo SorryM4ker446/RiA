@@ -61,8 +61,9 @@ export function AssetDetailPanel({ asset, busy, close, download, remove, showInF
       {/* All of it, however long: this is the one place the prompt is shown. */}
       <p className="asset-prompt whitespace-pre-wrap break-words rounded-lg bg-muted p-3 text-sm leading-6" data-testid="asset-prompt">{promptText || t("asset.unrecordedText")}</p></div>
     {recipe ? <div className="space-y-2 text-sm"><h3 className="font-medium tracking-label">{t("asset.generationParams")}</h3>
-      <p>{t("asset.quantity")}{recipe.type === "video" ? ` · ${t("asset.aspectRatio")}${recipe.aspectRatio} · ${t("asset.duration")}${recipe.duration === undefined ? t("asset.modelDefault") : `${recipe.duration} ${t("asset.seconds")}`} · ${t("asset.fps")}${recipe.fps ?? t("asset.modelDefault")}` : ` · ${t("asset.otherOptions")}`}</p>
-      <p className="text-xs text-muted-foreground">{t("asset.recipeNote")}</p>
+      <p>{t("asset.quantity")} · {recipe.aspectRatio ? `${t("asset.aspectRatio")}${recipe.aspectRatio}` : t("asset.otherOptions")}
+        {recipe.type === "video" ? ` · ${t("asset.duration")}${recipe.duration === undefined ? t("asset.modelDefault") : `${recipe.duration} ${t("asset.seconds")}`} · ${t("asset.fps")}${recipe.fps ?? t("asset.modelDefault")}` : null}</p>
+      <p className="text-xs text-muted-foreground">{t(recipe.type === "video" ? "lib.media.videoGenerationRemoved" : "asset.recipeNote")}</p>
       <p>{t("asset.referenceImages")}{recipe.inputImages.length} {t("asset.imageUnit")}</p>
       {recipe.inputImages.map((input, index) => <Button key={`${input.assetId}-${index}`} variant="ghost" size="sm" disabled={busy} onClick={() => inspect(input.assetId)}>{t("asset.viewReference")} {index + 1}</Button>)}
     </div> : <p className="text-sm text-muted-foreground">{t("asset.noRecipe")}</p>}

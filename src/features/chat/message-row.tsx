@@ -18,7 +18,7 @@ import { CompactionMarker } from "./compaction-marker";
 import { formatMessageTime, fullMessageTime, readMessageTime } from "./message-time";
 import { readMessageNotice } from "@/lib/chat/invocation-schema";
 import { SubagentNoticeLine, useSubagentViews } from "@/features/chat/subagent-card";
-import { catalogToolName } from "./use-tools";
+import { catalogToolName, skippedToolName } from "./use-tools";
 import { MessageChoices } from "./composer-choices";
 import { readMessageInvocation } from "@/lib/chat/invocation-schema";
 import { isDocumentAttachment } from "@/lib/media/limits";
@@ -189,6 +189,24 @@ function ToolArtifacts({ items }: { items: React.ReactNode[] }) {
   </details>;
 }
 
+function SavedVideo({ url }: { url: string }) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  return <>
+    {url ? <video
+      data-chat-copy-ignore
+      className="mt-3 aspect-video max-h-[420px] w-full rounded-lg bg-black object-contain"
+      controls
+      preload="metadata"
+      src={url}
+      onError={() => setFailedUrl(url)}
+      onLoadedMetadata={() => setFailedUrl(null)}
+    /> : null}
+    {!url || failedUrl === url ? <p role="status" data-chat-copy-ignore className="mt-2 text-sm text-muted-foreground">
+      {t("chat.messages.videoUnavailable")}
+    </p> : null}
+  </>;
+}
+
 function ToolFallback({ parts, runId, text }: { parts: ToolPart[]; runId?: string; text: string }) {
   const views = useSubagentViews();
   if (parts.some(part => hasSubagentResult(part, views, runId)) || questionRecords(parts).length) return null;
@@ -209,6 +227,7 @@ type MessageRowProps = {
   /** The metadata of the message before it, which says whether this answer skipped a chosen tool. */
   previousMetadata: unknown;
   isLast: boolean;
+  canRegenerate: boolean;
   /** The message just sent, while its turn is live: it arrives with motion. */
   arriving?: boolean;
   /** Only the latest assistant row owns the presentation of the current reply. */
@@ -308,7 +327,7 @@ function MessageEditor({ message, editingText, actions, resendsEdited, retainsUp
  * so a long, tool-heavy conversation streams at the cost of an empty one.
  */
 export const MessageRow = memo(function MessageRow({
-  message, previousMetadata, isLast, arriving = false, reply, updates, latestResults, actionsLocked, isPending, isEditing, editingText, resendsEdited, retainsUpdates, copyState, imageUrl, videoUrl,
+  message, previousMetadata, isLast, canRegenerate, arriving = false, reply, updates, latestResults, actionsLocked, isPending, isEditing, editingText, resendsEdited, retainsUpdates, copyState, imageUrl, videoUrl,
   attachingImageKey, reuseImageActionLabel, canAttachImage, tools, alwaysReasons, notice = null, canShowSources, compactionSummary, actions, memoryNote, chatId,
 }: MessageRowProps) {
   const locale = useLocale();
@@ -325,13 +344,12 @@ export const MessageRow = memo(function MessageRow({
   const text = readText(message);
   const fileParts = getFileParts(message);
   const toolParts = message.parts.filter(isToolPart);
-  const invocation = isUser ? readMessageInvocation(message.metadata) : null;
-  const skippedTool = !isUser && !isLive && typeof (message.metadata as { skippedTool?: unknown } | undefined)?.skippedTool === "string"
-    ? readMessageInvocation(previousMetadata)?.tool?.label ?? null : null;
+  const invocation = isUser ? readMessageInvocation(message.metadata, fileParts.length) : null;
+  const skippedTool = !isUser && !isLive
+    ? skippedToolName(tools, (message.metadata as { skippedTool?: unknown } | undefined)?.skippedTool, previousMetadata, locale) : null;
   const isLastAssistantStreaming = reply?.streaming === true;
   const waitingFor = reply?.waitingFor;
   const isEditable = isUser && fileParts.length === 0 && !isEditing && !isPending;
-  const isRegenerable = message.role === "assistant" && isLast;
   // An answer still being written has no time to state yet.
   const savedAt = isLive || isEditing ? null : readMessageTime(message.metadata);
   // An answer that made pictures shows them where they were made, between the text written before and after.
@@ -528,15 +546,7 @@ export const MessageRow = memo(function MessageRow({
             {reuseButton(imageUrl, `${message.id}-generated`, `generated-${message.id}`)}
           </ChatPicture>
         ) : null}
-        {videoUrl ? (
-          <video
-            data-chat-copy-ignore
-            className="mt-3 aspect-video max-h-[420px] w-full rounded-lg bg-black object-contain"
-            controls
-            preload="metadata"
-            src={videoUrl}
-          />
-        ) : null}
+        {videoUrl !== undefined ? <SavedVideo url={videoUrl} /> : null}
         {fileParts.map((filePart, fileIndex) => {
           if (isDocumentAttachment(filePart.mediaType)) {
             return <div data-chat-copy-ignore className="mt-3 w-64 max-w-full" key={`${message.id}-document-${fileIndex}`}><DocumentAttachment {...filePart} /></div>;
@@ -550,16 +560,7 @@ export const MessageRow = memo(function MessageRow({
           }
 
           if (filePart.mediaType.startsWith("video/")) {
-            return (
-              <video
-                data-chat-copy-ignore
-                className="mt-3 aspect-video max-h-[420px] w-full rounded-lg bg-black object-contain"
-                controls
-                key={`${message.id}-file-video-${fileIndex}`}
-                preload="metadata"
-                src={filePart.url}
-              />
-            );
+            return <SavedVideo key={`${message.id}-file-video-${fileIndex}`} url={filePart.url} />;
           }
 
           return (
@@ -610,7 +611,7 @@ export const MessageRow = memo(function MessageRow({
                   )}
                 </Button>
               ) : null}
-              {isRegenerable && !actionsLocked && !unconfirmed ? (
+              {canRegenerate && !actionsLocked && !unconfirmed ? (
                 <Button
                   disabled={isPending}
                   aria-label={t("chat.messages.regenerate")}

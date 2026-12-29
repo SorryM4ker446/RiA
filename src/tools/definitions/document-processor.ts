@@ -1,4 +1,4 @@
-import { documentReadSchema, documentConvertSchema, exportFilename, conversionNotes } from "@/lib/document-processor/schema";
+import { documentReadSchema, documentConvertSchema, documentExportUrl, exportFilename, conversionNotes } from "@/lib/document-processor/schema";
 import { loadAttachmentDocument, loadProcessorDocument } from "@/lib/document-processor/service";
 import { implementBuiltin } from "../implement";
 
@@ -21,13 +21,17 @@ export const documentProcessorTools = {
     access: { resource: "documents", write: false },
     execute: async ({ input, signal, documentCollections, recordDocument }) => {
       const parsed = documentConvertSchema.parse(input); signal?.throwIfAborted();
+      const { format, targetLocale } = parsed;
+      const options = { format, ...(targetLocale ? { targetLocale } : {}) };
       if (parsed.attachmentId) {
-        const document = await loadAttachmentDocument(parsed.attachmentId, signal); signal?.throwIfAborted();
-        return { attachmentId: parsed.attachmentId, filename: exportFilename(document.filename, parsed.format), format: parsed.format, downloadUrl: `/api/media/${encodeURIComponent(parsed.attachmentId)}/export?format=${parsed.format}`, notes: conversionNotes() };
+        const document = await loadAttachmentDocument(parsed.attachmentId, signal, targetLocale); signal?.throwIfAborted();
+        const source = { attachmentId: parsed.attachmentId };
+        return { ...source, ...options, filename: exportFilename(document.filename, format), downloadUrl: documentExportUrl(source, format, targetLocale), notes: conversionNotes() };
       }
       const document = await loadProcessorDocument(parsed.documentId!, { collections: documentCollections }); signal?.throwIfAborted();
       recordDocument?.(document.source.id, document.source.contentHash);
-      return { documentId: parsed.documentId, contentHash: document.source.contentHash, filename: exportFilename(document.filename, parsed.format), format: parsed.format, downloadUrl: `/api/documents/${encodeURIComponent(parsed.documentId!)}/export?format=${parsed.format}&version=${document.source.contentHash}`, notes: conversionNotes() };
+      const source = { documentId: document.source.id, contentHash: document.source.contentHash };
+      return { ...source, ...options, filename: exportFilename(document.filename, format), downloadUrl: documentExportUrl(source, format, targetLocale), notes: conversionNotes() };
     },
   }),
 };

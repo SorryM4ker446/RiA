@@ -2,6 +2,7 @@ import { lstat, realpath, stat } from "node:fs/promises";
 import type { BigIntStats } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { workspacePathName } from "@/lib/project-files/relative-name";
 import {
   LOCAL_FILE_LIMITS,
   LocalFileRefused,
@@ -348,8 +349,10 @@ export function isSensitiveProjectPath(relative: string): boolean {
 
 export const fileVersionIdentity = (stats: BigIntStats) => `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}`;
 
-function projectName(root: string, supplied: string): string {
-  const name = supplied.trim().replaceAll("\\", "/");
+function projectName(root: string, supplied: string, directory = false): string {
+  const name = workspacePathName(supplied);
+  if (name.includes("\0")) throw new LocalFileRefused("traversal", "A path cannot contain a null character.");
+  if (directory && name === ".") return "";
   if (isNetworkLocation(name)) throw new LocalFileRefused("network-location", "Network locations are not available.");
   if (!path.isAbsolute(name)) return assertRelativeName(name, { dotNames: true });
   if ((process.platform === "win32" && !/^[A-Za-z]:\//.test(name)) || /(?:^|\/)\.{1,2}(?:\/|$)/.test(name)) {
@@ -375,7 +378,7 @@ export function projectRelativeName(root: string, supplied: string) {
 
 export async function resolveProjectDirectory(grant: { realPath: string }, supplied: string) {
   const root = grant.realPath;
-  const candidate = path.resolve(root, supplied === "." ? "" : projectName(root, supplied));
+  const candidate = path.resolve(root, projectName(root, supplied, true));
   checkedProjectPath(root, candidate);
   const absolutePath = await realPathOf(candidate);
   const relativePath = checkedProjectPath(root, absolutePath) || ".";

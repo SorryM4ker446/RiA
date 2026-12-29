@@ -13,6 +13,7 @@ process.env.APP_RUNTIME = "test";
 const { db } = await import("@/db");
 const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
 const { readScopedProjectInstructions } = await import("@/lib/local-files/project-instructions");
+const { contentHash } = await import("@/lib/project-files/text");
 const { prepareExternalOrganizeApproval: prepare, applyExternalOrganize: apply } = await import("@/lib/project-files/external-organize");
 const { applyUndo, applyRedo } = await import("@/lib/checkpoints/undo");
 const reason = "File the annual report";
@@ -187,6 +188,7 @@ test("crossing the workspace boundary binds the selected grant and the relevant 
   const result = await apply(updated, f.owner);
   assert.equal(result.status, "done", JSON.stringify(result.items));
   assert.equal(result.fileChanges.files[0].workspaceId, id);
+  assert.deepEqual(result.fileChanges.files[0].after, { bytes: bytes.length, hash: contentHash(bytes) });
   const out = { ...copy, path: destination, destination: f.destination, instructionsVersion: await version() };
   await assert.rejects(prepare({ ...out, destination: path.join(root, "copy.bin") }, f.chatId), { code: "VALIDATION_ERROR" });
   const outbound = await prepare(out, f.chatId);
@@ -299,6 +301,7 @@ test("unrelated workspace selection keeps a single-file decision valid until eit
   const result = await apply(resumed, f.owner);
   assert.equal(result.status, "done");
   assert.equal(result.fileChanges.files[0].workspaceId, null);
+  assert.deepEqual(result.fileChanges.files[0].after, { bytes: bytes.length });
   const deletion = await prepare({ operation: "delete", path: f.destination, reason }, f.chatId);
   await f.choose(f.root);
   await assert.rejects(apply(deletion, f.owner), { code: "VALIDATION_ERROR" });

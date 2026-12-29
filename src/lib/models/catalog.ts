@@ -1,10 +1,10 @@
-import { z } from "zod";
 import { db } from "@/db";
+import type { Prisma } from "@prisma/client";
 import { t } from "@/lib/locale";
-import { libraryModes, modelIdSchema, providerIdSchema, type LibraryMode, type ProviderId } from "@/lib/models/preferences-schema";
+import { libraryModes, type LibraryMode, type ProviderId } from "@/lib/models/preferences-schema";
 import { CatalogFetchError, getModelProvider, listModelProviders, type CatalogFailureReason, type CatalogModel } from "@/lib/models/providers";
-import { catalogPriceInfoSchema } from "@/lib/models/catalog-prices";
-import { syncLibraryGenerators, syncLibraryReasoning } from "@/lib/models/preferences";
+import { cachedGeneratorIds, catalogRows } from "./catalog-snapshot";
+import { syncChatCatalog, syncImageCatalog, withModelSettingsLock } from "@/lib/models/preferences";
 
 export type { CatalogModel } from "@/lib/models/providers";
 
@@ -25,7 +25,7 @@ export type CatalogState = {
   /** Distinguishes "temporarily unreachable" from "the stored credential was rejected". */
   failure: CatalogFailureReason | null;
   skipped: number;
-  /** A live refresh corrected one or more saved models' generation modes. */
+  /** A live refresh corrected one or more saved models' capabilities. */
   libraryChanged?: boolean;
 };
 
@@ -36,27 +36,11 @@ const failureCooldownMs = 30_000;
 const inFlight = new Map<string, Promise<CatalogState>>();
 const failures = new Map<string, { at: number; state: CatalogFailureReason; message: string }>();
 
-const modeNames: Record<LibraryMode, string> = { chat: t("lib.models.catalogMode.chat"), image: t("lib.models.catalogMode.image"), video: t("lib.models.catalogMode.video"), embedding: t("lib.models.catalogMode.embedding") };
+const modeNames: Record<LibraryMode, string> = { chat: t("lib.models.catalogMode.chat"), image: t("lib.models.catalogMode.image"), embedding: t("lib.models.catalogMode.embedding") };
 
 function cacheKey(providerId: ProviderId, mode: LibraryMode) {
   return `${providerId}:${mode}`;
 }
-
-const storedCatalogModel = z.object({
-  providerId: providerIdSchema,
-  modelId: modelIdSchema,
-  name: z.string(),
-  description: z.string(),
-  modes: z.array(z.enum(libraryModes)),
-  supportsImageInput: z.boolean(),
-  endpointImageInput: z.boolean().nullable().optional(),
-  supportsTools: z.boolean(),
-  contextLength: z.number().int().positive().nullable(),
-  maxOutputTokens: z.number().int().positive().nullable().optional(),
-  pricing: z.record(z.string(), z.string()),
-  outputs: z.array(z.string()).optional(),
-  priceInfo: catalogPriceInfoSchema.optional(),
-});
 
 function describeFailure(reason: CatalogFailureReason, providerName: string, mode: LibraryMode, detail?: string): string {
   const subject = `${providerName} ${modeNames[mode]}`;
@@ -73,19 +57,21 @@ function describeFailure(reason: CatalogFailureReason, providerName: string, mod
   }
 }
 
-async function cachedSnapshot(providerId: ProviderId, mode: LibraryMode): Promise<{ models: CatalogModel[]; fetchedAt: Date; lastFailure: CatalogFailureReason | null } | null> {
+async function cachedSnapshot(providerId: ProviderId, mode: LibraryMode) {
   const snapshot = await db.modelCatalogSnapshot.findUnique({ where: { providerId_mode: { providerId, mode } } });
   if (!snapshot || !Array.isArray(snapshot.models)) return null;
-  const models = snapshot.models.flatMap(value => {
-    const parsed = storedCatalogModel.safeParse(value);
-    return parsed.success && parsed.data.modes.includes(mode)
-      ? [{ ...parsed.data, endpointImageInput: parsed.data.endpointImageInput ?? null } as CatalogModel]
-      : [];
-  });
+  const needsOutputModes = providerId === "openrouter" && mode === "chat"
+    && snapshot.models.some(row => !row || typeof row !== "object" || !("outputs" in row));
+  // Older chat rows did not identify media generators. Cross-check the old
+  // catalogs only when needed, even if refreshing the provider fails.
+  const media = needsOutputModes ? await db.modelCatalogSnapshot.findMany({
+    where: { providerId, mode: { in: ["image", "video"] } },
+  }) : [];
+  const models = catalogRows(snapshot, cachedGeneratorIds(media));
   const lastFailure = typeof snapshot.lastFailure === "string" && failureReasons.includes(snapshot.lastFailure as CatalogFailureReason)
     ? snapshot.lastFailure as CatalogFailureReason
     : null;
-  return { models, fetchedAt: snapshot.fetchedAt, lastFailure };
+  return { models, fetchedAt: snapshot.fetchedAt, lastFailure, needsOutputModes };
 }
 
 async function refresh(providerId: ProviderId, mode: LibraryMode): Promise<CatalogState> {
@@ -94,27 +80,9 @@ async function refresh(providerId: ProviderId, mode: LibraryMode): Promise<Catal
   const old = await cachedSnapshot(providerId, mode);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), catalogTimeoutMs);
+  let catalog: Awaited<ReturnType<typeof provider.fetchCatalog>>;
   try {
-    const { models, invalidRows, generators } = await provider.fetchCatalog(mode, controller.signal);
-    for (const model of models) {
-      if (!model.priceInfo?.error) continue;
-      const previous = old?.models.find(row => row.modelId === model.modelId)?.priceInfo;
-      if (previous?.rates.length) {
-        // Preserve a complete prior quote if this price refresh was incomplete.
-        model.priceInfo = { ...previous, error: true };
-      }
-    }
-    const updatedLibrary = mode === "chat" && generators?.length ? await syncLibraryGenerators(providerId, generators) : [];
-    const fetchedAt = new Date();
-    await db.modelCatalogSnapshot.upsert({
-      where: { providerId_mode: { providerId, mode } },
-      create: { providerId, mode, models: models as never, fetchedAt, lastFailure: null, lastFailureAt: null },
-      update: { models: models as never, fetchedAt, lastFailure: null, lastFailureAt: null },
-    });
-    failures.delete(key);
-    // The catalog was read; a library that could not be updated catches up on the next read.
-    if (mode === "chat") await syncLibraryReasoning(providerId, models).catch(error => console.warn("catalog.reasoning.sync.failed", error instanceof Error ? error.name : "UnknownError"));
-    return { providerId, mode, models, fetchedAt: fetchedAt.toISOString(), stale: false, source: "live", error: null, failure: null, skipped: invalidRows, ...(updatedLibrary.length ? { libraryChanged: true } : {}) };
+    catalog = await provider.fetchCatalog(mode, controller.signal);
   } catch (error) {
     const reason = error instanceof CatalogFetchError ? error.reason : "network";
     const message = describeFailure(reason, provider.displayName, mode, error instanceof CatalogFetchError ? error.detail : undefined);
@@ -136,6 +104,35 @@ async function refresh(providerId: ProviderId, mode: LibraryMode): Promise<Catal
       skipped: 0,
     };
   } finally { clearTimeout(timer); }
+
+  // A local settings or storage error must not mark the provider as offline.
+  const { models, invalidRows, generators } = catalog;
+  for (const model of models) {
+    if (!model.priceInfo?.error) continue;
+    const previous = old?.models.find(row => row.modelId === model.modelId)?.priceInfo;
+    if (previous?.rates.length) {
+      // Preserve a complete prior quote if this price refresh was incomplete.
+      model.priceInfo = { ...previous, error: true };
+    }
+  }
+  const fetchedAt = new Date();
+  const publish = (tx: Prisma.TransactionClient) => tx.modelCatalogSnapshot.upsert({
+    where: { providerId_mode: { providerId, mode } },
+    create: { providerId, mode, models: models as never, fetchedAt, lastFailure: null, lastFailureAt: null },
+    update: { models: models as never, fetchedAt, lastFailure: null, lastFailureAt: null },
+  });
+  // A concurrent add must see the same classification as the library.
+  let libraryChanged = false;
+  if (mode === "chat" || mode === "image") {
+    libraryChanged = await withModelSettingsLock(() => db.$transaction(async tx => {
+      const changed = mode === "chat" ? await syncChatCatalog(tx, providerId, models, generators)
+        : await syncImageCatalog(tx, providerId, models);
+      await publish(tx);
+      return changed;
+    }));
+  } else await publish(db);
+  failures.delete(key);
+  return { providerId, mode, models, fetchedAt: fetchedAt.toISOString(), stale: false, source: "live", error: null, failure: null, skipped: invalidRows, ...(libraryChanged ? { libraryChanged } : {}) };
 }
 
 /**
@@ -171,15 +168,6 @@ export async function readCachedCatalogs(): Promise<ProviderCatalogs> {
   return Object.fromEntries(result) as ProviderCatalogs;
 }
 
-/**
- * A provider that does not offer a mode has no catalog for it, and asking
- * anyway would manufacture a failure the user cannot act on. Only the modes a
- * provider declares are requested; the rest stay absent.
- */
-function offeredModes(providerId: ProviderId): LibraryMode[] {
-  return libraryModes.filter(mode => getModelProvider(providerId).offeredModes.includes(mode));
-}
-
 export async function getCatalog(providerId: ProviderId, mode: LibraryMode, force = false): Promise<CatalogState> {
   // OpenRouter's public endpoint is anonymous-capable, but this application
   // requires a configured key for browsing, including existing cached rows.
@@ -197,9 +185,9 @@ export async function getCatalog(providerId: ProviderId, mode: LibraryMode, forc
   }
   const key = cacheKey(providerId, mode);
   const old = await cachedSnapshot(providerId, mode);
-  const needsMediaPrices = providerId === "openrouter" && (mode === "image" || mode === "video") && old?.models.some(model => !model.priceInfo);
-  const needsOutputModes = providerId === "openrouter" && mode === "chat" && old?.models.some(model => !model.outputs);
-  if (!force && old && !needsMediaPrices && !needsOutputModes && Date.now() - old.fetchedAt.getTime() < cacheDurationMs) {
+  const needsImageDetails = providerId === "openrouter" && mode === "image"
+    && old?.models.some(model => !model.priceInfo || !model.imageConstraints);
+  if (!force && old && !needsImageDetails && !old.needsOutputModes && Date.now() - old.fetchedAt.getTime() < cacheDurationMs) {
     // The snapshot remembers how the last refresh went, and that is still the
     // truth about this provider: reporting a rejected key as a current,
     // error-free catalog hides a credential the user has to fix, for as long as
@@ -226,11 +214,13 @@ export async function getCatalog(providerId: ProviderId, mode: LibraryMode, forc
 
 export type ProviderCatalogs = Record<ProviderId, Record<LibraryMode, CatalogState>>;
 
-export async function getCatalogs(force = false): Promise<ProviderCatalogs> {
-  const providers = listModelProviders();
+export async function getCatalogs(force = false, { providerId, mode }: { providerId?: ProviderId; mode?: LibraryMode } = {}) {
+  const providers = providerId ? [getModelProvider(providerId)] : listModelProviders();
   const result = await Promise.all(providers.map(async provider => {
-    const states = await Promise.all(offeredModes(provider.id).map(mode => getCatalog(provider.id, mode, force)));
+    // Keep explicit unsupported tabs empty without fetching another category.
+    const modes = mode ? [mode] : provider.offeredModes;
+    const states = await Promise.all(modes.map(value => getCatalog(provider.id, value, force)));
     return [provider.id, Object.fromEntries(states.map(state => [state.mode, state]))] as const;
   }));
-  return Object.fromEntries(result) as ProviderCatalogs;
+  return Object.fromEntries(result);
 }

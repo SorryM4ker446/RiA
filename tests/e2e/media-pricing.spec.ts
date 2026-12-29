@@ -1,6 +1,28 @@
 import { expect, test } from "@playwright/test";
 import { fixtureLibraryItem, modelsRouteFixture } from "../helpers/model-fixture";
-import { openRouterVideoPrices } from "../../src/lib/models/catalog-prices";
+
+test("the image catalog labels editors and disables unsupported image formats", async ({ page }) => {
+  const editor = fixtureLibraryItem("fixture/editor", ["image"], { imageConstraints: { minReferences: 1, maxReferences: 2 } });
+  const vector = fixtureLibraryItem("fixture/vector", ["image"], { imageConstraints: { outputSupported: false } });
+  const oversized = fixtureLibraryItem("fixture/oversized", ["image"], { imageConstraints: { minReferences: 5 } });
+  await page.route("**/api/models", route => route.fulfill({ json: modelsRouteFixture([]) }));
+  await page.route("**/api/models/catalog?*", route => {
+    const mode = new URL(route.request().url()).searchParams.get("mode")!;
+    const catalog = { models: mode === "image" ? [editor, vector, oversized] : [], fetchedAt: "2026-10-16T18:00:00Z", stale: false, source: "cache", error: null, skipped: 0 };
+    return route.fulfill({ json: { catalogs: { openrouter: { [mode]: catalog } } } });
+  });
+  await page.goto("/models");
+  await page.getByRole("tab", { name: "图片生成", exact: true }).click();
+  const rows = page.getByRole("region", { name: "模型目录结果" }).getByRole("listitem");
+  const editable = rows.filter({ hasText: "fixture/editor" }), unsupported = rows.filter({ hasText: "fixture/vector" });
+  await expect(editable).toContainText("至少需要 1 张参考图");
+  await expect(editable.getByRole("button", { name: "添加", exact: true })).toBeEnabled();
+  await expect(unsupported).toContainText("输出格式暂不受支持");
+  await expect(unsupported.getByRole("button", { name: "添加", exact: true })).toBeDisabled();
+  const impossible = rows.filter({ hasText: "fixture/oversized" });
+  await expect(impossible).toContainText("参考图数量超出可用范围");
+  await expect(impossible.getByRole("button", { name: "添加", exact: true })).toBeDisabled();
+});
 
 test("media price details display real units and all specifications without expanding catalog rows", async ({ page }, info) => {
   const image = fixtureLibraryItem("fixture/image", ["image"], { name: "多规格图片模型", priceInfo: { error: false, updatedAt: "2026-10-16T18:00:00Z", rates: [
@@ -10,11 +32,10 @@ test("media price details display real units and all specifications without expa
     { billable: "input_image", unit: "megapixel", costUsd: "0.06", provider: "Provider C" },
     { billable: "input_image", unit: "image", costUsd: "0", provider: "Provider A" },
   ] } });
-  const video = fixtureLibraryItem("fixture/video", ["video"], { name: "多规格视频模型", priceInfo: { error: false, updatedAt: "2026-10-16T18:00:00Z", rates: openRouterVideoPrices({ cents_per_video_output_second_1080p: "14", duration_seconds_with_audio_4k: "0.30", video_tokens_4k_with_video_input: "0.0000024", cents_per_megapixel_second_creative: "5", minimum_cents_per_generation: "56" }) } });
   await page.route("**/api/models", route => route.fulfill({ json: modelsRouteFixture([]) }));
   await page.route("**/api/models/catalog?*", route => {
     const mode = new URL(route.request().url()).searchParams.get("mode");
-    const models = mode === "image" ? [image, fixtureLibraryItem("fixture/unavailable", ["image"], { priceInfo: { rates: [], updatedAt: null, error: true } }), fixtureLibraryItem("fixture/empty", ["image"], { priceInfo: { rates: [], updatedAt: "2026-10-16T18:00:00Z", error: false } })] : mode === "video" ? [video] : [];
+    const models = mode === "image" ? [image, fixtureLibraryItem("fixture/unavailable", ["image"], { priceInfo: { rates: [], updatedAt: null, error: true } }), fixtureLibraryItem("fixture/empty", ["image"], { priceInfo: { rates: [], updatedAt: "2026-10-16T18:00:00Z", error: false } })] : [];
     return route.fulfill({ json: { catalogs: { openrouter: { [mode!]: { models, fetchedAt: "2026-10-16T18:00:00Z", stale: false, source: "cache", error: null, skipped: 0 } } } } });
   });
   const errors: string[] = [];
@@ -33,6 +54,8 @@ test("media price details display real units and all specifications without expa
     const details = page.getByRole("dialog", { name: "多规格图片模型的价格明细", exact: true });
     for (const value of ["$30/百万图片 Token", "$0.06/MP", "$0/张", "中质量 · 2K", "Provider B"]) await expect(details).toContainText(value);
     await expect(details.getByRole("listitem")).toHaveCount(5);
+    await details.getByRole("list", { name: "全部计费规格" }).evaluate(node => node.scrollTo({ top: node.scrollHeight, behavior: "instant" }));
+    await expect(details.getByRole("listitem").last()).toBeInViewport();
     await page.screenshot({ path: info.outputPath(`image-price-details-${width}.png`), animations: "disabled" });
     const box = (await details.boundingBox())!;
     expect(box.x).toBeGreaterThanOrEqual(0);
@@ -41,14 +64,7 @@ test("media price details display real units and all specifications without expa
     await expect(details).toHaveCount(0);
     await expect(trigger).toBeFocused();
     await trigger.click(); await trigger.click(); await expect(details).toHaveCount(0);
-    await page.getByRole("tab", { name: "视频生成", exact: true }).click();
-    await page.getByRole("button", { name: "多规格视频模型的全部报价", exact: true }).click();
-    const videoDetails = page.getByRole("dialog", { name: "多规格视频模型的价格明细", exact: true });
-    for (const value of ["1080p", "$0.14/秒", "含音频 · 4K", "$0.3/秒", "$2.4/百万视频 Token", "4K · 含视频输入", "$0.05/MP·秒", "最低 $0.56/次"]) await expect(videoDetails).toContainText(value);
-    await videoDetails.getByRole("list", { name: "全部计费规格" }).evaluate(node => node.scrollTo({ top: node.scrollHeight, behavior: "instant" }));
-    await expect(videoDetails.getByText("最低 $0.56/次", { exact: true })).toBeInViewport();
-    await page.screenshot({ path: info.outputPath(`video-price-details-${width}.png`), animations: "disabled" });
-    await page.keyboard.press("Escape");
+    await expect(page.getByRole("tab", { name: "视频生成", exact: true })).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   }
   expect(errors).toEqual([]);

@@ -23,7 +23,7 @@ type Options = {
   setPageError: Dispatch<SetStateAction<string | null>>;
 };
 export function useConversations({ activeChatId, setActiveChatId, preferences, applyChatPreferences, resetConversation, setPageError }: Options) {
-  const { modelMode, selectedChatModel, selectedImageModel, selectedVideoModel } = preferences;
+  const { modelMode, selectedChatModel, selectedImageModel } = preferences;
   // The list itself is the app's, shared with the sidebar; this page decides which conversation is open.
   const store = useConversationStore();
   const { chats, setChats, isLoading: isLoadingChats, nextCursor: nextChatsCursor, isLoadingMore: isLoadingMoreChats } = store;
@@ -221,7 +221,6 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
       modelMode,
       selectedChatModel,
       selectedImageModel,
-      selectedVideoModel,
     }).then(chat => chat.id);
     const request = { origin: null, result, selected: true };
     creatingChatRef.current = request;

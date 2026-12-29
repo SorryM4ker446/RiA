@@ -94,9 +94,9 @@ test("reduced motion keeps navigation and model tabs usable without animations",
   await imageTab.click();
   await expect(imageTab).toHaveAttribute("aria-selected", "true");
   await page.keyboard.press("ArrowRight");
-  await expect(page.getByRole("tab", { name: "视频生成", exact: true })).toHaveAttribute("aria-selected", "true");
-  await expect(page.getByRole("tabpanel", { name: "视频生成", exact: true })).toHaveCount(1);
-  await expect(page.getByRole("tabpanel", { name: "视频生成", exact: true })).toHaveCSS("animation-name", "none");
+  await expect(page.getByRole("tab", { name: "嵌入", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("tabpanel", { name: "嵌入", exact: true })).toHaveCount(1);
+  await expect(page.getByRole("tabpanel", { name: "嵌入", exact: true })).toHaveCSS("animation-name", "none");
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 

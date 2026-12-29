@@ -14,13 +14,13 @@ import { viewedImage } from "./answer-picture";
 
 /** Written while the answer was still coming: sent in order once the conversation is free. */
 export function QueuedMessages({
-  queuedMessages, queueHeldBy, editQueued, removeQueued, steering, sendingQueuedId, sendingUpdate, steerQueued,
-}: Pick<ChatState, "queuedMessages" | "queueHeldBy" | "editQueued" | "removeQueued" | "steering" | "sendingQueuedId" | "sendingUpdate" | "steerQueued">) {
+  queuedMessages, queueHeldBy, confirmQueued, editQueued, removeQueued, steering, sendingQueuedId, sendingUpdate, steerQueued,
+}: Pick<ChatState, "queuedMessages" | "queueHeldBy" | "confirmQueued" | "editQueued" | "removeQueued" | "steering" | "sendingQueuedId" | "sendingUpdate" | "steerQueued">) {
   useLocale();
   if (!queuedMessages.length) return null;
   return (
     <ol className="composer-queue" aria-label={t("chat.queue.label")}>
-      {queuedMessages.map(item => {
+      {queuedMessages.map((item, index) => {
         const pending = sendingQueuedId === item.id;
         const target = steering && canSteerQueued(steering, item) ? steering.target : undefined;
         const label = item.text || item.attachments.map(file => file.filename ?? "").join(t("chat.composer.attachmentSeparator"));
@@ -30,6 +30,8 @@ export function QueuedMessages({
               <ListOrdered aria-hidden="true" className="size-3.5" />{t("chat.queue.short")}
             </span>
             <span className="composer-queue-text truncate" title={label}>{label}</span>
+            {index === 0 && queueHeldBy?.key === "chat.queue.reviewAfterModeChange" &&
+              <Button type="button" variant="outline" size="sm" className="h-6 px-2" disabled={!confirmQueued} onClick={confirmQueued}>{t("chat.queue.sendFirst")}</Button>}
             {target || pending ? (
               <Button variant="ghost" size="sm" className="h-7 gap-1 px-2" disabled={sendingUpdate}
                 aria-label={t("chat.steer.queued")} title={t("chat.steer.hint")} onClick={() => target && void steerQueued(target, item)}>
@@ -49,7 +51,10 @@ export function QueuedMessages({
         </li>;
       })}
       {queueHeldBy && queueHeldBy.key !== "chat.queue.unconfirmed"
-        ? <li className="composer-queue-hint composer-queue-held" role="status">{tf(queueHeldBy.key, queueHeldBy.values ?? {})}</li> : null}
+        ? <li className="composer-queue-hint composer-queue-held" role="status">
+          {tf(queueHeldBy.key, queueHeldBy.values ?? {})}
+          {queueHeldBy.review && <> {t("chat.queue.reviewAfterModeChange")}</>}
+        </li> : null}
     </ol>
   );
 }

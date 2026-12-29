@@ -11,6 +11,7 @@ import type { TaskRequest, Delegation } from "./task-runtime";
 import { readTaskContextInfo, type TaskContextRecord } from "./context-info";
 import { ApiError, failComponentLoad } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
+import { reportWithHeldActions } from "./report-status";
 import { receiptCount, reportNotice, reportPreview, type NotRun, type ReportPreview, type SubagentReport, type SubagentStatus } from "./report-context";
 export type { SubagentStatus } from "./report-context";
 export { formatReports } from "./report-context";
@@ -285,10 +286,10 @@ function visibleToTurn(row: Pick<Row, "id" | "background" | "delivered">) {
 /** Check a summary's references without loading report bodies or marking delivery. */
 export async function visibleReportIds(chatId: string, ids: string[]) {
   const rows = await db.subagentRun.findMany({
-    where: { chatId, id: { in: ids }, status: "done", error: null, report: { not: null } },
-    select: { id: true, background: true, delivered: true },
+    where: { chatId, id: { in: ids }, status: "done", OR: [{ error: null }, { error: "operation-denied" }], report: { not: null } },
+    select: { id: true, background: true, delivered: true, status: true, error: true, notRun: true },
   });
-  return new Set(rows.filter(visibleToTurn).map(row => row.id));
+  return new Set(rows.filter(row => visibleToTurn(row) && (!row.error || reportWithHeldActions(row))).map(row => row.id));
 }
 
 /** The conversation's sub-agents, newest last. */
@@ -347,16 +348,17 @@ export function scheduledReportBatch(reports: Pick<PendingReports, "scheduled">,
  * A normal turn can still read all reports available to that task.
  */
 export async function pendingSubagentReports(chatId: string, except: Iterable<string> = [], taskRunId: string | null = currentTurn()?.taskRunId ?? null,
-  prior: ReportPreview[] = [], mode: "pending" | "wake" | ActiveNotice = "pending"): Promise<PendingReports> {
-  if (mode === "pending") await settleInterrupted(chatId);
-  const notice = typeof mode === "object" ? mode : undefined;
+  prior: ReportPreview[] = [], mode: "pending" | "wake" | ActiveNotice | { manualRunIds: readonly string[] } = "pending"): Promise<PendingReports> {
+  const manual = typeof mode === "object" && "manualRunIds" in mode ? mode.manualRunIds : undefined;
+  const notice = typeof mode === "object" && "noticeReports" in mode ? mode : undefined;
+  if (mode === "pending" || manual) await settleInterrupted(chatId);
   const held = new Set(except);
   const where = { chatId, background: true, delivered: false, status: { not: "running" } };
   const orderBy = [{ finishedAt: "asc" }, { id: "asc" }] satisfies Prisma.SubagentRunOrderByWithRelationInput[];
   const visible = ({ id, runId }: Pick<Row, "id" | "runId">) => !held.has(id)
     && (registry.taskReports.get(id)?.taskRunId ?? null) === taskRunId
     && (!notice?.runId || runId !== notice.runId || notice.noticeReports.has(id));
-  let rows = (mode === "pending"
+  let rows = (mode === "pending" || manual
     ? await db.subagentRun.findMany({ where, orderBy, select: { id: true, runId: true, status: true, scheduled: true } })
     : await wakeCandidates(chatId, notice?.runId)).filter(visible);
   // A stricter incoming batch waits for its own notice. Children already
@@ -374,7 +376,14 @@ export async function pendingSubagentReports(chatId: string, except: Iterable<st
   // A mixed batch retains the stricter budget. For older reports only the
   // conversation is known, so keep the original task-based fallback.
   const scheduled = rows.some(row => row.scheduled) ? true : rows.some(row => row.scheduled === null) ? null : false;
-  const unverified = batch.some(row => row.status !== "done" || !row.report?.trim() || !!row.error || notRunOf(row.notRun).length > 0);
+  // A manual question can be the first time an older report is shown.
+  // Keep its approval notice, but only charge this reply with its own
+  // unfinished work. Approval continuations retain all earlier run IDs.
+  const unverified = batch.some(row => {
+    if (row.status !== "done" || !row.report?.trim()) return true;
+    if (!taskRunId && manual?.length && (!row.runId || !manual.includes(row.runId)) && reportWithHeldActions(row)) return false;
+    return !!row.error || notRunOf(row.notRun).length > 0;
+  });
   return { scheduled, unverified, ids: batch.map(row => row.id), previews, running,
     get text() { return reportNotice(previews, running); }, titles: batch.map(row => row.title) };
 }

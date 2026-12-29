@@ -33,7 +33,7 @@ Business handlers generally return JSON errors with `Cache-Control: no-store`. A
 | `SERVICE_UNAVAILABLE` | 503 | SQLite query/connection wait timed out or document parsers are busy |
 | `TIMEOUT` | 504 | Upstream operation or document parsing timed out |
 
-Operations check the Host/Origin/desktop boundary and local access credential before reading the request. Most quotas are checked before body reading. Image generation checks its shared quota in the generation service before calling a provider. Library regeneration reads the confirmation and stored recipe first to apply the correct quota for images or videos. The local entry point authenticates with a one-time handshake code. Health requires a valid desktop Host.
+Operations check the Host/Origin/desktop boundary and local access credential before reading the request. Most quotas are checked before body reading. Image generation checks its shared quota in the generation service before calling a provider. Library regeneration checks confirmation and the stored image recipe before consuming the same quota. The local entry point authenticates with a one-time handshake code. Health requires a valid desktop Host.
 
 When sending JSON, use `application/json`. The endpoint schema determines valid fields, IDs and defaults. Chat accepts user and assistant history, bounded message parts, uploaded references and supported tool states. Client history cannot set the system prompt. Media generation accepts private uploaded references.
 
@@ -47,7 +47,7 @@ Raw ORM/provider diagnostics are not logged or returned because they can contain
 
 The common reader counts actual bytes, including requests without Content-Length, and cancels oversized streams on endpoints with a byte limit. JSON bodies default to 2 MiB and JSON nesting to 32 levels. `POST /api/chat` reads the complete body without a byte limit so terminal scripts, approvals and history are not restricted by request size. It bypasses Next.js Proxy body cloning; the route authenticates through `protectDataOperation` and `requireLocalWorkspace` before reading the body. Content type, JSON shape, nesting, origin and local credential checks still apply. Routes using the empty-body reader, including workspace DELETE requests, accept zero bytes or an empty JSON object within 16 KiB. The [decline endpoint](local-api.md#decline-pending-actions) accepts zero bytes or a decision object within 32 KiB. JSON null is a supplied value. Steering also uses a 32 KiB limit and requires a JSON object.
 
-Chat accepts six attachments and 24 MiB combined, with a 25 MiB multipart envelope and an 8 MiB per-file upload limit. Image-generation references accept up to four images and 20 MiB combined. Signatures, ownership and stored sizes are checked before use. Historical image lookup and chat edits resolve permitted media IDs within the current conversation. Next.js Proxy uses a buffer 1 MiB above the larger of the media (25 MiB) and knowledge-document (33 MiB) envelopes. A browser regression covers oversized chunked uploads. Generated output storage limits are 20 MiB for images and 100 MiB for video. [Media storage](media-storage.md)
+Chat accepts six attachments and 24 MiB combined, with a 25 MiB multipart envelope and an 8 MiB per-file upload limit. Image-generation references accept up to four images and 20 MiB combined. Signatures, ownership and stored sizes are checked before use. Historical image lookup and chat edits resolve permitted media IDs within the current conversation. Next.js Proxy uses a buffer 1 MiB above the larger of the media (25 MiB) and knowledge-document (33 MiB) envelopes. A browser regression covers oversized chunked uploads. Storage limits remain 20 MiB for generated images and 100 MiB for historical videos. [Media storage](media-storage.md)
 
 ## Single-process quotas
 
@@ -66,8 +66,6 @@ Each operation has a fixed window shared by local callers in the same service pr
 | Task changes, manual runs and stops | 30 attempts / minute |
 | Document export and layout preview, shared | 20 attempts / minute |
 | Image generation, shared by chat, image mode and library regeneration | 12 requests / 60 seconds by default, adjustable under **Settings → Models → Model call limits** |
-| Video generation | 3 requests / minute |
-| Media library video regeneration, also subject to the video quota above | 6 attempts / minute |
 | Attachment upload | 120 requests / minute |
 | Document import, reindex, edits and OCR retry, shared | 60 attempts / minute |
 | Document preview and standalone parsing, shared | 30 attempts / minute |
@@ -89,7 +87,7 @@ Document-only search shares the tool request quota. Document uploads reuse the l
 
 Bulk conversation deletion accepts at most 50 unique IDs and explicit confirmation within 16 KiB. Exports have message/source/output caps, preserve private media authorization, and omit raw tool arguments/settings. See [Conversation management](conversation-management.md). Archive state never replaces the credential check.
 
-Media library regeneration requires strict `{ "confirm": true }` JSON within 16 KiB, then checks the recorded recipe and shared image/video quota before generation. Callers cannot override recorded parameters. Its list/detail APIs omit filesystem paths; message and generation-input references both prevent deletion. See [Media library](media-library.md).
+Media library regeneration requires strict `{ "confirm": true }` JSON within 16 KiB, then checks the recorded recipe and shared image quota before generation. Historical videos return 409 before any model call. Callers cannot override recorded parameters. Its list/detail APIs omit filesystem paths; message and generation-input references both prevent deletion. See [Media library](media-library.md).
 
 Invalid requests and configuration failures consume the applicable quota. Rejected requests do not extend its window. The quota is deliberately independent of the credential and of `X-Forwarded-For` or `X-Real-IP`: opening a new window, clearing the cookie or changing an address cannot bypass the instance budget. The in-memory store holds at most 2,000 active keys and refuses new keys while full instead of evicting existing quotas. Expired entries are reclaimed.
 

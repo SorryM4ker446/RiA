@@ -262,6 +262,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
         let guard: ReturnType<typeof toolStreamGuard>;
         let finished: Extract<Part, { type: "finish" }> | undefined;
         let streamError: unknown;
+        let providerError = false;
         let settlement: Promise<void> | undefined;
         const signal = params.abortSignal;
         let cancelled = false;
@@ -283,6 +284,10 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
           signal?.removeEventListener("abort", stop);
           // Publish the shared promise before calling a provider that may re-enter cancellation.
           return settlement = Promise.resolve().then(async () => {
+            // Some providers queue a billing receipt directly behind the
+            // error. Cancel before yielding so this read can only consume
+            // available data. Never forward a tail event to the SDK.
+            const tail = providerError && !finished && outcome !== "ended" ? reader?.read().catch(() => undefined) : undefined;
             try {
               if (outcome !== "ended") await reader?.cancel(reason);
             } catch (error) {
@@ -290,6 +295,10 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
               if (outcome === "cancelled") throw error;
               if (error !== reason) console.error("model.stream.cancel_failed");
             } finally {
+              if (tail) {
+                const receipt = await tail;
+                if (receipt?.value?.type === "finish") finished = receipt.value;
+              }
               reader?.releaseLock();
               await record(outcome === "cancelled" ? new DOMException("Cancelled", "AbortError") : reason);
             }
@@ -324,6 +333,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
               const item = await source.read();
               if (item.done || cancelled) return item;
               const part = guard ? guard.accept(item.value) : item.value;
+              if (part?.type === "error") providerError = true;
               if (part) return { done: false, value: part };
             }
           };
@@ -360,6 +370,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
             if (part.type === "finish") {
               finished = { ...part, finishReason: responseFinish(provider.provider, part.finishReason, batch) };
               part = finished;
+              streamError ??= generationFailure(finished.finishReason);
             }
             origin ??= metadataOrigin(part);
             const details = "providerMetadata" in part ? part.providerMetadata?.openrouter?.reasoning_details : undefined;
@@ -383,10 +394,17 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
             },
             async pull(controller) {
               try {
+                // A terminal provider failure is already visible downstream.
+                // Do not wait for EOF or admit another action on that stream.
+                if (streamError !== undefined) {
+                  await settle("failed", streamError);
+                  if (!cancelled) controller.close();
+                  return;
+                }
                 const item = await read();
                 if (cancelled) return;
                 if (item.done) {
-                  await settle("ended", streamError ?? (finished ? generationFailure(finished.finishReason) : new Error("Incomplete model stream")));
+                  await settle("ended", finished ? undefined : new Error("Incomplete model stream"));
                   if (!cancelled) controller.close();
                   return;
                 }

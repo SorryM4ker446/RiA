@@ -302,7 +302,7 @@ test("a running call opens automatically and closes once it completes, while a f
   await expect(earlier).not.toHaveAttribute("open");
   finished = true;
   await expect(drawer.locator(".run-record-trigger")).toContainText("已完成");
-  await expect(live.locator("summary")).toHaveText("工具详情：searchKnowledge · 执行完成");
+  await expect(live.locator("summary")).toHaveText("工具详情：知识检索 · 执行完成");
   await expect(live).not.toHaveAttribute("open");
   await expect(earlier).not.toHaveAttribute("open");
   await live.locator("summary").click();

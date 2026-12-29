@@ -1,7 +1,6 @@
 import type { EmbeddingModel, ImageModel, LanguageModel } from "ai";
 import type { SharedV3ProviderOptions } from "@ai-sdk/provider";
-import type { Experimental_VideoModelV3 } from "@ai-sdk/provider";
-import type { LibraryMode, ProviderId, ReasoningCapability } from "@/lib/models/preferences-schema";
+import type { ImageConstraints, LibraryMode, ProviderId, ReasoningCapability } from "@/lib/models/preferences-schema";
 import type { CatalogPriceInfo } from "@/lib/models/catalog-prices";
 
 // The AI SDK names these by version rather than a stable alias. Deriving the
@@ -11,13 +10,27 @@ export type LanguageModelV3 = Extract<LanguageModel, { specificationVersion: "v3
 export type ImageModelV3 = Extract<ImageModel, { specificationVersion: "v3" }>;
 export type EmbeddingModelV3 = Extract<EmbeddingModel, { specificationVersion: "v3" }>;
 
+type ImageMeasurement = Pick<Awaited<ReturnType<ImageModelV3["doGenerate"]>>, "usage" | "providerMetadata">;
+
+/** Preserve the HTTP outcome and measured charge even when the image cannot be used. */
+export class ImageResponseError extends Error {
+  constructor(
+    readonly statusCode: number | undefined,
+    readonly measurement: ImageMeasurement = {},
+    /** The request may have reached generation, but no reliable billing outcome arrived. */
+    readonly billingUncertain = false,
+  ) {
+    super("Image provider returned no usable image");
+  }
+}
+
 /** Whether the model should reason before answering, and how hard. */
 export type ReasoningPreference = { enabled: boolean; effort: "low" | "high" | "max" | null };
 
-/** A model as the provider's own catalog describes it, before the user adds it. */
-/** A model a chat catalog lists that generates media, and which media. */
+/** A generator listed as chat. Output modalities describe provider data, including unsupported outputs. */
 export type CatalogGenerator = { modelId: string; outputs: ("image" | "video")[] };
 
+/** A model as the provider's own catalog describes it, before the user adds it. */
 export type CatalogModel = {
   providerId: ProviderId;
   modelId: string;
@@ -34,6 +47,7 @@ export type CatalogModel = {
   /** What the provider's own catalog claims, kept for comparison. */
   providerSupportsImageInput?: boolean;
   endpointImageInput: boolean | null;
+  imageConstraints?: ImageConstraints;
   supportsTools: boolean;
   /** For a chat row: what the model outputs, as the catalog said. Rows cached before this was kept have none. */
   outputs?: string[];
@@ -121,7 +135,6 @@ export type ModelProvider = {
   createChatModel: (modelId: string) => LanguageModelV3;
   /** A mode the provider does not offer must refuse loudly rather than pretend. */
   createImageModel?: (modelId: string) => ImageModelV3;
-  createVideoModel?: (modelId: string) => Experimental_VideoModelV3;
   createEmbeddingModel?: (modelId: string) => EmbeddingModelV3;
   /** Capability a single endpoint has that the catalog row cannot express. */
   probeImageInput?: (modelId: string) => Promise<boolean | null>;

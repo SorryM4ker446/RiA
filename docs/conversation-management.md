@@ -70,7 +70,9 @@ Conversation updates use the [mutation schema](../src/lib/conversations/mutation
 - A supplied `title` is manual unless paired with `titleSource: "auto"` for a placeholder. Tags are deduplicated and sorted.
 - Set `workspaceGrantId` to an active grant ID or `null` to clear it. A withdrawn or unknown grant returns `409`. `approvalRule` selects the [approval policy](terminal-tools.md#approval-rules).
 - Send `assistantTemplateId` separately from the `ephemeral` memory override. `ephemeral: true` switches long-term memory off. A [task](tasks.md) owns its folder, approval rule and memory setting and uses the general assistant.
-- `modelPreferences` includes `modelMode` and all three nullable selections, `selectedChatModel`, `selectedImageModel` and `selectedVideoModel`.
+- `modelPreferences` includes `modelMode` and two nullable selections, `selectedChatModel` and `selectedImageModel`. Conversations that used video mode, including those that inherited it from the workspace, reopen in chat mode. Review messages queued before the upgrade. **Send first message** sends just the first one. Choosing a chat model resumes the queue in order once the selection is saved. Messages queued in chat after the upgrade resume normally after a restart.
+- **Regenerate** applies to chat answers in chat mode. Editing a prompt in image mode or revising the prompt for a standalone image starts a new turn in the selected mode. To repeat a generation with the original image settings, use the [media library](media-library.md).
+- Historical videos and failed video requests have no retry action. Sending a revised prompt starts a new turn and preserves the original exchange.
 
 Unknown/duplicate query parameters and invalid fields return the shared error envelope. Search, export and bulk-delete have separate per-instance quotas of 30, 6 and 10 requests per minute. Default list reads are not charged as searches. Cursor scope includes query, tag, archive status and workspace. Start at the first page when changing a filter.
 

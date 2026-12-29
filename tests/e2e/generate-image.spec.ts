@@ -4,6 +4,7 @@ import { startStandaloneServer } from "../helpers/standalone-server";
 import { openWorkspace } from "../helpers/workspace-entry";
 import { configureOfflineModels } from "../helpers/model-fixture";
 import { browserApi } from "../helpers/browser-api";
+import { distinctPng } from "../helpers/model-provider";
 
 type App = Awaited<ReturnType<typeof startStandaloneServer>>;
 const test = base.extend<{ app: App }>({ app: async ({}, provide) => {
@@ -102,11 +103,60 @@ test("a pending image below the viewport only offers to return once the result a
   }
 });
 
+test("image mode keeps excess chat references editable across reload without spending the image quota", async ({ page, app }) => {
+  const chatId = await open(page, app);
+  const settings = (await browserApi(page, "/api/models")).body.data;
+  settings.callLimits.imageRequestsPerMinute = 1;
+  expect((await browserApi(page, "/api/models", "PUT", settings)).status).toBe(200);
+  const prompt = "Combine the reference pictures";
+  const files = page.getByLabel("选择要上传的附件", { exact: true });
+  await expect(files).toBeEnabled();
+  await page.getByPlaceholder(/输入你的问题/).fill(prompt);
+  await files.setInputFiles(Array.from({ length: 6 }, (_, i) => ({ name: `ref-${i}.png`, mimeType: "image/png", buffer: distinctPng(i) })));
+  const attachments = page.getByRole("list", { name: "已添加的附件" });
+  const images = attachments.getByRole("img");
+  await expect(images).toHaveCount(6);
+  const urls = await images.evaluateAll(items => items.map(item => item.getAttribute("src")));
+  const path = "/api/conversations/" + chatId;
+  const posts: string[] = [];
+  page.on("request", request => {
+    const pathname = new URL(request.url()).pathname;
+    if (request.method() === "POST" && (pathname === path + "/messages" || pathname === "/api/image")) posts.push(pathname);
+  });
+  const selected = page.waitForResponse(response => response.url().endsWith(path) && response.request().method() === "PATCH");
+  await page.getByRole("combobox").filter({ hasText: "聊天模式" }).click();
+  await page.getByRole("option", { name: "文生图模式", exact: true }).click();
+  expect((await selected).ok()).toBe(true);
+  const input = page.getByPlaceholder(/描述你想生成的图片/);
+  const sendImage = page.getByRole("button", { name: "发送", exact: true });
+  const notice = page.getByText("图片附件过多。", { exact: true });
+  for (const count of [6, 5]) {
+    if (count === 5) await page.reload();
+    await expect(input).toHaveValue(prompt);
+    await expect(images).toHaveCount(count);
+    await expect(sendImage).toBeEnabled();
+    if (count === 6) await sendImage.click(); else await input.press("Enter");
+    await expect(notice).toBeVisible();
+    await expect(input).toHaveValue(prompt);
+    expect(posts).toEqual([]);
+    await attachments.getByRole("button", { name: "移除这张图片" }).first().click();
+    await expect(images).toHaveCount(count - 1);
+    await expect(notice).toBeHidden();
+  }
+  const submitted = page.waitForResponse(response => response.url().endsWith("/api/image") && response.request().method() === "POST");
+  await sendImage.click();
+  const generated = await submitted;
+  expect(generated.status()).toBe(200);
+  expect(generated.request().postDataJSON()).toMatchObject({ prompt, inputImages: urls.slice(2).map(url => ({ url, mediaType: "image/png" })) });
+  await expect(answer(page).getByTestId("generated-image")).toBeVisible();
+  expect(posts).toEqual([path + "/messages", "/api/image", path + "/messages"]);
+});
+
 test("image mode continues editing a generated picture over 8 MiB without uploading it again", async ({ page, app }) => {
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));
   await page.setViewportSize({ width: 1280, height: 860 });
-  await open(page, app);
+  const chatId = await open(page, app);
   await page.getByRole("combobox").filter({ hasText: "聊天模式" }).click();
   await page.getByRole("option", { name: "文生图模式", exact: true }).click();
   const input = page.getByPlaceholder(/描述你想生成的图片/);
@@ -131,6 +181,8 @@ test("image mode continues editing a generated picture over 8 MiB without upload
   await expect(composerImage).toHaveAttribute("src", asset.url);
   await input.fill("Change the tree to blue");
   const editResponse = imageResponse();
+  const saved = page.waitForResponse(response => response.url().endsWith(`/api/conversations/${chatId}/messages`) &&
+    response.request().method() === "POST" && response.request().postDataJSON()?.role === "assistant");
   await sendImage.click();
   const edited = await editResponse;
   expect(edited.status()).toBe(200);
@@ -138,6 +190,19 @@ test("image mode continues editing a generated picture over 8 MiB without upload
   const result = await edited.json();
   const details = await browserApi(page, `/api/media/${result.asset.assetId}/details`, "GET");
   expect(details.body.data.generation.inputImages).toEqual([{ assetId: asset.assetId, mediaType: "image/png" }]);
+  expect((await saved).status()).toBe(201);
+  await page.reload();
+  const pictures = page.getByTestId("generated-image").getByRole("img", { name: "生成的图片", exact: true });
+  await expect(pictures).toHaveCount(2);
+  for (const [index, source] of [asset.url, result.asset.url].entries()) {
+    const picture = pictures.nth(index);
+    await expect(picture).toHaveAttribute("src", source);
+    // An offscreen lazy image can have dimensions before its data loads.
+    await picture.scrollIntoViewIfNeeded();
+    await expect(picture).toBeInViewport();
+    await expect(picture).toHaveJSProperty("complete", true);
+    await picture.evaluate(element => (element as HTMLImageElement).decode());
+  }
   expect(uploads).toEqual([]);
   expect(errors).toEqual([]);
 });

@@ -1,7 +1,7 @@
 import { steeringRecords } from "@/lib/chat/steering";
 import { thinkingRecordSchema, type ThinkingRecord } from "@/lib/chat/thinking";
 import { readReasoningReplay, reasoningReplaySchema } from "@/lib/models/reasoning-replay";
-import { messageInvocationSchema, messageNoticeSchema, readMessageInvocation, readMessageNotice, type MessageInvocation, type MessageNotice } from "@/lib/chat/invocation-schema";
+import { messageNoticeSchema, readMessageInvocation, readMessageNotice, type MessageInvocation, type MessageNotice } from "@/lib/chat/invocation-schema";
 import { documentDiagnosticsSchema, type DocumentDiagnostics } from "@/lib/documents/diagnostics";
 import { UIMessage } from "ai";
 import { z } from "zod";
@@ -63,8 +63,15 @@ const completionSchema = z.object({
   missingEvidence: z.literal(true).optional(),
 });
 
+// The first comparable tool on approval resume follows any new report or
+// legacy update with no known position. Keep no report contents here.
+const progressBoundarySchema = z.object({
+  afterTools: z.int().nonnegative(), reportIds: z.array(z.string().min(1).max(128)).max(256),
+});
+
 export type PersistedAssistantToolMessagePayload = {
   completion?: z.infer<typeof completionSchema>;
+  progressBoundary?: z.infer<typeof progressBoundarySchema>;
   type: "assistant-tool-message";
   text: string;
   tools: PersistedAssistantToolItem[];
@@ -166,7 +173,7 @@ export function getLatestUserMessage(messages: UIMessage[]): {
   if (!text && files.length === 0) return null;
   const resumeRunId = resumeRunIdSchema.safeParse((latest.metadata as { resumeRunId?: unknown } | undefined)?.resumeRunId).data;
   const workspaceReferences = readWorkspaceReferences(latest.metadata, text);
-  return { id: latest.id, text, files, invocation: readMessageInvocation(latest.metadata), notice: readMessageNotice(latest.metadata),
+  return { id: latest.id, text, files, invocation: readMessageInvocation(latest.metadata, files.length), notice: readMessageNotice(latest.metadata),
     ...(resumeRunId ? { resumeRunId } : {}), ...(workspaceReferences?.length ? { workspaceReferences } : {}) };
 }
 
@@ -192,14 +199,14 @@ export function decodePersistedUserMessage(content: string): PersistedUserMessag
         file.mediaType.length > 0,
     );
 
-    const invocation = messageInvocationSchema.safeParse(parsed.invocation);
+    const invocation = readMessageInvocation(parsed, validFiles.length);
     const notice = messageNoticeSchema.safeParse(parsed.notice);
     const resumeRunId = resumeRunIdSchema.safeParse(parsed.resumeRunId).data;
     const workspaceReferences = readWorkspaceReferences(parsed, parsed.text);
     return {
       type: "user-message",
       text: parsed.text,
-      ...(invocation.success ? { invocation: invocation.data } : {}),
+      ...(invocation ? { invocation } : {}),
       ...(notice.success ? { notice: notice.data } : {}),
       ...(resumeRunId ? { resumeRunId } : {}),
       ...(workspaceReferences?.length ? { workspaceReferences } : {}),
@@ -326,6 +333,7 @@ export function decodePersistedAssistantToolMessage(
 
     const steering = steeringRecords.safeParse(parsed.steering);
     const completion = completionSchema.safeParse(parsed.completion);
+    const progressBoundary = parsed.progressBoundary && progressBoundarySchema.safeParse(parsed.progressBoundary);
     const answeredBy = modelRefSchema.safeParse(parsed.answeredBy);
     const report = contextReportSchema.safeParse(parsed.contextBudget);
     if (report.success && answeredBy.success) report.data.modelLabel ??= `${answeredBy.data.providerId}/${answeredBy.data.modelId}`;
@@ -334,6 +342,7 @@ export function decodePersistedAssistantToolMessage(
       text: parsed.text,
       ...(steering.success ? { steering: steering.data } : {}),
       ...(completion.success ? { completion: completion.data } : {}),
+      ...(progressBoundary?.success ? { progressBoundary: progressBoundary.data } : {}),
       ...(typeof parsed.scheduled === "boolean" ? { scheduled: parsed.scheduled } : {}),
       ...(typeof parsed.usageId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(parsed.usageId) ? { usageId: parsed.usageId } : {}),
       ...(typeof parsed.runId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(parsed.runId) ? { runId: parsed.runId } : {}),

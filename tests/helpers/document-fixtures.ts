@@ -1,4 +1,5 @@
 import JSZip from "jszip";
+import renderScannedPages from "./render-scanned-pages.cjs";
 
 export function textPdf(text = "Aurora support hours are 09:00 to 18:00.", graphics = "") {
   const escaped = text.replaceAll("\\", "\\\\").replaceAll("(", "\\(").replaceAll(")", "\\)");
@@ -50,8 +51,11 @@ export async function wordMergedDocument() {
  * mixed documents. Pages are small so OCR in tests stays quick.
  */
 export async function scannedPdf(pages: Array<string[] | { text: string }>) {
-  const { createCanvas } = await import("@napi-rs/canvas");
-  const pageWidth = 500, lineHeight = 40;
+  const pageWidth = 500;
+  const scans = pages.filter(Array.isArray);
+  const images: Array<{ pageHeight: number; width: number; height: number; jpeg: Buffer }> =
+    scans.length ? await renderScannedPages({ scans, pageWidth }) : [];
+  let scan = 0;
   const objects: Buffer[] = [];
   const add = (body: Buffer | string) => { objects.push(Buffer.isBuffer(body) ? body : Buffer.from(body)); return objects.length; };
   const catalog = add(""), pagesObject = add(""), font = add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
@@ -64,14 +68,8 @@ export async function scannedPdf(pages: Array<string[] | { text: string }>) {
       kids.push(add(`<< /Type /Page /Parent ${pagesObject} 0 R /MediaBox [0 0 ${pageWidth} 200] /Resources << /Font << /F1 ${font} 0 R >> >> /Contents ${contents} 0 R >>`));
       continue;
     }
-    const pageHeight = 40 + page.length * lineHeight;
-    const scale = 3, canvas = createCanvas(pageWidth * scale, pageHeight * scale);
-    const context = canvas.getContext("2d");
-    context.fillStyle = "#ffffff"; context.fillRect(0, 0, canvas.width, canvas.height);
-    context.fillStyle = "#111111"; context.font = `${22 * scale}px 'Microsoft YaHei', Arial, sans-serif`;
-    page.forEach((line, index) => context.fillText(line, 20 * scale, (40 + index * lineHeight) * scale));
-    const jpeg = await canvas.encode("jpeg", 92);
-    const image = add(Buffer.concat([Buffer.from(`<< /Type /XObject /Subtype /Image /Width ${canvas.width} /Height ${canvas.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.length} >>\nstream\n`), jpeg, Buffer.from("\nendstream")]));
+    const { pageHeight, width, height, jpeg } = images[scan++];
+    const image = add(Buffer.concat([Buffer.from(`<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.length} >>\nstream\n`), jpeg, Buffer.from("\nendstream")]));
     const stream = `q ${pageWidth} 0 0 ${pageHeight} 0 0 cm /Im1 Do Q`;
     const contents = add(`<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`);
     kids.push(add(`<< /Type /Page /Parent ${pagesObject} 0 R /MediaBox [0 0 ${pageWidth} ${pageHeight}] /Resources << /XObject << /Im1 ${image} 0 R >> >> /Contents ${contents} 0 R >>`));

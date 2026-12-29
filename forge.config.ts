@@ -14,7 +14,7 @@ const config: ForgeConfig = {
     // be a loose file there rather than a copy sealed inside app.asar. Without
     // this the tray is built from a path that does not exist in an installation,
     // which leaves the process resident with an empty notification-area slot.
-    extraResource: [".desktop-runtime", "assets"],
+    extraResource: [".desktop-runtime", "assets", "LICENSE", "NOTICE.txt"],
     afterCopyExtraResources: [dropRuntimeCaches, buildUpdateProbe],
     ignore: (path) => {
       const normalized = path.replaceAll("\\", "/");

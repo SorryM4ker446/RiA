@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { BodyReadError, readLimitedJson } from "@/lib/models/catalog-read";
+import { catalogModalities, supportsCatalogOutput } from "@/lib/models/catalog-outputs";
 import { createDeepSeekChatModel, deepSeekBaseURL, type DeepSeekThinking } from "@/lib/models/providers/deepseek-chat";
-import { CatalogFetchError, type CatalogModel, type LanguageModelV3, type ModelProvider } from "@/lib/models/providers/types";
+import { CatalogFetchError, type CatalogGenerator, type CatalogModel, type LanguageModelV3, type ModelProvider } from "@/lib/models/providers/types";
 import type { LibraryMode } from "@/lib/models/preferences-schema";
 
 export { DEEPSEEK_BASE_URL } from "@/lib/models/providers/deepseek-chat";
@@ -53,7 +54,7 @@ export const DEEPSEEK_CAPABILITY_RULES = {
     reviewedAt: "2026-09-28",
     note: "`none` disables thinking mode and is expressed as `thinking.type=disabled` instead, so the two are never sent together.",
   },
-  // The official endpoint offers no image, video or embedding model. Declaring
+  // The official endpoint offers no image or embedding model. Declaring
   // the absence is what keeps the selectors from offering a mode that could
   // only fail at call time.
   media: { supported: false, source: "https://api-docs.deepseek.com/api/list-models/", reviewedAt: "2026-09-28" },
@@ -72,29 +73,33 @@ export function defaultThinking(): DeepSeekThinking {
   return { enabled, ...(enabled && effort && allowed.includes(effort) ? { effort: effort as "low" | "high" | "max" } : {}) };
 }
 
-function normalizeRow(value: unknown): CatalogModel | null {
+function normalizeRow(value: unknown): CatalogModel | CatalogGenerator | null {
   const parsed = listedModel.safeParse(value);
   if (!parsed.success || !deepSeekModelId.safeParse(parsed.data.id).success) return null;
   const row = parsed.data;
-  const outputs = (row.output_modalities ?? []).map(modality => modality.toLowerCase());
+  const outputs = catalogModalities(row.output_modalities ?? []);
+  // A previous catalog may have offered this id for chat. Report it for
+  // library correction without offering a media mode on this provider.
+  if (outputs.includes("video")) return { modelId: row.id, outputs: ["video"] };
   // Only models that can answer in text are offered; the endpoint returns rows
   // for every family, and offering a model the chat call cannot use would put
   // the failure at send time instead of at add time.
-  if (outputs.length > 0 && !outputs.includes("text")) return null;
-  const inputs = (row.input_modalities ?? []).map(modality => modality.toLowerCase());
+  if (row.output_modalities && !supportsCatalogOutput("chat", outputs)) return null;
+  const imageInput = row.input_modalities && catalogModalities(row.input_modalities).includes("image");
   return {
     providerId: "deepseek",
     modelId: row.id,
     name: row.name?.trim() || row.id,
     description: "",
     modes: ["chat"],
+    ...(outputs.length ? { outputs } : {}),
     // The list reports input modalities directly, so image input is read from
     // the provider's own field rather than inferred from a name. The chat
     // adapter implements the documented `image_url` block with an inline data
     // URL, which is what makes this claim true here rather than merely true
     // upstream; the tests exercise both halves.
-    supportsImageInput: inputs.includes("image"),
-    providerSupportsImageInput: inputs.includes("image"),
+    supportsImageInput: imageInput ?? false,
+    ...(imageInput != null && { providerSupportsImageInput: imageInput }),
     endpointImageInput: null,
     supportsTools: DEEPSEEK_CAPABILITY_RULES.tools.supported,
     // Native Responses search is documented for this exact model. Other models
@@ -138,23 +143,26 @@ async function fetchDeepSeekCatalog(_mode: LibraryMode, signal: AbortSignal) {
   const envelope = catalogEnvelope.safeParse(decoded);
   if (!envelope.success) throw new CatalogFetchError("invalidShape");
   const models: CatalogModel[] = [];
+  const generators = new Map<string, CatalogGenerator>();
   const seen = new Set<string>();
   let invalidRows = 0;
   for (const value of envelope.data.data) {
     const item = normalizeRow(value);
-    if (!item || seen.has(item.modelId)) { invalidRows++; continue; }
+    if (!item) { invalidRows++; continue; }
+    if (!("modes" in item)) { generators.set(item.modelId, item); continue; }
+    if (seen.has(item.modelId)) { invalidRows++; continue; }
     seen.add(item.modelId);
     models.push(item);
   }
-  if (models.length === 0) throw new CatalogFetchError("emptyCatalog", invalidRows ? String(invalidRows) : undefined);
-  return { models, invalidRows };
+  if (models.length === 0 && generators.size === 0) throw new CatalogFetchError("emptyCatalog", invalidRows ? String(invalidRows) : undefined);
+  return { models: models.filter(model => !generators.has(model.modelId)), invalidRows, generators: [...generators.values()] };
 }
 
 export const deepseekProvider: ModelProvider = {
   id: "deepseek",
   displayName: "DeepSeek",
   isTrustedModelId: (value) => deepSeekModelId.safeParse(value).success,
-  // Only chat. Declaring it is what makes the image, video and embedding
+  // Only chat. Declaring it is what makes the image and embedding
   // selectors stay empty instead of offering something that cannot be called.
   offeredModes: ["chat"],
   isConfigured: () => Boolean(deepSeekKey()),

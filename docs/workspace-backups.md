@@ -58,7 +58,9 @@ In **Backup & restore**, select **View previous records** to copy unsent text, c
 
 Previous live media files and files staged by interrupted restores are left as managed orphans, eligible for the existing confirmed media cleanup after its grace period. Archive cleanup errors after a successful commit do not turn that restore into a failure; the response reports `cleanupFailed`. Disk failure, abrupt termination and operating-system interference cannot guarantee file durability. Keep a second copy on separate storage.
 
-Unmigrated legacy video links prevent portable backup creation, including a restore's safety backup. Open the relevant history with its old video directory available to finish migration first. Alternatively close the service and back up SQLite, media and the legacy video directory together. Missing original files cannot be reconstructed.
+Preview and restore accept earlier model preferences (versions 1–3) and map video mode to chat. New archives use version 4 preferences. Stored videos, their input references and historical charges survive the conversion. Keep an original archive and a full pre-upgrade data copy for older builds.
+
+Portable backups include older video links that already point to a video in the local media library, even if the conversation has never been reopened. Unresolved links still prevent backup creation, including a restore's safety backup. For videos in the old public directory, open the relevant history with that directory available to finish migration first. Alternatively close the service and back up SQLite, media and the legacy video directory together. Missing original files cannot be reconstructed.
 
 ## Limits and retention
 

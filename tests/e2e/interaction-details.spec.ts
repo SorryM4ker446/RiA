@@ -16,7 +16,7 @@ test("an empty list says so in one sentence and offers the one next step", async
   await page.getByRole("link", { name: "开始对话", exact: true }).click();
   await expect(page).toHaveURL(/\/chat$/);
   await page.goto(`${app.origin}/media`);
-  await expect(page.getByText(/还没有图片或视频/)).toBeVisible();
+  await expect(page.getByText(/还没有媒体文件/)).toBeVisible();
   await expect(page.getByRole("link", { name: "去聊天", exact: true })).toHaveAttribute("href", "/chat");
 });
 

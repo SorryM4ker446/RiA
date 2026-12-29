@@ -7,6 +7,7 @@ import { getChatModel } from "@/lib/ai/client";
 import { getModelProvider } from "@/lib/models/providers";
 import { getLatestUserMessage, getTextFromUIMessage, interruptedApprovalError } from "@/lib/ai/ui-message";
 import { readMessageNotice } from "@/lib/chat/invocation-schema";
+import { selectedConversionSchema } from "./invocation";
 import { t } from "@/lib/locale";
 import { ApiError, apiErrorPayload, normalizeApiError } from "@/lib/server/api-error";
 import { createModelTools } from "@/tools/execution";
@@ -18,6 +19,7 @@ import { stepPrompt, stepResources } from "@/lib/chat/step-resources";
 import { createStepHarness } from "@/lib/agent/step-harness";
 import { createModelRuntime } from "@/lib/agent/model-runtime";
 import { getToolItemsFromResponseMessage, claimChatApproval, persistChatResponse, type ChatPersistence } from "@/lib/chat/persistence";
+import { reportDeliveryOperations } from "@/lib/chat/report-scan-recovery";
 import { backgroundLaunchIds } from "./store";
 import type { ChatRequest } from "@/lib/chat/request";
 import { retainDataOperation } from "@/lib/server/data-operations";
@@ -46,7 +48,7 @@ import { compactAfterTurn } from "./compaction";
 import { hasUnseenGeneratedImage } from "@/tools/definitions/generate-image";
 import { UNSEEN_IMAGE_REPLY_INSTRUCTION } from "@/lib/prompts";
 import { pendingSubagentReports, visibleReportIds } from "@/lib/agents/subagents";
-import { createAnswerHarness, checkedReports } from "./answer-harness";
+import { approvalProgress, createAnswerHarness, checkedReports } from "./answer-harness";
 import { createTurnFailureReader } from "./tool-failure";
 import { projectReasoning } from "@/lib/models/reasoning-replay";
 import { classifyAnswer } from "./finish-reason";
@@ -188,22 +190,32 @@ export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages
         approvals.length = 0;
       };
       let finish: Extract<UIMessageChunk, { type: "finish" }> | undefined;
+      let failure: Extract<UIMessageChunk, { type: "error" }> | undefined;
       for (;;) {
         const item = await reader.read();
         if (item.done) break;
         if (item.value.type === "finish") finish = item.value;
+        else if (item.value.type === "error") failure ??= item.value;
         else if (item.value.type === "tool-approval-request") approvals.push(item.value);
         else {
-          if (item.value.type === "abort" || item.value.type === "error") publishApprovals(false);
+          if (item.value.type === "abort") publishApprovals(false);
           writer.write(item.value);
         }
       }
-      publishApprovals(settled?.outcome === "waiting_approval");
-      if (settled?.completion?.reason === "empty-report") {
+      publishApprovals(!failure && settled?.outcome === "waiting_approval");
+      // Like finish, the SDK's error ends the client reader immediately.
+      // Only publish it after persistence has settled the partial answer.
+      if (failure) writer.write(failure);
+      else if (settled?.completion?.reason === "empty-report") {
         writer.write({ type: "error", errorText: streamError(new ApiError({ code: "UPSTREAM_FAILED", message: t("chat.delivery.empty") })) });
       } else if (finish && settled) {
         const metadata = { ...finish.messageMetadata as object, completion: settled.completion };
-        writer.write({ ...finish, messageMetadata: metadata });
+        // Some adapters signal failure only in finishReason. The SDK treats
+        // a finish chunk as a normal close, even when no answer survived.
+        if (settled.completion?.reason === "provider-error") {
+          writer.write({ type: "message-metadata", messageMetadata: metadata });
+          writer.write({ type: "error", errorText: streamError(new ApiError({ code: "UPSTREAM_FAILED", message: t("server.model.failed") })) });
+        } else writer.write({ ...finish, messageMetadata: metadata });
       }
     }
     finally { reader.releaseLock(); }
@@ -266,6 +278,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
   let finalText = "";
   let unverified = !!params.unverifiedReports || !!conversation.previousEvidence?.missingEvidence;
   const offeredTools = new Set(conversation.previousEvidence?.offeredTools);
+  let progressBoundary = conversation.previousEvidence?.progressBoundary;
   let skippedTool = conversation.previousEvidence?.skippedTool;
   // An approval resume continues the same turn, so its reasoning time adds up.
   const earlierThinking = input.isApprovalResume ? thinkingRecordSchema.safeParse((messages.at(-1)?.metadata as { thinking?: unknown } | undefined)?.thinking) : null;
@@ -312,7 +325,8 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     regenerating: !!conversation.regenerationSnapshot, summary: conversation.regenerationSnapshot ? null : stored?.summary,
     covered: !!stored?.coveredIds.length, updates: appliedInstructions(resumedRecords),
   };
-  const request = input.latestUserMessage?.text ?? (input.isApprovalResume ? getLatestUserMessage(messages)?.text : undefined) ?? "";
+  const turnMessage = input.latestUserMessage ?? (input.isApprovalResume ? getLatestUserMessage(messages) : null);
+  const request = turnMessage?.text ?? "";
   // File discovery and image edits constrain their inputs to the last user
   // turn. Keep its original words and applied revisions together on replay too.
   const refreshToolRequest = () => {
@@ -333,8 +347,10 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     });
   }
   const modelTools = toolsEnabled ? await createModelTools({ onStepRecordFailure: () => { unverified = true; },
+    conversionSchema: selectedConversionSchema(turnMessage),
     captureParentContext: captureBatch, beforeReview: runtime.requirePermission,
     acceptsReportCursor: (id, search, offset): boolean => stepContext.acceptsReportCursor(id, search, offset),
+    nextReportCursor: (id, search): number | undefined => stepContext.nextReportCursor(id, search),
     signal, steering, claimedCalls, parentGrantId: params.projectGrantId ?? null, restartHistory: params.restartEvidence?.history,
     budget, modelRef, chatId: chat.id, runId, toolIds: input.assistant?.tools, usesMemory: params.usesMemory !== false, documentCollections: conversationCollections(input.conversationPolicy ?? chat), unattended, scheduled, compactionAllowance: params.compactionAllowance,
     reviewHistory,
@@ -533,6 +549,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       }
       signal.throwIfAborted();
       const { runIds: previous, ...evidence } = await claimChatApproval(chat.id, input);
+      progressBoundary = evidence.progressBoundary;
       unverified ||= !!evidence.missingEvidence;
       skippedTool ??= evidence.skippedTool;
       for (const name of evidence.offeredTools ?? []) offeredTools.add(name);
@@ -564,6 +581,12 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
    * approval leaves them for the next turn (the resumed one takes them again).
    */
   const heldReports: string[] = [];
+  const lastRevision = resumedRecords.filter(item => item.state === "applied").at(-1);
+  // An older update may have no tool position. Skip the existing calls
+  // once, without inventing a position in the saved conversation display.
+  if (lastRevision && lastRevision.toolCount === undefined) progressBoundary ??= { afterTools: toolCount, reportIds: [] };
+  // Capture unabridged approval results until the first prepareStep.
+  let approvedOutputs = continued && params.historyMessages ? new Map<string, unknown>() : undefined;
   // Exclude reports from the branch being replaced, but leave them pending
   // until the replacement actually commits.
   const replacedLaunches = conversation.regenerationSnapshot ? backgroundLaunchIds(conversation.regenerationSnapshot.messages) : [];
@@ -572,6 +595,9 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     maxRetries: 0,
     system: systemPrompt,
     messages: history,
+    experimental_onToolCallFinish: approvedOutputs ? event => {
+      if (event.success) approvedOutputs?.set(event.toolCall.toolCallId, event.output);
+    } : undefined,
     // Each step's output cap is set where every call is admitted, from that
     // step's own input; see requestOutputCap.
     // The tool the user chose is the only one on offer at first, which needs no
@@ -588,11 +614,16 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
         const noticeReports = turn?.noticeReports;
         const batch = await pendingSubagentReports(chat.id, [...heldReports, ...replacedLaunches],
           turn?.taskRunId ?? null, answer.subagentReports,
-          noticeReports ? { runId, noticeReports, scheduled, task: unattended } : "pending").catch(() => null);
+          noticeReports ? { runId, noticeReports, scheduled, task: unattended }
+            : scheduled || unattended || input.latestUserMessage?.notice ? "pending" : { manualRunIds: runIds }).catch(() => null);
         if (!batch) unverified = true;
         else {
           for (const id of batch.ids) noticeReports?.add(id);
-          reports = batch;
+          // The same pending previews can return after every approval.
+          // Keep showing them, but reset progress only for new evidence.
+          const replayed = batch.ids.every(id => progressBoundary?.reportIds.includes(id));
+          if (!replayed) progressBoundary = { afterTools: toolCount, reportIds: [...answer.subagentReports.map(item => item.id), ...batch.ids] };
+          reports = { previews: batch.previews, running: batch.running, replayed };
           unverified ||= batch.unverified;
           heldReports.push(...batch.ids);
         }
@@ -606,8 +637,11 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
         reviewHistory.updates = [...appliedInstructions(resumedRecords), ...instructions.map(item => item.text)];
         refreshToolRequest();
       }
+      const resumed = approvedOutputs && continued
+        ? approvalProgress(continued, approvedOutputs, Math.max(progressBoundary?.afterTools ?? 0, lastRevision?.toolCount ?? 0)) : undefined;
+      approvedOutputs = undefined;
       const selectTools = answer.beforeStep(progress, stepMessages, {
-        first: runtime.completedSteps === 0, previous: steps.at(-1), revised, reports,
+        first: runtime.completedSteps === 0, previous: steps.at(-1), resumed, revised, reports,
         instructions: instructions.map(item => item.text),
       });
       const prepared = await stepContext.prepare(projected, { selectTools });
@@ -736,7 +770,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       const conflictingAnswer = !waiting && answer.conflictsWithAnswer(finalText, getTextFromUIMessage(responseMessage));
       const toolItems = getToolItemsFromResponseMessage(responseMessage, stepContext.shownReportMatches);
       const result = classifyAnswer({ stopped: aborted, refusal: runtime.refusal, errorCode, waiting, finishReason,
-        text: finalText, received: heldReports, operations: toolItems,
+        text: finalText, received: heldReports, operations: reportDeliveryOperations(toolItems, responseMessage.parts, records()),
         unverified: unverified || !!skippedTool || conflictingAnswer });
       if (result.completion && offeredTools.size) result.completion.offeredTools = [...offeredTools];
       const success = result.outcome === "succeeded";
@@ -748,6 +782,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
           unavailableTools: params.unavailableTools, scheduled, runId: params.runId, ...usageLink,
           toolItems,
           contextReport: contextReport(), heldReports: success ? heldReports : [],
+          progressBoundary,
         });
         if (aborted || failed) await closeRun(aborted ? "cancelled" : "failed", result.completion?.reason);
       } catch (error) {

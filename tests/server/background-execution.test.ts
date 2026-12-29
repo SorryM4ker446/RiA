@@ -78,6 +78,8 @@ for (const parentFirst of [true, false]) {
     resume();
     const result = await child.outcome;
     assert.equal(result.status, "done", result.error);
+    assert.equal(result.error, undefined);
+    assert.deepEqual(result.notRun, []);
     if (!parentFirst) await finishRun(runId, "succeeded");
     assert.equal((await reserveRunStep({ runId, toolName: "late-child", parentToolCallId: "delegate", subagentId: child.id })).step, null);
     const run = await db.agentRun.findUniqueOrThrow({ where: { id: runId }, include: { steps: true } });

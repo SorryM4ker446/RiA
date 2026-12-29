@@ -1,6 +1,7 @@
 "use client";
 import { useLocale } from "@/lib/locale/client";
 
+import { assistantText } from "@/lib/assistants/defaults";
 import { t, tf, localizeMessage } from "@/lib/locale";
 import { workspaceFetch } from "@/lib/workspace-client";
 
@@ -70,7 +71,7 @@ export function RetrievalEvaluation() {
     <p className="max-w-3xl text-xs leading-6 text-muted-foreground">{t("ui.knowledge.retrieval-evaluation.replaceExamplesWithYourOwnFilenames")}</p>
     <p className="max-w-3xl text-xs leading-6 text-muted-foreground">{t("ui.knowledge.retrieval-evaluation.expectationsAcceptsKindFactConditionException")}</p>
     <FieldGroup><Field><FieldLabel htmlFor="knowledge-evaluation-cases">{t("ui.knowledge.retrieval-evaluation.evaluationQuestionsJSONUpTo12")}</FieldLabel><Textarea id="knowledge-evaluation-cases" aria-label={t("ui.knowledge.retrieval-evaluation.evaluationQuestionsJSONUpTo12")} rows={7} className="font-mono text-xs" disabled={busy} value={cases} onChange={event => setCases(event.target.value)} /></Field>
-    <Field><FieldLabel htmlFor="knowledge-evaluation-template">{t("ui.knowledge.retrieval-evaluation.evaluationAssistantTemplate")}</FieldLabel><SelectField id="knowledge-evaluation-template" disabled={busy || templatesLoading} value={templateId} onValueChange={value => setTemplateId(value)}><SelectOption value="">{t("ui.knowledge.retrieval-evaluation.defaultRetrievalAndChatModel")}</SelectOption>{templates.map(template => <SelectOption key={template.id} value={template.id}>{template.builtin ? localizeMessage(template.config.name) : template.config.name}</SelectOption>)}</SelectField></Field></FieldGroup>
+    <Field><FieldLabel htmlFor="knowledge-evaluation-template">{t("ui.knowledge.retrieval-evaluation.evaluationAssistantTemplate")}</FieldLabel><SelectField id="knowledge-evaluation-template" disabled={busy || templatesLoading} value={templateId} onValueChange={value => setTemplateId(value)}><SelectOption value="">{t("ui.knowledge.retrieval-evaluation.defaultRetrievalAndChatModel")}</SelectOption>{templates.map(template => <SelectOption key={template.id} value={template.id}>{assistantText(template.id, template.config).name}</SelectOption>)}</SelectField></Field></FieldGroup>
     {templateError ? <div className="flex flex-col gap-1 text-xs"><p role="alert">{templateError}</p><Button variant="outline" disabled={busy || templatesLoading} onClick={() => setTemplateAttempt(value => value + 1)}>{t("ui.knowledge.retrieval-evaluation.retryLoadingTemplates")}</Button></div> : null}
     <label className="flex items-center gap-2 text-sm"><input type="checkbox" disabled={busy} checked={generate} onChange={event => { setGenerate(event.target.checked); if (!event.target.checked) setJudge(false); }} />{t("ui.knowledge.retrieval-evaluation.alsoGenerateAnswersCallsConfiguredChat")}</label>
     <label className="flex items-center gap-2 text-sm"><input type="checkbox" disabled={busy || !generate} checked={judge} onChange={event => setJudge(event.target.checked)} />{t("ui.knowledge.retrieval-evaluation.modelSemanticReviewExtraChatModel")}</label>

@@ -1,5 +1,5 @@
 /**
- * Shared body reader for provider catalog responses.
+ * Shared body reader for provider JSON responses.
  *
  * A catalog is third-party data fetched over the network, so the limit is
  * enforced while the body streams in rather than after `json()` has already
@@ -16,7 +16,10 @@ export class BodyReadError extends Error {
 
 export async function readLimitedJson(response: Response, maxBytes: number): Promise<unknown> {
   const declared = Number(response.headers.get("content-length") ?? 0);
-  if (declared > maxBytes) throw new BodyReadError("tooLarge");
+  if (declared > maxBytes) {
+    await response.body?.cancel();
+    throw new BodyReadError("tooLarge");
+  }
   if (!response.body) throw new BodyReadError("empty");
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];

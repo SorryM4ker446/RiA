@@ -12,6 +12,7 @@ import { openWorkspace } from "../helpers/workspace-entry";
 import { configureOfflineModels } from "../helpers/model-fixture";
 import { browserApi, browserData } from "../helpers/browser-api";
 import { decodePersistedAssistantToolMessage, encodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
+import { resolveTerminalShell } from "../../src/lib/terminal/shell";
 
 async function storedTerminalTools(page: Page, chatId: string) {
   const rows = await browserData(page, `/api/conversations/${chatId}/messages`);
@@ -21,6 +22,19 @@ async function storedTerminalTools(page: Page, chatId: string) {
 }
 async function storedTerminalStates(page: Page, chatId: string) {
   return (await storedTerminalTools(page, chatId)).map(tool => tool.state);
+}
+
+async function expectTerminalApproval(page: Page, chatId: string, directory: string, background = false) {
+  const shell = process.platform === "win32" ? await resolveTerminalShell() : undefined;
+  const binding = { cwd: directory, ...(shell && { shell: { id: shell.id, label: shell.label } }) };
+  expect((await storedTerminalTools(page, chatId)).at(-1)).toMatchObject({
+    state: "approval-requested", input: { binding, ...(background && { runInBackground: true }) },
+  });
+  const approval = page.getByRole("region", { name: "操作审批", exact: true });
+  const location = approval.getByTitle(directory, { exact: true });
+  await expect(location).toBeVisible();
+  await expect(location).toHaveText([shell?.label, `工作目录：${directory}`, background && "后台运行"].filter(Boolean).join(" · "));
+  return location;
 }
 
 type App = Awaited<ReturnType<typeof startStandaloneServer>> & { folder: string; desktop: string };
@@ -84,13 +98,15 @@ async function ask(page: Page, app: App, grantId: string, stop = false) {
   await page.getByRole("button", { name: "工作区：选择工作区", exact: true }).click();
   await page.getByRole("menuitemradio").filter({ hasText: app.folder }).click();
   await expect(page.getByRole("button", { name: `工作区：${basename(app.folder)}`, exact: true })).toBeVisible();
+  await trackChatStreams(page);
   await page.getByPlaceholder(/输入你的问题/).fill(`OFFLINE_TERMINAL_COMMAND GRANT_ID=${grantId}${stop ? " TERMINAL_STOP" : ""}`);
   await page.getByRole("button", { name: "发送", exact: true }).click();
+  await waitForChatStream(page);
   await expect(page.getByRole("button", { name: "批准", exact: true })).toBeEnabled();
   await expect(page.getByRole("dialog", { name: "执行记录", exact: true })).toBeHidden();
   await expect(page.getByLabel("PowerShell 命令", { exact: true })).toBeVisible();
   await expect(page.getByLabel("PowerShell 命令", { exact: true })).toContainText("terminal-proof.txt");
-  await expect(page.getByText(`工作目录：${app.folder}`, { exact: true })).toBeVisible();
+  await expectTerminalApproval(page, chat.id, app.folder);
   return chat;
 }
 
@@ -576,7 +592,6 @@ test("a saved copy read before a call finished does not outlast it in the execut
   const held = new Promise<void>(resolve => { release = resolve; });
   await page.route("**/api/chat", async route => { await held; await route.continue(); });
 
-  await trackChatStreams(page);
   await page.getByRole("button", { name: "批准", exact: true }).click();
   const dialog = await openExecutionDetails(page);
   const call = dialog.locator("details.execution-disclosure[data-call-id]");
@@ -585,7 +600,7 @@ test("a saved copy read before a call finished does not outlast it in the execut
 
   readsAsOver = false;
   release();
-  await waitForChatStream(page);
+  await waitForChatStream(page, 2);
   await expect(page.getByLabel("终端输出", { exact: true })).toContainText("terminal-ready-你好");
   // The command completed, but the turn never read back the file it wrote.
   await expect(call.locator("summary")).toContainText("执行完成");
@@ -950,8 +965,7 @@ require('node:test')('app one config and files', () => {
   await expect(approval.getByLabel("待批准的文件修改")).toContainText("packages/app one/source.txt");
   expect(readFileSync(join(directory, files[0]), "utf8")).toBe("before\n");
   await approveAndFinish(page, 2);
-  const shownDirectory = approval.getByText(`工作目录：${directory} · 后台运行`, { exact: true });
-  await expect(shownDirectory).toBeVisible();
+  const shownDirectory = await expectTerminalApproval(page, chat.id, directory, true);
   expect(await shownDirectory.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath("subproject-command-approval.png") });
   await approveAndFinish(page, 3);

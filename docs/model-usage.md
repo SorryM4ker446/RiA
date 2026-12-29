@@ -8,10 +8,10 @@
 | How much space the latest input used | The [context ring](context-management.md#usage-indicator) in the chat composer |
 | Spending limits for automatic tasks | **Settings → Automation & notifications → Background task rules** |
 
-In **Settings → Models**, choose a provider, browse the catalog and add the models you want to **My models**. Only saved models can be selected or called. The first model you add for chat, images or video fills an empty default for that mode. Later additions leave existing choices alone. Select an embedding model separately. A conversation remembers its mode and model choices across desktop restarts.
+In **Settings → Models**, choose a provider, browse the catalog and add the models you want to **My models**. Only saved models can be selected or called. The first chat model or image model that can generate from text fills an empty default for that mode. Later additions leave existing choices alone. Select an embedding model separately. A conversation remembers its mode and model choices across desktop restarts.
 
 OpenRouter catalog browsing requires a configured API key in this application.
-Without a key, all four catalog categories return no rows and make no upstream
+Without a key, all OpenRouter catalog categories return no rows and make no upstream
 requests, including forced refreshes. Existing catalog snapshots are hidden but
 retained, so configuring a key restores normal cache and refresh behavior. Saved
 library entries and model preferences are preserved.
@@ -22,11 +22,11 @@ Catalogs are cached for 24 hours per provider and category. Search covers the lo
 
 A delisted model keeps its library entry, history and media recipes. Removing a model clears matching defaults and fallbacks. An active request can finish while removal waits. Before using a conversation that still names the removed model, select another one. See [model catalog maintenance](model-catalog.md) for capability changes and older entries.
 
-OpenRouter image models aggregate capabilities across providers. When a user adds an image-generation model, the app also requests its official per-endpoint records and marks reference-image support only when an endpoint advertises `input_references`. This describes available endpoints; upstream routing and availability can still change.
+OpenRouter image models aggregate capabilities across providers. When a user adds an image-generation model, the app also requests its official per-endpoint records and marks reference-image support only when an endpoint advertises `input_references`. The catalog labels models that require references and disables adding models with no supported output format. Refresh the image catalog to update these restrictions for saved models. Endpoint availability and provider-specific limits can still change.
 
 ## DeepSeek (direct)
 
-With a DeepSeek key alone, you can add a chat model from the DeepSeek catalog and use it directly. Image and video generation still require an OpenRouter model. Without a selected embedding model, memory search uses keywords.
+With a DeepSeek key alone, you can add a chat model from the DeepSeek catalog and use it directly. Image generation still requires an OpenRouter model. Without a selected embedding model, memory search uses keywords.
 
 **Thinking mode** is a workspace preference. RiA applies it according to the selected provider and model. For DeepSeek, turning thinking off also omits reasoning effort. With thinking enabled, RiA uses automatic tool choice when the adapter cannot force a specific tool. Cache counts, when supplied, can affect [cost estimates](#usage-and-estimates).
 
@@ -49,7 +49,7 @@ The model chooses the number of results. A manual search without a count can req
 Fallback is off by default. You can choose one different backup model per mode. Switching models and retrying a request can each incur additional charges. Open **Settings → Usage → View call details** to check which attempts were made.
 
 - A chat request can switch before the model starts returning text, reasoning or tool input. Even a tool fragment received before the first visible preview prevents a retry or switch. The backup must support the tools and images the request needs. RiA checks the input against its [context window](context-management.md#request-budgets) and uses that model for the remaining steps of the request.
-- A missing model (404), exhausted balance (402), throttling (429), server error or connection failure can trigger fallback. Cancellation, invalid parameters, denied access and invalid credentials require a different response. Check **Settings → API keys** for a missing or rejected key.
+- A chat request can switch after a missing model (404), a billing or credit limit (402), throttling (429), a server error or a connection failure. Cancellation, invalid parameters, denied access and invalid credentials require a different response. Check **Settings → API keys** for a missing or rejected key.
 - For transient failures before output, RiA can retry the same chat model up to three times while another model is available, or up to ten times otherwise. It honors a provider retry delay of up to a minute. Automatic calls under a spending ceiling skip these retries.
 - After a switch, the local service can try the compatible backup first for five minutes. A successful call to the selected model clears that preference early. Restarting the service clears it too.
 
@@ -63,7 +63,7 @@ Automatic web searches apply the spending limits to the planning call and the lo
 
 For tool-free chat, use an assistant template with an empty tool allowlist. Choosing an individual action in the tool picker leaves automatic tools available in ordinary chats.
 
-An image or video fallback keeps the request's prompt and options. A request with reference images needs a compatible model. If the primary image model lacks confirmed support for an edit, RiA can go directly to the compatible fallback. Only attempts actually made appear in usage. Failed or interrupted requests can still be billed.
+An image fallback keeps the request's prompt and options. RiA can go directly to a compatible fallback if the primary cannot handle the selected references or requires an image for a text-only request. After submission, switching requires a retryable failure and evidence of a refusal or a zero charge. An interrupted connection, an unreadable response or a reported charge stops automatic resubmission. Check provider usage before trying again. Only attempts actually made appear in usage.
 
 [Generating again from a saved media recipe](media-library.md#generate-again) is available only through `POST /api/media/:id/regenerate`. The API uses the provider and model recorded in the recipe. The desktop media library has no regeneration button.
 
@@ -76,7 +76,7 @@ Each row identifies the selected provider and model, mode, result, duration and 
 | Cost source | How to read it |
 | --- | --- |
 | Provider reported | RiA uses the USD cost returned with the response, including an explicit zero. |
-| Configured estimate | RiA uses your prices for that provider and model at the time of the attempt. A per-request media rate takes precedence for images and video. |
+| Configured estimate | RiA uses your prices for that provider and model at the time of the attempt. A per-request media rate takes precedence for images. Historical video costs retain their original values. |
 | Unknown | Required counts or prices are missing, or a call has yet to settle. The known total excludes these amounts and shows how many attempts lack a cost. |
 
 To estimate token costs, enter USD prices per million input and output tokens. Optional cache-read and cache-write rates apply when the provider reports the split. Each missing cache rate defaults to the ordinary input rate. The usage list shows totals. It does not show separate cache counts. [Catalog prices](model-catalog.md) are for comparison and do not populate your configured rates.
@@ -85,13 +85,13 @@ A failed call can still have a reported charge. Missing records, interrupted cal
 
 RiA retains up to 5,000 completed attempts for up to 90 days, with cleanup as new attempts are recorded. Portable backups include retained call history.
 
-RiA records the cost returned with an OpenRouter image when available. Images from the chat tool, image mode and the regeneration API share this accounting. Existing rows with unknown costs remain unknown.
+RiA sends image generation and edits to the [OpenRouter Images API](https://openrouter.ai/docs/guides/overview/multimodal/image-generation). It sends approved references inline and decodes the returned image before storing it locally. Images from the chat tool, image mode and the regeneration API share this accounting. RiA records a reported charge even if the image is corrupt or exceeds the [storage limits](media-storage.md). A malformed success stops generation. Existing rows with unknown costs remain unknown.
 
 ## Local API and configuration
 
 A prompt [task](tasks.md) uses chat model calls. The main model calls in an automatic run are recorded as `scheduled`. With **Run now**, they are recorded as `chat`. Daily briefs and weekly summaries can read [workspace activity](workspace-reviews.md) through a tool. Viewing the review in settings requires no model call.
 
-`GET /api/models/catalog?mode=chat|image|video|embedding` returns the normalized catalogs grouped by provider (`{ catalogs: { openrouter: { chat, image, video, embedding } } }`) together with `providers`, which reports each provider's display name and whether this instance holds its credentials. `POST /api/models/catalog` refreshes one category (`{ "mode": "image" }`) or everything (`{}`); both accept an optional `providerId`. `POST /api/models/library` accepts `{ "action": "add"|"remove", "model": { "providerId", "modelId" } }`. `GET /api/models` returns `{ data, availability, recentFailures }`, where `availability` is keyed by `provider:model`; `PUT /api/models` accepts a complete strict preference object within 128 KiB and returns `{ data }`. Selected models and fallbacks must be compatible library members, fallback must differ from primary, and prices must be finite nonnegative numbers (maximum 1,000,000) or null. At most 100 model rate entries are accepted. `GET /api/usage` returns `{ data: { recent, totals, days } }`; it cannot query outside the local workspace. Responses are private/no-store and follow the normal local access checks.
+`GET /api/models/catalog?mode=chat|image|embedding` returns the normalized catalogs grouped by provider (`{ catalogs: { openrouter: { chat, image, embedding } } }`) together with `providers`, which reports each provider's display name and whether this instance holds its credentials. `POST /api/models/catalog` refreshes one category (`{ "mode": "image" }`) or everything (`{}`); both accept an optional `providerId`. `POST /api/models/library` accepts `{ "action": "add"|"remove", "model": { "providerId", "modelId" } }`. `GET /api/models` returns `{ data, availability, recentFailures }`, where `availability` is keyed by `provider:model`; `PUT /api/models` accepts a complete strict preference object within 128 KiB and returns `{ data }`. Selected models and fallbacks must be compatible library members, fallback must differ from primary, and prices must be finite nonnegative numbers (maximum 1,000,000) or null. At most 100 model rate entries are accepted. `GET /api/usage` returns `{ data: { recent, totals, days } }`; it cannot query outside the local workspace. Responses are private/no-store and follow the normal local access checks.
 
 The home page uses `GET /api/models?view=chat-default` to check whether a default chat model is selected. It returns only `{ data: { hasModel: boolean } }` and skips catalog and failure history reads. This flag does not check credentials or provider availability.
 
@@ -101,9 +101,9 @@ Settings pages use `PATCH /api/models` to send an atomic list of edits within th
 {"changes":[{"path":["backupRetentionDays"],"before":30,"after":45}]}
 ```
 
-Each path names one editable field. A model selection is a single provider and model pair. A rate or context limit uses the provider-qualified model ID as one path segment followed by the field name. The server checks each previous value against the latest preferences in one transaction. Other fields keep their latest values. Repeating an edit that already matches succeeds. A conflicting edit returns HTTP 409 and saves none of the changes. Review the current values before resubmitting. The response contains the updated preferences in `data`. The library and migration candidates remain server-managed. Older clients can still submit a full replacement with `PUT`, which has no per-field conflict checks.
+Each path names one editable field. A model selection is a single provider and model pair. A rate or context limit uses the provider-qualified model ID as one path segment followed by the field name. The server checks each previous value against the latest preferences in one transaction. Other fields keep their latest values. Repeating an edit that already matches succeeds. A conflicting edit returns HTTP 409 and saves none of the changes. Review the current values before resubmitting. The response contains the updated preferences in `data`. The library and migration candidates remain server-managed. A full replacement with `PUT` requires the current version 4 schema and has no per-field conflict checks. Only stored settings and backups accept older versions.
 
-Version 3 preferences identify each model by `{ providerId, modelId }`. Older version 1 settings become migration candidates. Version 2 IDs become OpenRouter references. Supported settings include `defaultMode`, primary and fallback choices for chat, image and video, `embedding`, `auxiliary`, `contextLimits`, `rates`, `backupRetentionDays` and `backupMaxCount`. The server manages `library` and `legacyCandidates`.
+Version 4 preferences identify each model by `{ providerId, modelId }`. Older version 1 settings become migration candidates. Version 2 IDs become OpenRouter references. Versions 1–3 upgrade on read. Video mode becomes chat and video-only models leave the selectable library. If no chat model is configured, select one before sending. Supported settings include `defaultMode`, primary and fallback choices for chat and images, `embedding`, `auxiliary`, `contextLimits`, `rates`, `backupRetentionDays` and `backupMaxCount`. The server manages `library` and `legacyCandidates`.
 
 Rates are keyed by `provider:model` and can include `inputPerMillion`, `outputPerMillion`, `cacheReadPerMillion`, `cacheWritePerMillion` and `perRequest`. A null rate is unspecified. Read the latest object before replacing it.
 
@@ -148,7 +148,7 @@ In **Settings → Usage**, filter by source to narrow the recent attempts and th
 | `memory-extraction` | Reading conversation evidence to update [long-term memory](long-term-memory.md), including attempts that leave the notes unchanged |
 | `memory-topics` | [Sorting notes into topics](long-term-memory.md#topics) for browsing in Settings, including retries |
 | `embedding` | Indexing and semantic queries |
-| `media` | Image and video generation |
+| `media` | Image generation and historical video calls |
 | `unattributed` | Older attempts with no recorded source |
 
 A summary is attributed to the model that wrote it. That may be the [internal sub-agent model](context-management.md#internal-sub-agent-model).
@@ -173,4 +173,4 @@ When a scheduled turn calls the image generation tool, it reserves the model's c
 
 ### Catalog prices
 
-Catalog prices are shown in USD per million tokens for input, output, cache and reasoning. Media and search prices use the units the provider supplied. Open a model's prices to compare providers, billable items and variants such as resolution or audio. Unknown units and missing quotes are marked. A failed price refresh can leave an earlier quote with its timestamp and a warning. Check your provider's current rates before setting prices for estimates.
+Catalog prices are shown in USD per million tokens for input, output, cache and reasoning. Media and search prices use the units the provider supplied. Open a model's prices to compare providers, billable items and variants such as image resolution or quality. Unknown units and missing quotes are marked. A failed price refresh can leave an earlier quote with its timestamp and a warning. Check your provider's current rates before setting prices for estimates.

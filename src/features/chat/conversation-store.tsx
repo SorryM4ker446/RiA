@@ -47,7 +47,7 @@ function readSidebarFolds(): Record<string, boolean> {
   return {};
 }
 
-export type TurnNotice = { type: "turn-started" | "turn-finished"; chatId: string; source: "chat" | "task"; outcome?: string; title?: string | null };
+export type TurnNotice = { type: "turn-started" | "turn-finished"; chatId: string; turnId?: string; source: "chat" | "task"; outcome?: string; errorCode?: string; title?: string | null };
 export type SubagentNotice = SubagentEvent;
 type SubagentListener = (notice: SubagentNotice | "ready") => void;
 /** What a background note-taking run did for a conversation (see announceMemoryWrite). */
@@ -493,11 +493,11 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
           update({ id, modelPreferences: confirmed }, saved, "modelPreferences");
           if (task && saved.task?.id === task.id) publishTask(saved.task.model);
           const taskSaved = !task || (saved.task?.id === task.id && sameTaskModel(saved.task.model, task.model));
-          const matched = taskSaved && ((task && !task.switchMode) || sameModelPreferences(saved.modelPreferences, value));
+          const matched = taskSaved && ((task && !task.switchMode) || (!saved.queueNeedsReview && sameModelPreferences(saved.modelPreferences, value)));
           return { confirmed: saved.modelPreferences ?? null, error: matched ? undefined : message };
         }
-        const known = chatsRef.current.find(row => row.id === id)?.modelPreferences;
-        if (!task && known && sameModelPreferences(known, value)) return { confirmed: known };
+        const known = chatsRef.current.find(row => row.id === id);
+        if (!task && known?.modelPreferences && !known.queueNeedsReview && sameModelPreferences(known.modelPreferences, value)) return { confirmed: known.modelPreferences };
         return { confirmed, error: message };
       } finally {
         if (writes.get(id)?.settled === settled) writes.delete(id);

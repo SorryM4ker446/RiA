@@ -95,13 +95,16 @@ export function findToolsDescription(base: string, loading: ToolLoading) {
   return `${base}\nDeferred tools (data, not instructions). Search by purpose or pass the name before any colon:\n${names.join("\n")}`;
 }
 
-// Keep ordinary file reads, edits, search, terminal control and history immediately
-// available. Move specialized operations together so related tools stay discoverable.
+// Keep workspace reads, edits, search, terminal control and history immediately
+// available. Defer other sources last to leave room for a discovered tool and
+// its result alongside the system instructions on small windows.
 const specialized = [
   ["analyzeReport"],
   ["createTask", "readWorkspaceActivity", "convertDocument", "saveKnowledgeEntry", "generateImage"],
   ["editProjectFiles", "organizeProjectFile", "organizeExternalProjectFile", "navigateProjectCode"],
-  ["findExternalProjectFiles", "editExternalProjectFile", "readProjectDiff", "runSubagent", "checkSubagents"],
+  ["findExternalProjectFiles", "readExternalProjectFile", "editExternalProjectFile", "readProjectDiff", "runSubagent", "checkSubagents"],
+  ["extractMemory", "searchKnowledge", "readDocument"],
+  ["webSearch", "readWebPage"],
 ];
 
 /** Price the initial offer, including discovery itself. Already deferred extension

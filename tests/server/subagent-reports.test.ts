@@ -132,7 +132,10 @@ test("report analysis respects ownership and completed status and cannot count p
   assert.equal(output.verification.matches, false);
   assert.doesNotMatch(JSON.stringify(output), /Private/);
   const part = { type: "dynamic-tool", toolName: "analyzeReport", toolCallId: "analysis", state: "output-available", input, output } as const;
-  assert.equal(deliveryEvidence([part]).delivery, "blocked");
+  assert.equal(deliveryEvidence([part]).delivery, "reported");
+  assert.match(output.note, /held for approval did not run/);
+  const current = { toolName: "runSubagent", state: "output-available", output: { id: row.id, status: "running" } };
+  assert.equal(deliveryEvidence([current, part]).delivery, "blocked");
   const receipt = JSON.parse(historicalToolText(part, 600).split("\n").at(-1)!);
   assert.deepEqual([receipt.answer, receipt.notRunCount, receipt.verification.matches], ["2", 1, false]);
   assert.equal(receipt.criteria.records, "Row");
@@ -140,9 +143,83 @@ test("report analysis respects ownership and completed status and cannot count p
   assert.equal(clipped.answerOmitted, true);
   assert.equal(clipped.answer, undefined);
   assert.equal(clipped.notRunCount, 1);
+  await db.subagentRun.update({ where: { id: row.id }, data: { error: "operation-denied" } });
+  assert.deepEqual(await read(chat.id), output);
+  await db.subagentRun.update({ where: { id: row.id }, data: { error: "persistence-error" } });
+  await assert.rejects(read(chat.id), { code: "VALIDATION_ERROR" });
+  await db.subagentRun.update({ where: { id: row.id }, data: { error: "operation-denied", notRun: [] } });
+  await assert.rejects(read(chat.id), { code: "VALIDATION_ERROR" });
+  await db.subagentRun.update({ where: { id: row.id }, data: { error: null } });
   for (const status of ["failed", "interrupted", "stopped"]) {
     await db.subagentRun.update({ where: { id: row.id }, data: { status } });
     await assert.rejects(read(chat.id), { code: "VALIDATION_ERROR" });
+  }
+});
+
+for (const scenario of ["hold alone", "failure first", "hold first", "successful retry", "lost receipt"] as const)
+test(`a held child action cannot mask other work in a stored report (${scenario})`, async t => {
+  const { pendingSubagentReports } = await import("@/lib/agents/subagents");
+  const { id: chatId } = await db.chat.create({ data: { title: scenario, approvalRule: "ask" } });
+  const { id: runId } = await startRun({ chatId, goal: "Read and propose a note" });
+  const documentId = "source-" + chatId;
+  const provideSource = () => db.knowledgeDocument.create({ data: { id: documentId, filename: documentId + ".txt",
+    format: "txt", byteSize: 4, characterCount: 4, pages: [{ pageNumber: null, text: "data" }], contentHash: "v1", indexVersion: 4 } });
+  if (scenario === "lost receipt") {
+    await provideSource();
+    await db.$executeRawUnsafe("CREATE TRIGGER refuse_read_receipt BEFORE UPDATE OF output ON agent_steps WHEN OLD.toolName='readDocument' BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END");
+    t.after(async () => { await db.$executeRawUnsafe("DROP TRIGGER refuse_read_receipt"); });
+  }
+  const held = { toolName: "saveKnowledgeEntry", input: JSON.stringify({ key: "Observation", value: "A proposed note." }) };
+  const read = { toolName: "readDocument", input: JSON.stringify({ documentId }) };
+  const initial = scenario === "hold alone" ? [held] : scenario === "hold first" ? [held, read] : [read, held];
+  let step = 0;
+  t.mock.method(languageModel, "doGenerate", async (): Promise<LanguageModelV3GenerateResult> => {
+    if (step === 1 && scenario === "successful retry") await provideSource();
+    const batch = step === 0 ? initial : step === 1 && scenario === "successful retry" ? [read] : [];
+    step++;
+    return { content: batch.length ? batch.map((call, i) => ({ type: "tool-call", toolCallId: `tool-${step}-${i}`, ...call }))
+      : [{ type: "text", text: "Summary supplied." }], finishReason: { unified: batch.length ? "tool-calls" : "stop", raw: undefined },
+      warnings: [], usage: { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 5, text: 5, reasoning: 0 } } };
+  });
+  const child = await startSubagent({ chatId, runId, title: "Inspect", task: "Read and propose a note", background: true,
+    access: "inherit", tools: ["saveKnowledgeEntry", "readDocument"], modelRef: CHAT_MODEL_REF, parentToolCallId: "delegate", userText: [] });
+  const result = await child.outcome;
+  const recorded = await db.agentStep.findMany({ where: { runId, toolName: "readDocument" }, orderBy: { position: "asc" } });
+  if (scenario === "lost receipt") assert.equal(recorded[0]?.errorCode, "OUTCOME_UNKNOWN");
+  else assert.deepEqual(recorded.map(item => item.state), scenario === "hold alone" ? [] : scenario === "successful retry" ? ["failed", "done"] : ["failed"]);
+  const complete = scenario === "hold alone" || scenario === "successful retry";
+  assert.equal(result.status, "done");
+  assert.equal(result.notRun.length, 1);
+  assert.equal(result.error, complete ? "operation-denied" : "awaiting-verification");
+  const saved = await readSubagent(chatId, child.id);
+  assert.equal(saved?.error, result.error);
+  assert.equal(saved?.notRun.length, 1);
+  assert.equal((await pendingSubagentReports(chatId, [], null, [], { manualRunIds: ["later"] })).unverified, !complete);
+  const tools = await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF });
+  const scan = async () => tools.analyzeReport.execute!({ id: child.id, operation: "count" }, { toolCallId: "scan", messages: [] });
+  if (complete) assert.equal((await scan()).answer, "1");
+  else await assert.rejects(scan, { code: "VALIDATION_ERROR" });
+});
+
+test("the current reply owns pending actions from all its approval stages, while a later manual turn can read the report", async () => {
+  const { pendingSubagentReports } = await import("@/lib/agents/subagents");
+  const { id: chatId } = await db.chat.create({ data: { title: "Earlier report" } });
+  const first = await startRun({ chatId, goal: "Prepare findings" });
+  const row = await db.subagentRun.create({ data: { id: "held-background-report", chatId, runId: first.id,
+    title: "Results", task: "Report", toolCallId: "first", background: true, status: "done", report: "Results",
+    notRun: [{ tool: "save", reason: "needs approval" }], error: "operation-denied", finishedAt: new Date() } });
+  const batch = (manualRunIds: string[]) => pendingSubagentReports(chatId, [], null, [], { manualRunIds });
+  assert.equal((await pendingSubagentReports(chatId)).unverified, true);
+  assert.equal((await batch([first.id])).unverified, true);
+  assert.equal((await batch([first.id, "continued"])).unverified, true);
+  assert.equal((await batch([])).unverified, true);
+  const later = await batch(["later"]);
+  assert.equal(later.unverified, false);
+  assert.match(later.text, /Not run, needs the user's approval/);
+  assert.equal((await db.subagentRun.findUniqueOrThrow({ where: { id: row.id } })).delivered, false);
+  for (const change of [{ error: "persistence-error" }, { error: null, report: "  " }, { status: "failed", report: "Results" }]) {
+    await db.subagentRun.update({ where: { id: row.id }, data: change });
+    assert.equal((await batch(["later"])).unverified, true);
   }
 });
 
@@ -271,6 +348,7 @@ test("background receipts share one allowance and preserve blocked actions for e
   }
   const tools = await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF });
   const id = rows[0].id;
+  const launch = { toolName: "runSubagent", state: "output-available", output: { id, status: "running", background: true } };
   const read = (offset?: number) => tools.checkSubagents.execute!({ id, offset }, { toolCallId: "read-" + offset, messages: [] }) as Promise<{
     offset: number; nextOffset?: number; fragment: string; notRunCount: number }>;
   let offset: number | undefined, json = "";
@@ -281,7 +359,9 @@ test("background receipts share one allowance and preserve blocked actions for e
     assert.ok(estimateTextTokens(JSON.stringify(page.fragment)) <= 1600);
     assert.equal(page.notRunCount, 1);
     assert.equal(toolStepState("checkSubagents", page), "done");
-    assert.equal(deliveryEvidence([{ toolName: "checkSubagents", input: { id, offset }, state: "output-available", output: page }]).delivery, "blocked");
+    const readPage = { toolName: "checkSubagents", input: { id, offset }, state: "output-available", output: page };
+    assert.equal(deliveryEvidence([launch, readPage]).delivery, "blocked");
+    assert.equal(deliveryEvidence([readPage]).delivery, "reported");
     json += page.fragment;
     offset = page.nextOffset;
   } while (offset !== undefined);
@@ -310,7 +390,9 @@ test("background receipts share one allowance and preserve blocked actions for e
   assert.equal(miss.firstMatchStart, undefined);
   assert.equal(miss.lastMatchStart, undefined);
   assert.doesNotMatch(JSON.stringify(miss), /私有/);
-  assert.equal(deliveryEvidence([{ toolName: "checkSubagents", input: { id, search: "私有" }, state: "output-available", output: miss }]).delivery, "blocked");
+  const lookup = { toolName: "checkSubagents", input: { id, search: "私有" }, state: "output-available", output: miss };
+  assert.equal(deliveryEvidence([launch, lookup]).delivery, "blocked");
+  assert.equal(deliveryEvidence([lookup]).delivery, "reported");
   assert.deepEqual((await pendingSubagentReports(chatId)).ids, all.ids);
 });
 
@@ -340,6 +422,19 @@ test("report continuations require an issued cursor for the same report and quer
   const fitted = await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF, acceptsReportCursor: () => false });
   assert.equal((await read(a, "Sensor", 0, fitted)).nextSearchOffset, offset);
   await assert.rejects(read(a, "Sensor", offset, fitted), unknown, "the raw page cannot override what was actually shown");
+  const resumable = await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF,
+    acceptsReportCursor: (id, term, n) => id === a && term === "Sensor" && n === offset,
+    nextReportCursor: (id, term) => id === a && term === "Sensor" ? offset : undefined });
+  await assert.rejects(read(a, "Sensor", offset + 1, resumable), {
+    code: "VALIDATION_ERROR", details: { reason: "unknown-report-cursor", nextSearchOffset: offset },
+    message: new RegExp("searchOffset " + offset + "\\b"),
+  });
+  for (const [source, term] of [[b, "Sensor"], [a, "reading"]]) {
+    await assert.rejects(read(source, term, offset + 1, resumable), {
+      code: "VALIDATION_ERROR", details: { reason: "unknown-report-cursor" },
+    });
+  }
+  assert.equal((await read(a, "Sensor", offset, resumable)).matches[0].matchStart, offset);
   await db.subagentRun.delete({ where: { id: a } });
   await assert.rejects(read(a, "Sensor", offset), { code: "NOT_FOUND" });
 });
@@ -365,7 +460,7 @@ test("report searches return bounded literal excerpts with original positions, s
   assert.equal(long.offerLookup, true);
   for (const limit of [0, 24000]) {
     const stopped = prepareReportNotice([{ ...preview, held: 2, label: "sa_reports: done, 2 not run (approval required)" }],
-      0, limit, 400, undefined, { started: new Set([view.id]), calculated: new Set(), answerOnly: true });
+      0, limit, 400, undefined, { started: new Set([view.id]), calculated: new Map(), answerOnly: true });
     assert.equal(stopped.offerLookup, false);
     assert.match(stopped.text, /2 not run \(approval required\)/);
     assert.doesNotMatch(stopped.text, /checkSubagents|analyzeReport/);

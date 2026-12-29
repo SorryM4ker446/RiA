@@ -41,7 +41,7 @@ test("backup actions stay beside the file size when optional columns change", as
 test("workspace backup downloads and confirmed restore preserve media and business data across restart", { tag: "@integration" }, async ({ page, app }, info) => {
   await register(page, app.origin);
   await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6", image: "google/gemini-3.1-flash-image-preview" });
-  const modelPreferences = { modelMode: "chat", selectedChatModel: { providerId: "openrouter", modelId: "google/gemini-3-flash-preview" }, selectedImageModel: null, selectedVideoModel: null };
+  const modelPreferences = { modelMode: "chat", selectedChatModel: { providerId: "openrouter", modelId: "google/gemini-3-flash-preview" }, selectedImageModel: null };
   const chat = (await browserApi(page, "/api/conversations", "POST", { title: "需要恢复的会话", modelPreferences })).body.data;
   await browserApi(page, `/api/conversations/${chat.id}/messages`, "POST", { role: "user", content: "备份正文", clientMessageId: randomUUID() });
   await browserApi(page, "/api/knowledge", "POST", { key: "restore-key", value: "保留知识" });

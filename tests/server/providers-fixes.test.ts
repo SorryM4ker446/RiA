@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, beforeEach, test } from "node:test";
 import { generateImage } from "ai";
+import { GENERATED_IMAGE_RESPONSE_BYTES } from "@/lib/media/limits-constants";
 
 import { createTestDatabase } from "../helpers/database";
 import { testPng } from "../helpers/model-provider";
@@ -41,18 +42,78 @@ function jsonResponse(body: unknown) {
   return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
 }
 
+test("catalog eligibility distinguishes reading video from producing it", async t => {
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async input => {
+    const url = String(input);
+    calls.push(url);
+    if (url.endsWith("/endpoints")) return jsonResponse({ endpoints: [] });
+    if (url.endsWith("/images/models")) return jsonResponse({ data: [
+      { id: "example/movie", architecture: { output_modalities: ["video"] } },
+      { id: "example/text", architecture: { output_modalities: ["text"] } },
+      { id: "example/empty", architecture: { output_modalities: [] } },
+      { id: "example/typed", output_modalities: [{ type: "video" }] },
+      { id: "example/paint", architecture: { output_modalities: ["image", "video"] } },
+    ] });
+    if (url.endsWith("/embeddings/models")) return jsonResponse({ data: [
+      { id: "example/text", architecture: { output_modalities: ["text"] } },
+      { id: "example/movie", architecture: { output_modalities: ["video"] } },
+      { id: "example/vector", architecture: { output_modalities: ["video", "embeddings"] } },
+      { id: "example/typed-vector", output_modalities: [{ type: "embeddings" }] },
+    ] });
+    return jsonResponse({ data: [
+      { id: "reader", input_modalities: ["video"], output_modalities: ["text"] },
+      { id: "generator", output_modalities: ["text", "video"] },
+    ] });
+  });
+  const signal = new AbortController().signal;
+  const images = await openRouterProvider.fetchCatalog("image", signal);
+  assert.deepEqual(images.models.map(model => model.modelId), ["example/paint"]);
+  assert.equal(images.invalidRows, 4);
+  const embeddings = await openRouterProvider.fetchCatalog("embedding", signal);
+  assert.deepEqual(embeddings.models.map(model => model.modelId), ["example/vector", "example/typed-vector"]);
+  const chat = await deepseekProvider.fetchCatalog("chat", signal);
+  assert.deepEqual(chat.models.map(model => model.modelId), ["reader"]);
+  assert.deepEqual(calls.map(url => new URL(url).pathname).slice(0, 2), [
+    "/api/v1/images/models", "/api/v1/images/models/example/paint/endpoints",
+  ]);
+  assert.equal(calls.length, 4);
+});
+
+test("zero completion capacity is valid only for embedding models", async t => {
+  t.mock.method(globalThis, "fetch", async input => {
+    if (String(input).endsWith("/endpoints")) return jsonResponse({ endpoints: [] });
+    const output = String(input).includes("/embeddings/") ? "embeddings" : String(input).includes("/images/") ? "image" : "text";
+    return jsonResponse({ data: [0, 10].map(max => ({
+      id: "example/cap-" + max, architecture: { output_modalities: [output] }, context_length: 32768,
+      top_provider: { max_completion_tokens: max },
+    })) });
+  });
+  for (const mode of ["chat", "image", "embedding"] as const) {
+    const result = await openRouterProvider.fetchCatalog(mode, new AbortController().signal);
+    const expected = [["example/cap-10", 32768, 10]];
+    if (mode === "embedding") expected.unshift(["example/cap-0", 32768, null]);
+    assert.deepEqual(result.models.map(row => [row.modelId, row.contextLength, row.maxOutputTokens]), expected);
+  }
+});
+
 test("OpenRouter image calls preserve reported cost, including zero, without sharing charges between requests", async (t) => {
   const key = process.env.OPENROUTER_API_KEY;
   process.env.OPENROUTER_API_KEY = "offline-image-key";
   t.after(() => { if (key === undefined) delete process.env.OPENROUTER_API_KEY; else process.env.OPENROUTER_API_KEY = key; });
   const costs = new Map<string, number>([["priced", 0.047], ["free", 0]]);
   const requests = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
-    assert.equal(url, "https://openrouter.ai/api/v1/chat/completions");
-    const { model, messages } = JSON.parse(String(init.body));
+    assert.equal(url, "https://openrouter.ai/api/v1/images");
+    assert.equal(init.method, "POST");
+    assert.equal(init.redirect, "error");
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get("authorization"), "Bearer offline-image-key");
+    assert.equal(headers.get("content-type"), "application/json");
+    const body = JSON.parse(String(init.body));
+    assert.deepEqual(body, { model: "example/image", prompt: body.prompt, n: 1, response_format: "b64_json" });
     return jsonResponse({
-      model,
-      choices: [{ index: 0, message: { role: "assistant", images: [{ type: "image_url", image_url: { url: `data:image/png;base64,${testPng.toString("base64")}` } }] } }],
-      usage: { prompt_tokens: 12, completion_tokens: 500, total_tokens: 512, cost: costs.get(messages[0].content) },
+      data: [{ b64_json: testPng.toString("base64"), media_type: "image/png" }],
+      usage: { prompt_tokens: 12, completion_tokens: 500, total_tokens: 512, cost: costs.get(body.prompt) },
     });
   });
   const model = openRouterProvider.createImageModel!("example/image");
@@ -60,6 +121,86 @@ test("OpenRouter image calls preserve reported cost, including zero, without sha
   assert.equal(requests.mock.callCount(), 3);
   assert.deepEqual(generated.map(result => result.providerMetadata.openrouter?.images), [[{ requestCost: 0.047 }], undefined, [{ requestCost: 0 }]]);
   assert.ok(generated.every(result => result.image.mediaType === "image/png" && result.usage.totalTokens === 512));
+  assert.ok(generated.every(result => testPng.equals(result.image.uint8Array)));
+});
+
+test("image responses decode as the advertised raster format and stay within the pixel budget", async t => {
+  const key = process.env.OPENROUTER_API_KEY;
+  process.env.OPENROUTER_API_KEY = "offline-image-key";
+  t.after(() => { if (key === undefined) delete process.env.OPENROUTER_API_KEY; else process.env.OPENROUTER_API_KEY = key; });
+  const { default: sharp } = await import("sharp");
+  const model = openRouterProvider.createImageModel!("example/image");
+  const generate = () => generateImage({ model, prompt: "offline test", maxRetries: 0 });
+  let result: { b64_json: string; media_type: string };
+  const calls = t.mock.method(globalThis, "fetch", async () => jsonResponse({ data: [result] }));
+  for (const format of ["png", "jpeg", "webp", "gif"] as const) {
+    const bytes = await sharp(testPng).toFormat(format).toBuffer();
+    result = { b64_json: bytes.toString("base64"), media_type: `image/${format}` };
+    const generated = await generate();
+    assert.equal(generated.image.mediaType, result.media_type);
+    assert.ok(bytes.equals(generated.image.uint8Array));
+  }
+  const large = await sharp({ create: { width: 5001, height: 5000, channels: 3, background: "black" } }).png().toBuffer();
+  result = { b64_json: large.toString("base64"), media_type: "image/png" };
+  await assert.rejects(generate(), { statusCode: 200, billingUncertain: true });
+  assert.equal(calls.mock.callCount(), 5);
+});
+
+test("image edits send inline references to the Images API and observe cancellation", async t => {
+  const key = process.env.OPENROUTER_API_KEY;
+  process.env.OPENROUTER_API_KEY = "offline-image-key";
+  t.after(() => { if (key === undefined) delete process.env.OPENROUTER_API_KEY; else process.env.OPENROUTER_API_KEY = key; });
+  const model = openRouterProvider.createImageModel!("example/edit");
+  const controller = new AbortController();
+  const image = testPng.toString("base64");
+  const requests = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(url, "https://openrouter.ai/api/v1/images");
+    assert.equal(init.signal, controller.signal);
+    const body = JSON.parse(String(init.body));
+    assert.deepEqual(body.input_references, [{ type: "image_url", image_url: { url: `data:image/png;base64,${image}` } }]);
+    assert.equal(body.aspect_ratio, "3:2");
+    if (body.model === "example/edit") assert.equal(body.prompt, "add a leaf");
+    else {
+      assert.equal(body.model, "example/image-only");
+      assert.ok(!("prompt" in body));
+    }
+    return jsonResponse({ data: [{ b64_json: image }] });
+  });
+  const request = { model, aspectRatio: "3:2", abortSignal: controller.signal, maxRetries: 0 } as const;
+  const result = await generateImage({ ...request, prompt: { text: "add a leaf", images: [testPng] } });
+  assert.equal(result.usage.inputTokens, undefined);
+  assert.equal(result.providerMetadata.openrouter, undefined);
+  await generateImage({ ...request, model: openRouterProvider.createImageModel!("example/image-only"), prompt: { images: [testPng] } });
+  await assert.rejects(generateImage({ ...request, prompt: { images: ["https://example.invalid/remote.png"] } }));
+  controller.abort();
+  await assert.rejects(generateImage({ ...request, prompt: "cancelled" }), { name: "AbortError" });
+  assert.equal(requests.mock.callCount(), 2);
+});
+
+test("image responses are bounded, never fetch result URLs and do not expose request or upstream bodies", async t => {
+  const key = process.env.OPENROUTER_API_KEY;
+  process.env.OPENROUTER_API_KEY = "offline-image-key";
+  t.after(() => { if (key === undefined) delete process.env.OPENROUTER_API_KEY; else process.env.OPENROUTER_API_KEY = key; });
+  const model = openRouterProvider.createImageModel!("example/image");
+  let cancelled = false;
+  const responses = [
+    new Response("private refusal", { status: 402 }),
+    new Response(new ReadableStream({ cancel() { cancelled = true; } }), { headers: { "content-length": String(GENERATED_IMAGE_RESPONSE_BYTES + 1) } }),
+    jsonResponse({ data: [{ url: "https://example.invalid/private" }], usage: { cost: 0.015 } }),
+    jsonResponse({ data: [{ b64_json: "bad!" }] }),
+    truncatedBodyResponse(),
+  ];
+  const requests = t.mock.method(globalThis, "fetch", async () => responses.shift()!);
+  for (const statusCode of [402, 200, 200, 200, 200]) {
+    await assert.rejects(generateImage({ model, prompt: "private prompt", maxRetries: 0 }), error => {
+      assert.ok(error instanceof Error && "statusCode" in error);
+      assert.equal(error.statusCode, statusCode);
+      assert.doesNotMatch(String(error) + JSON.stringify(error), /private|offline-image-key/);
+      return true;
+    });
+  }
+  assert.equal(requests.mock.callCount(), 5);
+  assert.equal(cancelled, true);
 });
 
 // --- a body that stops arriving is this machine's connection, not bad JSON -----

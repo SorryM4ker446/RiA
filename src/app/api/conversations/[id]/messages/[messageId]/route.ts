@@ -9,8 +9,9 @@ import { readJsonBody } from "@/lib/server/request-body";
 import { identifierSchema } from "@/lib/server/identifier";
 import { decodePersistedUserMessage } from "@/lib/ai/ui-message";
 import { migrateMessageMedia, prepareMessageMedia, replaceMessageMedia } from "@/lib/media/messages";
+import { directMediaFailure } from "@/lib/media/message-codec";
 
-import { invalidateChatSummary, retireLaunches } from "@/lib/chat/store";
+import { assertEditableMessage, invalidateChatSummary, retireLaunches } from "@/lib/chat/store";
 import { waitForSubmission } from "@/lib/chat/live-turns";
 
 import { t } from "@/lib/locale";
@@ -96,6 +97,7 @@ async function PATCHHandler(req: NextRequest, context: Params) {
           }
         }
       }
+      if (prepared || (directMediaFailure(existing) && parsed.data.status !== existing.status)) await assertEditableMessage(tx, existing);
       const message = await tx.message.update({
         where: { id: existing.id, content: existing.content },
         data: {

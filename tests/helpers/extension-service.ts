@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 export const echoSchema = { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false };
 /** `tools` replaces the one `echo` tool the MCP endpoint lists, for a server with many tools. */
 export async function startExtensionService(options: { tools?: Array<{ name: string; description: string; inputSchema: object }> } = {}) {
-  const state = { calls: [] as Array<{ method: string; path: string; args: unknown; authorization: string | undefined }>, probes: 0, fail: false, changed: false, oversized: false, redirect: false, hold: false, held: [] as ServerResponse[], onCall: undefined as (() => void) | undefined, onProbe: undefined as (() => void) | undefined };
+  const state = { calls: [] as Array<{ method: string; path: string; args: unknown; authorization: string | undefined }>, probes: 0, fail: false, changed: false, oversized: false, redirect: false, dropReply: false, hold: false, held: [] as ServerResponse[], onCall: undefined as (() => void) | undefined, onProbe: undefined as (() => void) | undefined };
   const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
     const reply = (value: unknown, status = 200) => { response.writeHead(status, { "Content-Type": "application/json" }); response.end(JSON.stringify(value)); };
     if (request.method === "HEAD") { state.probes++; state.onProbe?.(); if (state.hold) { state.held.push(response); return; } response.writeHead(state.fail ? 503 : 200); response.end(); return; }
@@ -14,6 +14,7 @@ export async function startExtensionService(options: { tools?: Array<{ name: str
     if (request.url?.startsWith("/http")) {
       state.calls.push({ method: request.method!, path: request.url, args: request.method === "GET" ? Object.fromEntries(new URL(request.url, "http://localhost").searchParams) : body, authorization: request.headers.authorization });
       state.onCall?.();
+      if (state.dropReply) { response.destroy(); return; }
       if (state.redirect) { response.writeHead(302, { Location: "/other-service" }); response.end(); return; }
       if (state.hold) { state.held.push(response); return; }
       if (state.fail) { reply({ error: `upstream diagnostic ${request.headers.authorization}` }, 503); return; }

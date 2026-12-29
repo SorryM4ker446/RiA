@@ -4,7 +4,8 @@ import { lstat, open, opendir, realpath } from "node:fs/promises";
 import path from "node:path";
 import { isSameOrInside } from "@/lib/local-files/safe-path";
 import { projectFileVersionHash } from "@/lib/project-files/text";
-import type { TerminalFileChange, TerminalFileChanges } from "./schema";
+import { workspacePathKey } from "@/lib/project-files/relative-name";
+import type { TerminalFileChange, TerminalFileChanges, TerminalSessionView } from "./schema";
 
 const ignored = new Set([".git", "node_modules", ".next", ".venv", "__pycache__"]);
 /**
@@ -17,7 +18,7 @@ const limits = FILE_SNAPSHOT_LIMITS;
 
 /** Metadata and content hash observed during a walk. */
 type FileVersion = { bytes: number; lines?: number; hash?: string; modified: number; changed: number };
-export type FileSnapshot = { files: Map<string, FileVersion>; complete: boolean };
+export type FileSnapshot = { files: Map<string, FileVersion>; complete: boolean; resolvedCheckPath?: string };
 type FileDifference = { path: string; kind: TerminalFileChange["kind"]; before?: FileVersion; after?: FileVersion };
 
 /*
@@ -63,8 +64,26 @@ const countLines = (bytes: Buffer) => {
 };
 
 /** Observes the working tree without following junctions or saving copies. */
-export async function captureFileSnapshot(root: string): Promise<FileSnapshot> {
-  return inOrder(root, () => walk(root));
+export async function captureFileSnapshot(root: string, verifyFile?: string): Promise<FileSnapshot> {
+  return inOrder(root, async () => {
+    const snapshot = await walk(root);
+    if (process.platform === "win32" && verifyFile && snapshot.complete) {
+      // Only the filesystem can settle a case mismatch. Keep distinct names
+      // separate in case-sensitive folders and never follow an unlisted alias.
+      const name = workspacePathKey(verifyFile);
+      if (!snapshot.files.has(name)) {
+        const folded = name.toLowerCase();
+        for (const entry of snapshot.files.keys()) {
+          if (entry.toLowerCase() !== folded) continue;
+          const resolved = await realpath(path.join(root, name)).catch(() => undefined);
+          const actual = resolved && path.relative(root, resolved).replaceAll("\\", "/");
+          if (actual && actual.toLowerCase() === folded && snapshot.files.has(actual)) snapshot.resolvedCheckPath = actual;
+          break;
+        }
+      }
+    }
+    return snapshot;
+  });
 }
 
 async function walk(root: string): Promise<FileSnapshot> {
@@ -139,7 +158,9 @@ function snapshotDifferences(before: FileSnapshot, after: FileSnapshot) {
     const first = before.files.get(name), last = after.files.get(name);
     // A partial walk cannot establish that an unobserved file was absent.
     if ((!first && !before.complete) || (!last && !after.complete)) continue;
-    if (first && last && (!first.hash || !last.hash)) complete = false;
+    // A walk may list a file without reading its bytes. Creation still
+    // needs a version, and unchanged metadata alone cannot prove equality.
+    if (last && (!last.hash || (first && !first.hash))) complete = false;
     const equal = first && last && (first.hash && last.hash ? first.hash === last.hash
       : first.bytes === last.bytes && first.modified === last.modified && first.changed === last.changed);
     if (equal) continue;
@@ -154,9 +175,26 @@ export function compareFileSnapshots(before: FileSnapshot, after: FileSnapshot):
   const complete = comparedAll && differences.length <= limits.changes;
   const files = differences.slice(0, limits.changes).map(({ path, kind, before, after }) => {
     const result = version(after);
-    return { path, kind, before: version(before), after: result && complete && differences.length === 1 && after?.hash
+    return { path, kind, before: version(before), after: result && complete && after?.hash
       ? { ...result, hash: projectFileVersionHash(after.hash) }
       : result };
   });
   return { files, complete };
+}
+
+/** Bind a validator's digest to the bytes seen on both sides of its run.
+ * Never open a path supplied by the command or infer a pass from its prose. */
+export function checkArtifact(name: string, before: FileSnapshot, after: FileSnapshot,
+  result: Pick<TerminalSessionView, "status" | "exitCode" | "stdout" | "truncated" | "fileChanges">): NonNullable<TerminalSessionView["fileCheck"]> {
+  const requested = workspacePathKey(name);
+  const path = before.resolvedCheckPath && before.resolvedCheckPath === after.resolvedCheckPath &&
+    before.resolvedCheckPath.toLowerCase() === requested.toLowerCase() ? before.resolvedCheckPath : requested;
+  const prior = before.files.get(path), current = after.files.get(path);
+  if (result.status !== "completed" || result.exitCode !== 0 || result.truncated || !result.fileChanges?.complete ||
+    !before.complete || !after.complete || !prior?.hash || !current?.hash || !current.bytes) return { path, status: "unavailable" };
+  if (prior.hash !== current.hash || prior.bytes !== current.bytes || prior.modified !== current.modified ||
+    prior.changed !== current.changed) return { path, status: "changed" };
+  const digests = result.stdout.split(/\r?\n/).map(line => line.trim()).filter(line => /^[a-f0-9]{64}$/i.test(line));
+  if (digests.length !== 1 || digests[0].toLowerCase() !== current.hash) return { path, status: "digest-mismatch" };
+  return { path, status: "matched", bytes: current.bytes, hash: projectFileVersionHash(current.hash) };
 }

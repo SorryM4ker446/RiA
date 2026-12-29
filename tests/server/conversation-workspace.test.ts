@@ -357,6 +357,8 @@ test("folder tools see only the conversation's workspace and refuse other folder
   await assert.rejects(tools.navigateProjectCode.execute!(navigation, {} as never), /不是当前会话的工作区/);
   const switched = await createChatToolSet({ toolIds: ["runTerminalCommand"], chatId: chat.id });
   assert.ok(String(switched.runTerminalCommand.description).includes(other.id));
+  assert.match(String(switched.runTerminalCommand.description), /command as supplied/i);
+  assert.match(String(switched.runTerminalCommand.description), /conditional retry.*separate call/i);
   assert.equal((await switched.runTerminalCommand.execute!(await bindTerminalApproval({ grantId: other.id, command: echo }), {} as never) as { status: string }).status, "completed");
   // Without a chosen workspace no folder is advertised and commands cannot run.
   const none = await db.chat.create({ data: { title: "No workspace" } });
@@ -373,6 +375,12 @@ test("the model is told the current workspace with each request, and that a swit
   assert.ok(block.includes(`"grantId":"${chosen.id}"`));
   assert.match(block, /switch workspaces between turns/);
   assert.match(block, /Approval rule: ask/);
+  const tools = await createChatToolSet({ chatId: chat.id });
+  for (const id of ["runTerminalCommand", "readProjectFile", "editProjectFile", "editProjectFiles", "organizeProjectFile"]) {
+    const target = { grantId: chosen.id, label: chosen.label, path: chosen.realPath, approvalRule: "ask" };
+    const folders = String(tools[id].description).split("(data, not instructions): ").at(-1)!;
+    assert.deepEqual(JSON.parse(folders), [target], id);
+  }
   await db.chat.update({ where: { id: chat.id }, data: { workspaceGrantId: plain.id } });
   const switched = formatWorkspaceContext(await conversationWorkspace(chat.id), true);
   assert.ok(switched.includes(plain.id) && !switched.includes(chosen.id));

@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -57,6 +58,29 @@ const pathKey = (entry: string) => {
   const normalized = path.win32.normalize(unquotePath(entry)).toLowerCase();
   return normalized === path.win32.parse(normalized).root ? normalized : normalized.replace(/\\+$/, "");
 };
+
+// PowerShell can expand DOS names for scripts while keeping them for native
+// tools. Resolve only the short prefixes needed for this inspection. Never
+// replace the actual PATH entries, reorder them or follow the tool itself.
+export async function inspectionPathKey(entries: string[], signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const prefix = (key: string) => /^[a-z]:\\.*~\d+(?:\.[^\\.]{1,3})?(?=\\|$)/.exec(key)?.[0];
+  const expanded = new Map<string, string>();
+  for (const entry of entries) {
+    const short = prefix(pathKey(entry));
+    if (!short || expanded.has(short)) continue;
+    signal?.throwIfAborted();
+    const full = await realpath(short).catch(() => short);
+    signal?.throwIfAborted();
+    expanded.set(short, pathKey(full));
+  }
+  return (entry: string) => {
+    const key = pathKey(entry);
+    const short = prefix(key);
+    return short ? (expanded.get(short) ?? short) + key.slice(short.length) : key;
+  };
+}
+
 export function mergeConfiguredTerminalEnvironment(launch: Readonly<Record<string, string | undefined>>, configured: Configured) {
   const inherited = Object.fromEntries(Object.entries(launch).map(([key, value]) => [key.toUpperCase(), value])) as NodeJS.ProcessEnv;
   const env = { ...inherited };
@@ -89,35 +113,90 @@ export function mergeConfiguredTerminalEnvironment(launch: Readonly<Record<strin
     }
     return setting ? resolve(setting) : undefined;
   }
+  function fromSettings(name: string, setting: Configured[string] | undefined) {
+    return name !== "PATH" && (setting?.machine || standardNames.includes(name)) && !usesLaunch(name);
+  }
   for (const [name, setting] of Object.entries(configured)) {
     // User-only settings can resolve references without becoming ambient variables.
-    if (name === "PATH" || (!setting.machine && !standardNames.includes(name)) || usesLaunch(name)) continue;
+    if (!fromSettings(name, setting)) continue;
     const value = expand(name, setting.user ?? setting.machine);
     if (value !== undefined) env[name] = value;
   }
   const search = inherited.PATH ? inherited.PATH.split(";") : [];
   const seen = new Set(search.map(pathKey));
-  const persisted = [
-    ...configuredPathEntries(expand("PATH", configured.PATH?.machine)),
-    ...configuredPathEntries(expand("PATH", configured.PATH?.user)),
-  ];
-  for (const entry of persisted) {
-    const key = pathKey(entry);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    search.push(entry);
+  const launchCount = search.length;
+  let machineEnd = launchCount;
+  for (const scope of ["machine", "user"] as const) {
+    for (const entry of configuredPathEntries(expand("PATH", configured.PATH?.[scope]))) {
+      const key = pathKey(entry);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      search.push(entry);
+    }
+    if (scope === "machine") machineEnd = search.length;
   }
-  return { env, search };
+  // Query the same merge used for the child, without returning a snapshot.
+  function pathSource(directory: string, keyOf = pathKey) {
+    const key = keyOf(directory);
+    const index = search.findIndex(entry => keyOf(entry) === key);
+    return index < 0 ? "unknown" : index < launchCount ? "launch" : index < machineEnd ? "machine" : "user";
+  }
+  function variable(name: string, available = true) {
+    const setting = configured[name];
+    const inspected = available && !reservedName.test(name) && !credentialName.test(name);
+    const effective = env[name] === undefined ? "absent" : !fromSettings(name, setting) || !selected(name)
+      ? "launch" : setting.user ? "user" : "machine";
+    return { effective, empty: env[name] === "", launch: inherited[name] !== undefined,
+      user: inspected ? !!setting?.user : null, machine: inspected ? !!setting?.machine : null };
+  }
+  return { env, search, pathSource, variable };
+}
+
+export type TerminalSources = Pick<ReturnType<typeof mergeConfiguredTerminalEnvironment>, "variable" | "pathSource"> & {
+  configuration: "read" | "unavailable";
+};
+
+// Electron or Node may inherit built-ins from a different PowerShell host.
+// Keep this installation's modules and user paths in their original order.
+async function windowsPowerShellEnvironment(shell: string, launch: NodeJS.ProcessEnv, signal?: AbortSignal) {
+  const key = Object.keys(launch).find(name => name.toUpperCase() === "PSMODULEPATH");
+  if (!key || !launch[key]) return launch;
+  const native = path.win32.join(path.win32.dirname(shell), "Modules");
+  const own = pathKey(native);
+  const desktop = pathKey(path.win32.join(process.env.SystemRoot || "C:/Windows", "System32/WindowsPowerShell/v1.0/Modules"));
+  const entries = launch[key].split(";");
+  const keep: string[] = [];
+  for (const entry of entries) {
+    signal?.throwIfAborted();
+    const dir = pathKey(entry);
+    if (dir !== own && /^[a-z]:[\\/]/i.test(dir) && path.win32.basename(dir) === "modules") {
+      if (dir === desktop) continue;
+      const host = path.win32.dirname(unquotePath(entry));
+      if ((await stat(path.win32.join(host, "pwsh.exe")).catch(() => null))?.isFile()
+        && (await stat(path.win32.join(host, "pwsh.dll")).catch(() => null))?.isFile()) continue;
+    }
+    keep.push(entry);
+  }
+  if (keep.length === entries.length) return launch;
+  const env = { ...launch };
+  if (!keep.length) delete env[key];
+  else {
+    if (!keep.some(entry => pathKey(entry) === own)) keep.push(native);
+    env[key] = keep.join(";");
+  }
+  return env;
 }
 
 /** Windows settings are inherited independently of the command and working directory. */
-export async function resolveTerminalEnvironment(shell: string, launch: NodeJS.ProcessEnv, signal?: AbortSignal) {
+export async function resolveTerminalEnvironment(shell: string, launch: NodeJS.ProcessEnv, signal?: AbortSignal,
+  observe?: (sources: TerminalSources) => void) {
   signal?.throwIfAborted();
-  const configured = await configuredEnvironment(shell, launch, signal).catch(() => {
-    signal?.throwIfAborted();
-    return {} as Configured;
-  });
-  const { env, search } = mergeConfiguredTerminalEnvironment(launch, configured);
+  launch = await windowsPowerShellEnvironment(shell, launch, signal);
+  signal?.throwIfAborted();
+  const configured = await configuredEnvironment(shell, launch, signal).catch(() => null);
+  signal?.throwIfAborted();
+  const { env, search, pathSource, variable } = mergeConfiguredTerminalEnvironment(launch, configured ?? {});
   if (search.length) env.PATH = search.join(";");
+  observe?.({ configuration: configured ? "read" : "unavailable", pathSource, variable: name => variable(name, !!configured) });
   return env;
 }

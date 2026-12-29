@@ -1,6 +1,7 @@
 import type { ModelMessage, UIMessage } from "ai";
 import { readMessageNotice } from "@/lib/chat/invocation-schema";
 import { readWorkspaceReferences } from "@/lib/project-files/reference-schema";
+import { workspacePathKey } from "@/lib/project-files/relative-name";
 import type { ParentContext, ParentFileLine, ParentRecord } from "./context-info";
 
 export type { ParentContext } from "./context-info";
@@ -40,7 +41,7 @@ function readRecord(name: string, input: unknown, output: unknown): ParentRecord
   if (name === "readProjectFile" && typeof result.grantId === "string" && args.grantId === result.grantId
     && typeof result.path === "string" && typeof result.hash === "string" && Array.isArray(result.lines)) {
     const path = result.path.replaceAll("\\", "/");
-    if (typeof args.path !== "string" || args.path.replaceAll("\\", "/") !== path || /(^|\/)\.{0,2}(\/|$)|[:\0]/.test(path)) return;
+    if (typeof args.path !== "string" || workspacePathKey(args.path) !== path || /(^|\/)\.{0,2}(\/|$)|[:\0]/.test(path)) return;
     const lines = result.lines.flatMap<ParentFileLine>(item => {
       if (!Number.isInteger(item?.line) || typeof item.text !== "string") return [];
       const line: ParentFileLine = { line: item.line, text: item.text };

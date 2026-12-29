@@ -175,7 +175,7 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
     if (input.isApprovalResume) return { modelMessages: withRequestTexts(modelMessages, excerpt ? [excerpt] : []), partialHistory, historyGap };
     const fileChanges = workspaceGrant ? await changedFiles({ seen: filesSeen(stored?.state, context.messages, workspaceGrant), grantId: workspaceGrant, signal, projectInstructions: projectFile }) : "";
     const sentTexts = context.messages.flatMap(message => message.role === "user" ? message.parts.flatMap(part => part.type === "text" ? [part.text] : []) : []);
-    const background = body.chatOnly ? undefined : prepareBackgroundCommandContext(conversation.chat.id);
+    const background = body.chatOnly ? undefined : await prepareBackgroundCommandContext(conversation.chat.id);
     const undo = body.chatOnly ? undefined : prepareUndoContext(conversation.chat.id);
     acknowledgeNotices = () => { background?.acknowledge(); undo?.acknowledge(); };
     const block = buildRequestContext({

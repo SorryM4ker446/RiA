@@ -1,6 +1,8 @@
 "use client";
 import { useLocale } from "@/lib/locale/client";
-import { localizeMessage, t, tf } from "@/lib/locale";
+import { skillText } from "@/lib/plugins/display";
+import { toolText } from "@/tools/display";
+import { t, tf } from "@/lib/locale";
 import { modelRefKey } from "@/lib/models/preferences-schema";
 import { Button } from "@/components/ui/button";
 import {
@@ -14,7 +16,7 @@ import {
 import { useOpenSettings } from "@/features/settings/settings-context";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { CHAT_ATTACHMENT_TYPES, DOCUMENT_ATTACHMENT_TYPES, IMAGE_MEDIA_TYPES } from "@/lib/media/limits";
+import { CHAT_ATTACHMENT_TYPES, DOCUMENT_ATTACHMENT_TYPES, IMAGE_MEDIA_TYPES, imageModelUnavailable } from "@/lib/media/limits";
 import { cn } from "@/lib/utils/cn";
 import { useToast } from "@/components/ui/toast";
 import { isTextDraft } from "./conversation-session";
@@ -78,6 +80,7 @@ type Props = Pick<
   | "removeTool"
   | "setToolDocument"
   | "setToolFormat"
+  | "setToolTargetLocale"
   | "loadToolCatalog"
   | "toolCatalogError"
   | "assistants"
@@ -115,6 +118,7 @@ type Props = Pick<
   | "queuedMessages"
   | "replan" | "replanning" | "steering" | "sendingUpdate" | "sendingQueuedId" | "queueForApproval" | "queueInsteadOfSend" | "steerQueued" | "updateError"
   | "queueHeldBy"
+  | "confirmQueued"
   | "canQueue"
   | "queueMessage"
   | "removeQueued"
@@ -167,15 +171,13 @@ export function Composer(props: Props) {
   }, [isLoadingPreferences, modelMode, modelLabel]);
   const placeholder = modelMode === "image"
     ? t("chat.composer.placeholderImage")
-    : modelMode === "video"
-      ? t("chat.composer.placeholderVideo")
-      : choice.tool?.surface.user
-        ? localizeMessage(choice.tool.surface.user.hint)
-        : choice.skills.length
-          ? t("chat.slash.skillHint")
-          : pendingQuestion(messages)
-            ? t("chat.ask.placeholder")
-            : t("chat.composer.placeholderChat");
+    : choice.tool?.surface.user
+      ? toolText(choice.tool.extensionId ? "extension" : choice.tool.id, "hint", choice.tool.surface.user.hint)
+      : choice.skills.length
+        ? t("chat.slash.skillHint")
+        : pendingQuestion(messages)
+          ? t("chat.ask.placeholder")
+          : t("chat.composer.placeholderChat");
 
   return <DraftForm {...props} placeholder={placeholder} isDocumentTool={isDocumentTool}
     before={<>
@@ -184,7 +186,7 @@ export function Composer(props: Props) {
       {props.updateError ? <p role="alert" className="text-xs text-destructive">{t("chat.steer.refused")}</p> : null}
       <QueuedMessages steering={props.canStop && isConversationReady ? props.steering : undefined}
         sendingQueuedId={props.sendingQueuedId} sendingUpdate={props.sendingUpdate} steerQueued={props.steerQueued}
-        queuedMessages={queuedMessages} queueHeldBy={queueHeldBy} editQueued={editQueued} removeQueued={removeQueued} />
+        queuedMessages={queuedMessages} queueHeldBy={queueHeldBy} confirmQueued={props.confirmQueued} editQueued={editQueued} removeQueued={removeQueued} />
       {modelMode === "chat" && toolCatalogError ? (
         <p className="text-[11px] text-warning">
           {tf("chat.composer.toolCatalogError", { detail: toolCatalogError })}
@@ -238,9 +240,6 @@ export function Composer(props: Props) {
           <SelectItem value="image">
             {t("chat.toolbar.modeImage")}
           </SelectItem>
-          <SelectItem value="video">
-            {t("chat.toolbar.modeVideo")}
-          </SelectItem>
         </SelectContent>
       </Select>}
       {isConvertTool ? null : <Select
@@ -291,6 +290,7 @@ export function Composer(props: Props) {
               <SelectItem
                 key={modelRefKey(model)}
                 value={modelRefKey(model)}
+                disabled={modelMode === "image" && !!imageModelUnavailable(model.imageConstraints, model.endpointImageInput)}
               >
                 {model.name}
               </SelectItem>
@@ -305,6 +305,8 @@ export function Composer(props: Props) {
           onDocumentChange={setToolDocument}
           format={choice.format}
           onFormatChange={setToolFormat}
+          targetLocale={choice.targetLocale}
+          onTargetLocaleChange={props.setToolTargetLocale}
           showFormat={choice.tool?.id === "convertDocument"}
           hasAttachments={attachments.length > 0}
           scope={activeChat?.documentScope}
@@ -397,11 +399,11 @@ function DraftForm({
   const choiceWords: ChoiceWord[] = modelMode !== "chat" ? [] : [
     ...(choice.tool ? [{
       key: choice.tool.id,
-      label: choice.tool.extensionId ? toolLabel(choice.tool) : localizeMessage(choice.tool.displayName),
+      label: toolLabel(choice.tool),
       icon: toolIcon(choice.tool.id, Boolean(choice.tool.extensionId)),
       remove: removeTool,
     }] : []),
-    ...choice.skills.map(skill => ({ key: `${skill.packageId}:${skill.skillId}`, label: skill.name, icon: SKILL_ICON, remove: () => toggleSkill(skill) })),
+    ...choice.skills.map(skill => ({ key: `${skill.packageId}:${skill.skillId}`, label: skillText(skill)?.skillName ?? skill.name, icon: SKILL_ICON, remove: () => toggleSkill(skill) })),
   ];
   const choicesRef = useRef<HTMLDivElement>(null);
   const keepDraftFocus = useRef(false);

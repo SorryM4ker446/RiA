@@ -339,6 +339,47 @@ test("saved user excerpts follow the committed boundary and yield to the pending
   assert.equal(history.length, 1);
 });
 
+test("a revision can keep the original request's source and tail without displacing the current instruction", async () => {
+  const budget = contextBudget({ contextLength: 32_000, maxOutputTokens: 2048 });
+  const history = [
+    { messageId: "original", text: "Ship a table. " + "1".repeat(440) + " Cite the sources." },
+    { messageId: "prior", text: "2".repeat(500) },
+  ];
+  const messages: ModelMessage[] = [
+    { role: "user", content: history[0].text }, { role: "assistant", content: "Noted." },
+    { role: "user", content: "Change the date only. Do not publish." },
+  ];
+  const context = createStepContext({ budget, system: "system", userHistory: () => history,
+    summarize: async () => "An earlier draft was prepared." });
+  const first = await context.prepare(messages, { force: true });
+  assert.match(String(first.messages[0].content), /including sources and response format/);
+  assert.ok(String(first.messages[0].content).includes(history[0].text));
+  const latest = "1".repeat(budget.triggerTokens - context.report.estimatedInputTokens + 25) + messages[2].content;
+  const step = await context.prepare([...messages.slice(0, 2), { role: "user", content: latest }]);
+  const excerpt = String(step.messages[0].content);
+  assert.match(excerpt, /grant no permission/);
+  assert.match(excerpt, /original.*Ship a table.*Cite the sources/);
+  assert.ok(!excerpt.includes(history[0].text));
+  assert.equal(step.messages.at(-1)?.content, latest);
+  assert.ok(context.report.estimatedInputTokens < budget.triggerTokens);
+  assert.equal(context.report.compactions, 1);
+
+  // Each added digit uses one token. At the exact trigger the current
+  // excerpt must yield to a smaller one, then to its sources alone.
+  let instruction = latest;
+  for (const keepText of [true, false]) {
+    instruction = "1".repeat(budget.triggerTokens - context.report.estimatedInputTokens) + instruction;
+    const next = await context.prepare([...messages.slice(0, 2), { role: "user", content: instruction }]);
+    assert.equal(next.messages.at(-1)?.content, instruction);
+    const saved = context.delegationInput()!.requests;
+    assert.deepEqual(saved.map(item => item.messageId), ["original", "prior"]);
+    assert.equal(Boolean(saved[0].text), keepText);
+    assert.match(String(next.messages[0].content), /original.*\n.*prior/);
+    assert.ok(context.report.estimatedInputTokens < budget.triggerTokens);
+    assert.equal(context.report.compactions, 1);
+  }
+});
+
 test("older tool results are shortened to excerpts before any model call, keeping each call and result paired", async () => {
   const messages = [user, ...block("one"), ...block("two"), ...block("three")], original = structuredClone(messages);
   let summaries = 0;

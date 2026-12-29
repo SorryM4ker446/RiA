@@ -12,6 +12,7 @@ import {
   encodePersistedUserMessage,
   getReasoningFromUIMessage,
   getTextFromUIMessage,
+  type PersistedAssistantToolMessagePayload,
   type PersistedAssistantToolItem
 } from "@/lib/ai/ui-message";
 import { approvalIsScheduled, claimToolApproval, createChat, getChat, getRegenerationSnapshot, isMatchingSavedSubmission, saveChatMessage, saveRegeneratedResponse } from "@/lib/chat/store";
@@ -45,16 +46,25 @@ export function getToolItemsFromResponseMessage(message: UIMessage, shownReportM
   });
 }
 
-/** Only failed dynamic calls are persisted. An omitted call must not move a
- * later, saved tool into an earlier section when the message is restored. */
-export function storedSteering(records: SteeringRecord[], parts: UIMessage["parts"], tools: PersistedAssistantToolItem[]) {
+type ProgressBoundary = PersistedAssistantToolMessagePayload["progressBoundary"];
+
+/** Only failed dynamic calls are persisted. Both displayed updates and
+ * resumed progress must refer to the same positions among saved tools. */
+export function storedToolPositions(parts: UIMessage["parts"], tools: PersistedAssistantToolItem[], records?: SteeringRecord[],
+  boundary?: ProgressBoundary): Pick<PersistedAssistantToolMessagePayload, "steering" | "progressBoundary"> {
+  if (!records?.length && !boundary) return {};
   const calls = parts.flatMap(part => "toolCallId" in part && (part.type.startsWith("tool-") || part.type === "dynamic-tool") ? [part.toolCallId] : []);
-  if (calls.length === tools.length) return records;
-  const saved = new Set(tools.map(tool => tool.toolCallId));
   const counts = [0];
-  for (const id of calls) counts.push(counts[counts.length - 1] + Number(saved.has(id)));
-  return records.map(record => record.toolCount === undefined ? record
-    : { ...record, toolCount: counts[Math.min(record.toolCount, calls.length)] });
+  if (calls.length !== tools.length) {
+    const saved = new Set(tools.map(tool => tool.toolCallId));
+    for (const id of calls) counts.push(counts[counts.length - 1] + Number(saved.has(id)));
+  }
+  const position = (count: number) => calls.length === tools.length ? count : counts[Math.min(count, calls.length)];
+  return {
+    ...(records?.length ? { steering: records.map(record => record.toolCount === undefined ? record
+      : { ...record, toolCount: position(record.toolCount) }) } : {}),
+    ...(boundary ? { progressBoundary: { ...boundary, afterTools: position(boundary.afterTools) } } : {}),
+  };
 }
 
 /**
@@ -151,7 +161,9 @@ export async function claimChatApproval(chatId: string, input: ChatRequest) {
   return claimed;
 }
 
-export async function persistChatResponse(params: { steering?: SteeringRecord[]; completion?: import("./finish-reason").Completion; usageId?: string; skippedTool?: string; thinking?: Pick<ThinkingRecord, "kind" | "durationMs" | "tailKind"> | null; input: ChatRequest; conversation: ChatPersistence; responseMessage: UIMessage; toolItems?: PersistedAssistantToolItem[]; isAborted: boolean; generationFailed: boolean; unavailableTools?: string[]; runId?: string | null; contextReport?: unknown; shownReportMatches?: (id: string) => number | undefined; scheduled?: boolean; heldReports?: string[]; answeredBy?: ChatRequest["modelRef"] }) {
+export async function persistChatResponse(params: { steering?: SteeringRecord[]; completion?: import("./finish-reason").Completion; usageId?: string; skippedTool?: string; thinking?: Pick<ThinkingRecord, "kind" | "durationMs" | "tailKind"> | null; input: ChatRequest; conversation: ChatPersistence; responseMessage: UIMessage; toolItems?: PersistedAssistantToolItem[]; isAborted: boolean; generationFailed: boolean; unavailableTools?: string[]; runId?: string | null; contextReport?: unknown; shownReportMatches?: (id: string) => number | undefined; scheduled?: boolean; heldReports?: string[]; answeredBy?: ChatRequest["modelRef"];
+  progressBoundary?: ProgressBoundary;
+}) {
   const { input, conversation, responseMessage, isAborted, generationFailed } = params;
   const { latestUserMessage, modelRef } = input;
   const { unavailableTools = [] } = params;
@@ -199,7 +211,8 @@ export async function persistChatResponse(params: { steering?: SteeringRecord[];
           modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}`,
           ...(!isAborted && !generationFailed && params.answeredBy ? { answeredBy: params.answeredBy } : {}),
           ...(unavailableTools.length ? { unavailableTools } : {}),
-          ...(params.steering?.length ? { steering: storedSteering(params.steering, responseMessage.parts, toolItems) } : {}),
+          ...storedToolPositions(responseMessage.parts, toolItems, params.steering,
+            params.completion?.delivery === "waiting_approval" ? params.progressBoundary : undefined),
           ...(params.skippedTool ? { skippedTool: params.skippedTool } : {}),
           tools: toolItems,
         })

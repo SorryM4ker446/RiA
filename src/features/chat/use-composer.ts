@@ -14,6 +14,8 @@ type Options = {
   session: ConversationSession;
   queue: QueuedMessage[];
   queueForApproval: boolean;
+  queueNeedsReview: boolean;
+  queueSelectionPending: boolean;
   sendingQueuedId?: string;
   activeChatId: string | null;
   /** The service's word on the open conversation. */
@@ -67,22 +69,30 @@ export function useComposer(options: Options) {
   // What sending would refuse keeps the next message queued, where it can be
   // changed or removed, and the queue says why instead of seeming stuck.
   const nextQueued = queue[0];
-  const queueHeldBy: { key: MessageKey; values?: Record<string, string> } | null = !nextQueued || modelMode !== "chat" ? null
+  const review = options.queueNeedsReview && nextQueued?.queuedMode !== "chat";
+  const queueHeldBy: { key: MessageKey; values?: Record<string, string>; review?: boolean } | null = !nextQueued || modelMode !== "chat" ? null
     : nextQueued.steeringId ? { key: "chat.queue.unconfirmed" }
     : nextQueued.held === "failed" ? { key: "chat.queue.heldFailed" }
-    : !selectedModel ? { key: "chat.queue.heldNoModel" }
+    : !selectedModel ? { key: "chat.queue.heldNoModel", review }
     : nextQueued.attachments.some((part: UploadableFilePart) => part.mediaType.startsWith("image/")) && !selectedModelInfo?.supportsImageInput
-      ? { key: "chat.queue.heldNoImages", values: { modelId: selectedModel.modelId } }
-      : null;
+      ? { key: "chat.queue.heldNoImages", values: { modelId: selectedModel.modelId }, review }
+      : review ? { key: "chat.queue.reviewAfterModeChange" } : null;
   const queueHeld = queueHeldBy !== null;
+  const canSendNext = Boolean(activeChatId && nextQueued && !nextQueued.held && !options.sendingQueuedId && !options.queueForApproval && !options.queueSelectionPending &&
+    !isPending && !options.isDocumentScopeSaving && !options.answeringThere && !options.awaitingApprovalThere &&
+    isConversationReady && options.isHistoryReady && modelMode === "chat");
+  // A single-model or template-bound conversation may have no other model
+  // to select. Confirm just the displayed head, via the ordinary queue send.
+  const confirmQueued = canSendNext && queueHeldBy?.key === "chat.queue.reviewAfterModeChange"
+    ? () => void options.onSubmit({ queued: nextQueued }) : undefined;
   // The next queued message goes once the conversation is free. It leaves the
   // queue only once it is actually on its way (sending takes it out).
   const sendNext = useRef(options.onSubmit);
   useEffect(() => { sendNext.current = options.onSubmit; });
   useEffect(() => {
-    if (!activeChatId || !nextQueued || queueHeld || options.sendingQueuedId || options.queueForApproval || isPending || options.isDocumentScopeSaving || options.answeringThere || options.awaitingApprovalThere || !isConversationReady || !options.isHistoryReady || modelMode !== "chat") return;
+    if (!canSendNext || queueHeld) return;
     void sendNext.current({ queued: nextQueued });
-  }, [activeChatId, nextQueued, queueHeld, options.sendingQueuedId, options.queueForApproval, isPending, options.isDocumentScopeSaving, options.answeringThere, options.awaitingApprovalThere, isConversationReady, options.isHistoryReady, modelMode]);
+  }, [canSendNext, nextQueued, queueHeld]);
 
   /**
    * Dropping a file on the composer attaches it the same way choosing it does.
@@ -149,7 +159,7 @@ export function useComposer(options: Options) {
   }
 
   return {
-    queuedMessages: queue, queueHeldBy, queueInsteadOfSend, canQueue, queueMessage, removeQueued, editQueued,
+    queuedMessages: queue, queueHeldBy, confirmQueued, queueInsteadOfSend, canQueue, queueMessage, removeQueued, editQueued,
     isDraggingFiles, onComposerDragOver, onComposerDragLeave, onComposerDrop, onTextareaPaste, handleTextareaKeyDown,
   };
 }

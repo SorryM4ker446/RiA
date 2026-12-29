@@ -12,7 +12,7 @@ runner image. Matching Node and npm locally does not reproduce Windows Server,
 installed tools, policy, cold caches or runner performance.
 
 The **Validate application and local database** job waits for static and
-database checks, four server shards and five browser shards. **Build and
+database checks, five server shards and five browser shards. **Build and
 smoke-test Windows desktop package** reports separately. Check both results.
 
 ## Application and database
@@ -43,12 +43,14 @@ database, so an unchanged lockfile can fail after a new advisory or affected
 version range is published. Repair the affected dependency and retain the audit
 gate rather than ignoring it.
 
-Run the four server shards with the workflow's test concurrency and empty
-provider keys. Check each exit status.
+Run the five server shards with the workflow's test concurrency and empty
+provider keys. Check each exit status. Node distributes sorted test paths
+round-robin, so adding a file can change which suites share a runner. When
+adjusting the matrix, check the slowest shard including installation time.
 
 ```powershell
-foreach ($shard in 1..4) {
-  node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 --test-shard="$shard/4" tests/server/*.test.ts
+foreach ($shard in 1..5) {
+  node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 --test-shard="$shard/5" tests/server/*.test.ts
   if ($LASTEXITCODE) { throw "Server shard $shard failed" }
 }
 ```
@@ -80,8 +82,9 @@ test files vary in cost and every runner repeats installation and build steps.
 
 The browser harness creates its own database, media, cache and user folders
 for each run. The server tests use isolated fixtures too. Keep the complete
-browser gate after running targeted cases. The on-demand Electron window,
-visual, performance and paid provider suites are outside this matrix.
+browser gate after running targeted cases. The desktop job runs the interrupted
+reply scenarios in Electron. The rest of the window suite, visual checks,
+performance checks and paid provider scenarios run on demand.
 
 ## Windows desktop
 
@@ -100,6 +103,7 @@ npm.cmd run test:desktop:smoke -- --maximized
 npm run test:desktop:data-move
 npm run test:desktop:cache-move
 npm run test:desktop:caption
+npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-turn-recovery.spec.ts
 node scripts/make-desktop.mjs --skip-build
 npm run desktop:verify
 npm run test:desktop:package

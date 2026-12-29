@@ -4,7 +4,26 @@ import { activeSkillPackages } from "@/lib/plugins/store";
 import { resolveToolListing, toolAvailability } from "@/tools/directory";
 import { templateAllowsTool } from "@/tools/template-access";
 import type { ModelRef } from "@/lib/models/preferences-schema";
-import type { MessageInvocation } from "./invocation-schema";
+import type { getLatestUserMessage } from "@/lib/ai/ui-message";
+import { documentConvertSchema } from "@/lib/document-processor/schema";
+import { isDocumentAttachment } from "@/lib/media/limits";
+import { assetIdFromUrl } from "@/lib/media/message-codec";
+import { invocationForFiles, type MessageInvocation } from "./invocation-schema";
+
+/** Apply the composer's explicit label language before the SDK records the call.
+ * Attachments replace the library picker and only these sources are bound. */
+export function selectedConversionSchema(message: ReturnType<typeof getLatestUserMessage>) {
+  const choice = message?.invocation;
+  if (!message || choice?.tool?.id !== "convertDocument" || !choice.targetLocale) return;
+  const { targetLocale } = choice;
+  const documentId = invocationForFiles(choice, message.files.length).document?.id;
+  const attachments = message.files.filter(file => isDocumentAttachment(file.mediaType)).map(file => assetIdFromUrl(file.url));
+  if (!documentId && !attachments.length) return;
+  return documentConvertSchema.overwrite(input => {
+    const selected = input.attachmentId ? attachments.includes(input.attachmentId) : documentId && documentId === input.documentId;
+    return selected ? { ...input, targetLocale } : input;
+  });
+}
 
 export type ResolvedInvocation = {
   /** Offered alone on the turn's first step, so the model reaches for it first. */
@@ -33,6 +52,7 @@ export async function resolveInvocation(invocation: MessageInvocation, context: 
     if (toolId) {
       lines.push(`The user chose the tool ${toolId} for this message. Call it first unless that is impossible, and say so if you could not.`);
       if (invocation.document) lines.push(`The document they selected: ${JSON.stringify({ documentId: invocation.document.id, filename: invocation.document.filename })}.`);
+      if (toolId === "convertDocument" && invocation.targetLocale) lines.push(`Use targetLocale "${invocation.targetLocale}" for generated labels. Keep the source text unchanged.`);
       if (invocation.format) lines.push(`The output format they selected: ${invocation.format}.`);
     }
   }

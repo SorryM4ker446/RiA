@@ -266,10 +266,32 @@ function packageFixture(root, build) {
   mkdirSync(dirname(icon), { recursive: true });
   writeFileSync(icon, "");
   writeFileSync(join(packageDirectory, "resources", "RiA.UpdateProbe.exe"), "");
+  for (const name of ["LICENSE", "NOTICE.txt"]) {
+    copyFileSync(join(repositoryRoot, name), join(root, name));
+    copyFileSync(join(root, name), join(packageDirectory, "resources", name));
+  }
   const runtime = seedValidRuntime(root, join(packageDirectory, "resources", ".desktop-runtime"));
   build(runtime);
   return packageDirectory;
 }
+
+test("packages must include the current RiA license and notice alongside Electron's license", () => {
+  fixture("verify-desktop-package.mjs", (root, run) => {
+    const packageDirectory = packageFixture(root, () => {});
+    writeFileSync(join(packageDirectory, "LICENSE"), "Electron license");
+    const license = join(packageDirectory, "resources", "LICENSE");
+    rmSync(license);
+    const missing = run(packageDirectory);
+    assert.notEqual(missing.status, 0);
+    assert.match(missing.stderr, /RiA LICENSE is missing/);
+
+    copyFileSync(join(root, "LICENSE"), license);
+    writeFileSync(join(packageDirectory, "resources", "NOTICE.txt"), "Outdated notice");
+    const stale = run(packageDirectory);
+    assert.notEqual(stale.status, 0);
+    assert.match(stale.stderr, /RiA NOTICE\.txt differs/);
+  });
+});
 
 test("a package must include the update location probe", () => {
   fixture("verify-desktop-package.mjs", (root, run) => {

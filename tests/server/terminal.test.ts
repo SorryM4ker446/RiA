@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { copyFileSync, mkdtempSync, realpathSync, renameSync, rmSync, existsSync, readFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import type { Duplex } from "node:stream";
 import childProcess, { spawn, spawnSync } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { pathToFileURL } from "node:url";
@@ -10,12 +14,15 @@ import { NextRequest } from "next/server";
 import { asSchema } from "ai";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
+import { processExited } from "../helpers/process-exit";
 
 const cleanup = createTestDatabase();
 const { db } = await import("@/db");
 const { createGrant, listGrants, revokeGrant } = await import("@/lib/local-files/grants");
 const { bindTerminalApproval, runTerminalCommand, getTerminalSession, stopTerminalSession, terminalEnvironment } = await import("@/lib/terminal/runtime");
-const { mergeConfiguredTerminalEnvironment } = await import("@/lib/terminal/environment");
+const { mergeConfiguredTerminalEnvironment, resolveTerminalEnvironment } = await import("@/lib/terminal/environment");
+const { spawnPowerShell } = await import("@/lib/terminal/powershell");
+const { probeTerminalShell, resolveTerminalShell } = await import("@/lib/terminal/shell");
 const { createChatToolSet } = await import("@/tools/catalog");
 const { startRun, cancelRun, finishRun } = await import("@/lib/agent/runs");
 const { terminalInputSchema, TERMINAL_LIMITS, TERMINAL_MAX_TIMEOUT_SECONDS, TERMINAL_UNATTENDED_TIMEOUT_SECONDS } = await import("@/lib/terminal/schema");
@@ -132,6 +139,8 @@ test("a restarted terminal card retrieves only recorded exits and never reopens 
   } } });
   const { data } = await (await sessionsRoute.GET(request(url), ctx(id))).json();
   assert.equal(data.status, "completed");
+  assert.equal(data.historical, true);
+  assert.equal(data.truncated, false);
   assert.equal(data.stdin, undefined);
   assert.equal((await sessionsRoute.PATCH(request(url, "PATCH", { revision: 0, line: "more" }), ctx(id))).status, 404);
   await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: null } });
@@ -187,8 +196,21 @@ test("a terminal working directory cannot escape the grant or reuse approval aft
   mkdirSync(cwd);
   await assert.rejects(runTerminalCommand(input), { code: "FORBIDDEN" });
   const legacy = await prepared(grant.id);
-  const { sessionId, grantId, revision, cwd: root } = legacy.binding;
-  assert.equal((await runTerminalCommand({ ...legacy, binding: { sessionId, grantId, revision, cwd: root } })).status, "completed");
+  const { sessionId, grantId, revision, cwd: root, shell } = legacy.binding;
+  assert.equal((await runTerminalCommand({ ...legacy, binding: { sessionId, grantId, revision, cwd: root, shell } })).status, "completed");
+});
+
+test("a Windows approval must identify the same shell before any write starts", { skip: !win }, async () => {
+  const grant = await folder();
+  for (const change of ["missing", "id", "label"]) {
+    const input = await prepared(grant.id, "Add-Content ./marker.txt once");
+    const { shell, ...binding } = input.binding;
+    assert.ok(shell);
+    if (change === "id") shell.id = shell.id.replace(/^./, c => c === "0" ? "1" : "0");
+    if (change === "label") shell.label += ".999";
+    await assert.rejects(runTerminalCommand(change === "missing" ? { ...input, binding } : input), { code: "FORBIDDEN" });
+    assert.equal(existsSync(path.join(grant.realPath, "marker.txt")), false);
+  }
 });
 
 test("Windows commands get ordinary configuration without adding environment metadata to their results", { skip: !win }, async () => {
@@ -567,9 +589,87 @@ test("pre-aborted requests settle without leaving a running session", async () =
   assert.equal(aborted.status, "stopped"); assert.ok(aborted.finishedAt); assert.equal(aborted.stdout, "");
 });
 
+const startDesktopChild = "Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoLogo', '-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 60') -PassThru | ForEach-Object { [Console]::WriteLine($_.Id) }";
+
+test("an external Windows child exits when the script returns normally", { skip: !win }, async () => {
+  const grant = await folder();
+  const result = await runTerminalCommand(await prepared(grant.id, startDesktopChild));
+  assert.equal(result.status, "completed", result.stderr);
+  assert.match(result.stdout.trim(), /^\d+$/);
+  const pid = Number(result.stdout);
+  await eventually(() => processExited(pid));
+});
+
+test("a nested Windows command cannot leave its child running after the intermediate shell exits", { skip: !win }, async () => {
+  const grant = await folder();
+  const script = Buffer.from(startDesktopChild, "utf16le").toString("base64");
+  const command = "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand " + script;
+  const result = await runTerminalCommand(await prepared(grant.id, command));
+  assert.equal(result.status, "completed", result.stderr);
+  assert.match(result.stdout.trim(), /^\d+$/);
+  const pid = Number(result.stdout);
+  await eventually(() => processExited(pid));
+});
+
+for (const viaStartProcess of [true, false]) {
+  test(`a worker outliving a brief ${viaStartProcess ? "Start-Process" : "native"} launcher exits with its terminal`, { skip: !win }, async () => {
+    const grant = await folder();
+    const file = (name: string) => path.join(grant.realPath, name);
+    const pipe = String.raw`\\.\pipe\ria-terminal-${randomUUID()}`;
+    // cmd returns as soon as it creates the worker. Keep the worker off the
+    // terminal's streams so a leak cannot simply delay the shell's close event.
+    writeFileSync(file("launch.cmd"), '@start "" /b "%TEST_NODE%" worker.cjs <nul >nul 2>&1\r\n');
+    writeFileSync(file("worker.cjs"), `
+      const socket = require("node:net").connect(${JSON.stringify(pipe)});
+      socket.once("data", () => {
+        require("node:fs").writeFileSync("late.txt", "still alive");
+        socket.end();
+      });
+      socket.once("close", () => process.exit());
+      setTimeout(() => process.exit(1), 60_000);
+    `);
+    const command = [
+      `$env:TEST_NODE = '${process.execPath.replaceAll("'", "''")}'`,
+      viaStartProcess
+        ? "$p = Start-Process $env:ComSpec -ArgumentList '/d /c launch.cmd' -WindowStyle Hidden -PassThru; $p.WaitForExit(); if ($p.ExitCode) { throw 'launcher failed' }"
+        : "& $env:ComSpec /d /c launch.cmd; if ($LASTEXITCODE) { throw 'launcher failed' }",
+      "[Console]::WriteLine('launcher exited')",
+      "while (-not [IO.File]::Exists('release')) { Start-Sleep -Milliseconds 20 }",
+    ].join("; ");
+    const input = await bindTerminalApproval({ grantId: grant.id, command, runInBackground: true, timeoutSeconds: 30 });
+    const session = () => getTerminalSession(input.binding.sessionId);
+    let worker: Socket | undefined;
+    let pipeError: NodeJS.ErrnoException | undefined;
+    const listener = createServer(socket => {
+      worker = socket;
+      socket.on("error", error => { pipeError = error; });
+      socket.resume();
+    });
+    await once(listener.listen(pipe), "listening");
+    try {
+      await runTerminalCommand(input);
+      await eventually(() => !!session().finishedAt || (session().stdout.includes("launcher exited") && !!worker));
+      assert.equal(session().status, "running", session().stderr);
+      assert.ok(worker && !worker.destroyed, "the worker must still be alive after the launcher exits");
+      if (viaStartProcess) writeFileSync(file("release"), "");
+      else stopTerminalSession(input.binding.sessionId);
+      await eventually(() => !!session().finishedAt);
+      assert.equal(session().status, viaStartProcess ? "completed" : "stopped", session().stderr);
+      if (worker.writable) worker.write("probe");
+      await eventually(() => !!worker?.destroyed, 2_000);
+      if (pipeError && pipeError.code !== "EPIPE" && pipeError.code !== "ECONNRESET") throw pipeError;
+      assert.equal(existsSync(file("late.txt")), false);
+    } finally {
+      listener.close();
+      worker?.destroy();
+      stopTerminalSession(input.binding.sessionId);
+    }
+  });
+}
+
 test("many commands run at once, and ordinary child processes terminate with their shell", async () => {
   const grant = await folder();
-  const child = win ? "Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoLogo', '-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 60') -PassThru | ForEach-Object { [Console]::WriteLine($_.Id) }; Start-Sleep -Seconds 30" : "sleep 60 & echo $!; sleep 30";
+  const child = win ? startDesktopChild + "; Start-Sleep -Seconds 30" : "sleep 60 & echo $!; sleep 30";
   // There is no cap on commands running at once: well past the old limit of two, every one starts.
   const first = await prepared(grant.id, child);
   const others = await Promise.all(Array.from({ length: 9 }, () => prepared(grant.id, long)));
@@ -580,9 +680,12 @@ test("many commands run at once, and ordinary child processes terminate with the
     await eventually(() => all.every(input => { try { return getTerminalSession(input.binding.sessionId).stdout.length > 0; } catch { return false; } }), 30_000);
     for (const input of all) assert.equal(getTerminalSession(input.binding.sessionId).status, "running");
     const pid = Number(getTerminalSession(first.binding.sessionId).stdout.trim());
+    stopTerminalSession(first.binding.sessionId);
+    assert.equal((await running[0]).status, "stopped");
+    if (win) await eventually(() => processExited(pid));
+    for (const input of others) assert.equal(getTerminalSession(input.binding.sessionId).status, "running");
     stopAll();
     await Promise.all(running);
-    if (win) await eventually(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
   } finally {
     stopAll();
     await Promise.allSettled(running);
@@ -676,7 +779,7 @@ for (const cancel of [false, true]) {
     const grant = await folder();
     const chatId = await workspaceChat(grant.id);
     const run = await startRun({ chatId, goal: "Start a background command" });
-    const input = await bindTerminalApproval({ grantId: grant.id, command: echo, runInBackground: true });
+    const input = await bindTerminalApproval({ grantId: grant.id, command: win ? "Set-Content launched.txt once" : echo, runInBackground: true });
     const id = input.binding.sessionId;
     const controller = new AbortController();
     const launch = spawn;
@@ -697,6 +800,7 @@ for (const cancel of [false, true]) {
     }
     const session = getTerminalSession(id);
     assert.equal(session.status, cancel ? "stopped" : "failed");
+    assert.equal(existsSync(path.join(grant.realPath, "launched.txt")), false);
     assert.ok(session.finishedAt);
     const record = await db.backgroundTerminalCommand.findUniqueOrThrow({ where: { id } });
     assert.equal((record.result as { status: string }).status, session.status);
@@ -729,27 +833,84 @@ test("cancelling an execution record stops its terminal command and keeps the st
   } finally { stopTerminalSession(input.binding.sessionId); await Promise.resolve(pending).catch(() => {}); }
 });
 
-test("Windows shells and ordinary children stop when the local service exits", { skip: !win }, async () => {
+const desktopHome = path.join(process.env.SystemRoot || "C:/Windows", "System32/WindowsPowerShell/v1.0");
+test("Store PowerShell rejects a failed supervisor handshake before running the command", { skip: !win }, async t => {
+  // Discover the package independently because a failed probe can cause
+  // the normal selector to fall back to a different PowerShell installation.
+  const packages = spawnSync(path.join(desktopHome, "powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", `
+    $ErrorActionPreference = 'Stop'
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    if (Get-Command Get-AppxPackage -ErrorAction SilentlyContinue) {
+      Get-AppxPackage Microsoft.PowerShell | Where-Object PublisherId -eq '8wekyb3d8bbwe' |
+        ForEach-Object { [Console]::WriteLine($_.InstallLocation) }
+    }
+  `], { windowsHide: true, timeout: 10_000, encoding: "utf8" });
+  assert.equal(packages.status, 0, packages.error?.message ?? packages.stderr);
+  const home = packages.stdout.trim().split(/\r?\n/)[0];
+  if (!home) return t.skip("No registered Microsoft Store PowerShell");
+  const shell = await probeTerminalShell(path.join(home, "pwsh.exe"), new AbortController().signal);
+  assert.ok(shell, "the installed Store host must pass the supervised startup probe");
+  const { realPath: cwd } = await folder();
+  const env = await resolveTerminalEnvironment(shell.path, terminalEnvironment());
+  const { child } = spawnPowerShell(shell.path, { cwd, env, timeout: 10_000 }, undefined, shell);
+  const control = child.stdio[3] as Duplex;
+  assert.ok(control, "the Store host must use its own control pipe");
+  let stderr = "";
+  child.stderr!.setEncoding("utf8").on("data", data => { stderr += data; });
+  control.end(Buffer.from([0]));
+  child.stdin!.end("Set-Content ./unexpected.txt executed");
+  const [code] = await once(child, "close");
+  assert.equal(code, 1, stderr);
+  assert.ok(stderr.startsWith(`[${shell.label} / startup / IOException]`), stderr);
+  assert.equal(existsSync(path.join(cwd, "unexpected.txt")), false);
+});
+
+async function installedShell(edition: "Desktop" | "Core") {
+  if (edition === "Core") {
+    const shell = await resolveTerminalShell();
+    return shell.edition === edition ? shell : undefined;
+  }
+  const executable = path.join(desktopHome, "powershell.exe");
+  if (!existsSync(executable)) return;
+  const shell = await probeTerminalShell(executable, new AbortController().signal);
+  assert.ok(shell);
+  assert.match(shell.version, /^5\.1\./);
+  return shell;
+}
+
+for (const edition of ["Desktop", "Core"] as const) test(`${edition} shells and ordinary children stop when the local service exits`, { skip: !win }, async t => {
+  const shell = await installedShell(edition);
+  if (!shell) return t.skip(`No installed ${edition} shell`);
+  const env = await resolveTerminalEnvironment(shell.path, terminalEnvironment());
   const moduleUrl = pathToFileURL(path.resolve("src/lib/terminal/powershell.ts")).href;
   const script = `
-    import {spawn} from 'node:child_process';
-    import {encodedPowerShellCommand} from ${JSON.stringify(moduleUrl)};
-    const child=spawn('powershell.exe',['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',encodedPowerShellCommand()],{
-      windowsHide:true,env:process.env,stdio:['pipe','pipe','pipe']
+    import {spawnPowerShell} from ${JSON.stringify(moduleUrl)};
+    const shell=${JSON.stringify(shell)};
+    const {child}=spawnPowerShell(shell.path,{cwd:process.cwd(),env:process.env},undefined,shell);
+    child.stdin.end(${JSON.stringify("[Console]::WriteLine($PID); " + startDesktopChild + "; Start-Sleep -Seconds 60")}, 'utf8');
+    let output = '';
+    child.stdout.on('data', data => {
+      output += data;
+      const match = /^(\\d+)\\r?\\n(\\d+)\\r?\\n/.exec(output);
+      if (match) process.send([child.pid, Number(match[1]), Number(match[2])]);
     });
-    child.stdin.end("$child=Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60') -PassThru; [Console]::WriteLine($child.Id); Start-Sleep -Seconds 60", 'utf8');
-    let output=''; child.stdout.on('data',data=>{output+=data; if (/^\\d+/.test(output)) process.send({shell:child.pid,child:Number(output.trim())});});
     child.stderr.on('data',data=>process.send({error:String(data)}));
   `;
-  const worker = spawn(process.execPath, ["--import", "./tests/helpers/register-typescript.ts", "--input-type=module", "-e", script], { windowsHide: true, stdio: ["ignore", "ignore", "ignore", "ipc"] });
+  const worker = spawn(process.execPath, ["--import", "./tests/helpers/register-typescript.ts", "--input-type=module", "-e", script], { env, windowsHide: true, stdio: ["ignore", "ignore", "ignore", "ipc"] });
   try {
-    const pids = await new Promise<{ shell: number; child: number }>((resolve, reject) => {
+    const pids = await new Promise<number[]>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("Terminal worker did not become ready")), 10_000);
-      worker.once("message", (value: { shell: number; child: number; error?: string }) => { clearTimeout(timer); if (value.error) reject(new Error(value.error)); else resolve(value); });
+      worker.once("message", (value: number[] | { error: string }) => {
+        clearTimeout(timer);
+        if (Array.isArray(value)) resolve(value);
+        else reject(new Error(value.error));
+      });
       worker.once("error", error => { clearTimeout(timer); reject(error); });
     });
+    // The supervisor and the process running the script can be distinct.
+    for (const pid of pids) assert.equal(process.kill(pid, 0), true);
     worker.kill();
-    await eventually(() => [pids.shell, pids.child].every(pid => { try { process.kill(pid, 0); return false; } catch { return true; } }));
+    await eventually(() => pids.every(processExited));
   } finally { if (worker.exitCode === null && worker.signalCode === null) worker.kill(); }
 });
 
@@ -884,6 +1045,146 @@ test("an explicit missing executable fails visibly without loading a same-named 
   }
 });
 
+for (const edition of ["Desktop", "Core"] as const) {
+  test(`the ${edition} terminal checks its actual host before reading a UTF-8 script and preserves native results`, { skip: !win }, async t => {
+    const shell = await installedShell(edition);
+    if (!shell) return t.skip(`No installed ${edition} shell`);
+    const { realPath: cwd } = await folder();
+    const data = "中文 sample.txt";
+    writeFileSync(path.join(cwd, data), "sample");
+    const native = path.join(shell.home, "Modules");
+    const foreign = path.join(cwd, "other host");
+    mkdirSync(path.join(foreign, "Modules"), { recursive: true });
+    writeFileSync(path.join(foreign, "pwsh.exe"), "");
+    writeFileSync(path.join(foreign, "pwsh.dll"), "");
+    const custom = path.join(cwd, "custom", "Modules");
+    mkdirSync(path.join(custom, "FixtureModule"), { recursive: true });
+    writeFileSync(path.join(custom, "FixtureModule", "FixtureModule.psm1"), "function Get-FixtureResult { 'custom loaded' }");
+    const inherited = [path.join(foreign, "Modules"), custom, native];
+    if (edition === "Core") inherited.unshift(path.join(desktopHome, "Modules"));
+    const launch = terminalEnvironment();
+    launch[Object.keys(launch).find(name => name.toUpperCase() === "PSMODULEPATH") ?? "PSModulePath"] = inherited.join(";");
+    const env = await resolveTerminalEnvironment(shell.path, launch);
+    assert.deepEqual(env.PSMODULEPATH?.split(";"), [custom, native]);
+    const run = async (command: string, extra = "", expected = shell) => {
+      const { child } = spawnPowerShell(shell.path, { cwd, env, timeout: 10_000 }, extra ? Buffer.byteLength(command) : undefined, expected);
+      let stdout = "", stderr = "";
+      child.stdout!.setEncoding("utf8").on("data", data => { stdout += data; });
+      child.stderr!.setEncoding("utf8").on("data", data => { stderr += data; });
+      child.stdin!.end(command + extra);
+      const [status] = await once(child, "close");
+      return { status, stdout, stderr };
+    };
+    const interactive = await run(`(Get-FileHash './${data}').Algorithm; Get-FixtureResult; cmd /c 'echo warning 1>&2'; '输入'; [Console]::ReadLine(); cmd /c exit 23`, "收到 🎶\n");
+    assert.equal(interactive.status, 23, interactive.stderr);
+    assert.match(interactive.stderr, /warning/);
+    assert.deepEqual(interactive.stdout.trim().split(/\r?\n/), ["SHA256", "custom loaded", "输入", "收到 🎶"]);
+    const chain = await run("cmd /c exit 0 && 'first'; cmd /c exit 1 || 'second'; cmd /c exit 0");
+    if (Number(shell.version.split(".")[0]) >= 7) {
+      assert.equal(chain.status, 0, chain.stderr);
+      assert.deepEqual(chain.stdout.trim().split(/\r?\n/), ["first", "second"]);
+    } else {
+      assert.equal(chain.status, 1);
+      assert.ok(chain.stderr.includes(`[${shell.label} / parse /`), chain.stderr);
+      assert.equal(chain.stdout, "");
+    }
+    const redirected = await run("cmd /c 'echo warning 1>&2' 2>&1; 'continued'");
+    if (edition === "Desktop") {
+      assert.equal(redirected.status, 1);
+      assert.ok(redirected.stderr.includes(`[${shell.label} / execute / NativeCommandError`), redirected.stderr);
+      assert.doesNotMatch(redirected.stdout, /continued/);
+    } else {
+      assert.doesNotMatch(redirected.stderr, /Windows PowerShell 5\.1/);
+    }
+    for (const wrong of [
+      { ...shell, version: shell.version + ".999" },
+      { ...shell, home: shell.home + "'; throw 'untrusted text'; #" },
+      { ...shell, edition: edition === "Core" ? "Desktop" as const : "Core" as const },
+    ]) {
+      const refused = await run("Add-Content ./marker.txt once", "", wrong);
+      assert.equal(refused.status, 1);
+      assert.ok(refused.stderr.includes(`[${shell.label} / startup /`), refused.stderr);
+      assert.match(refused.stderr, /installation changed/);
+      assert.doesNotMatch(refused.stderr, /untrusted text/);
+      assert.equal(existsSync(path.join(cwd, "marker.txt")), false);
+    }
+  });
+}
+
+test("the selected PowerShell isolates incompatible host modules without removing custom modules", { skip: !win }, async () => {
+  const grant = await folder();
+  const previous = process.env.PSModulePath;
+  const builtin = path.join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "Modules");
+  const host = path.join(grant.realPath, "PowerShell 7");
+  const modules = path.join(host, "Modules");
+  const custom = path.join(grant.realPath, "custom", "Modules");
+  mkdirSync(path.join(modules, "Microsoft.PowerShell.Utility"), { recursive: true });
+  mkdirSync(path.join(custom, "FixtureModule"), { recursive: true });
+  writeFileSync(path.join(host, "pwsh.exe"), "");
+  writeFileSync(path.join(host, "pwsh.dll"), "");
+  writeFileSync(path.join(modules, "Microsoft.PowerShell.Utility", "Microsoft.PowerShell.Utility.psm1"),
+    "function Get-FileHash { throw 'loaded incompatible host module' }");
+  writeFileSync(path.join(custom, "FixtureModule", "FixtureModule.psm1"), "function Get-FixtureResult { 'custom loaded' }");
+  writeFileSync(path.join(grant.realPath, "data.txt"), "probe");
+  try {
+    process.env.PSModulePath = [modules, custom, builtin].join(";");
+    const run = await runTerminalCommand(await prepared(grant.id,
+      "(Get-FileHash ./data.txt).Algorithm; Get-ExecutionPolicy; Get-FixtureResult; $env:PSModulePath"));
+    assert.equal(run.status, "completed", run.stderr);
+    assert.match(run.stdout, /SHA256/);
+    assert.match(run.stdout, /custom loaded/);
+    assert.ok(!run.stdout.includes(modules));
+    assert.equal(process.env.PSModulePath, [modules, custom, builtin].join(";"));
+    delete process.env.PSModulePath;
+    const ordinary = await runTerminalCommand(await prepared(grant.id, "(Get-FileHash ./data.txt).Algorithm; Get-ExecutionPolicy"));
+    assert.equal(ordinary.status, "completed", ordinary.stderr);
+    assert.match(ordinary.stdout, /SHA256/);
+  } finally {
+    if (previous === undefined) delete process.env.PSModulePath;
+    else process.env.PSModulePath = previous;
+  }
+});
+
+test("the selected PowerShell reports where the script stopped without rewriting native stream redirection", { skip: !win }, async () => {
+  const shell = await resolveTerminalShell();
+  const grant = await folder();
+  const run = async (command: string) => runTerminalCommand(await prepared(grant.id, command));
+  writeFileSync(path.join(grant.realPath, "streams.cjs"), "console.log('out');console.error('warning');");
+  const native = `& '${process.execPath.replaceAll("'", "''")}' ./streams.cjs`;
+  const separate = await run(`${native}; 'continued'`);
+  assert.equal(separate.shell, shell.label);
+  assert.equal(separate.exitCode, 0, separate.stderr);
+  assert.match(separate.stdout, /continued/);
+  assert.match(separate.stderr, /warning/);
+  const redirected = await run(`${native} 2>&1; 'continued'`);
+  const [major, minor] = shell.version.split(".").map(Number);
+  if (major > 7 || (major === 7 && minor >= 2)) {
+    assert.equal(redirected.status, "completed", redirected.stderr);
+    assert.equal(redirected.exitCode, 0);
+    assert.match(redirected.stdout, /warning/);
+    assert.match(redirected.stdout, /continued/);
+    assert.doesNotMatch(redirected.stderr, /NativeCommandError/);
+  } else {
+    assert.equal(redirected.status, "failed");
+    assert.equal(redirected.exitCode, 1);
+    if (shell.edition === "Desktop") assert.match(redirected.stderr, /execute.*NativeCommandError/);
+    assert.match(redirected.stderr, /warning/);
+    assert.doesNotMatch(redirected.stdout, /continued/);
+  }
+  const merged = await run(`$ErrorActionPreference = 'Continue'; ${native} 2>&1; 'continued'`);
+  assert.equal(merged.exitCode, 0, merged.stderr);
+  assert.match(merged.stdout, /continued/);
+  const invalid = await run("if (");
+  assert.equal(invalid.exitCode, 1);
+  assert.ok(invalid.stderr.includes(`[${shell.label} / parse /`), invalid.stderr);
+  assert.match(invalid.stderr, /parse.*Exception/);
+  const thrown = await run("throw 'failure'");
+  assert.equal(thrown.exitCode, 1);
+  assert.ok(thrown.stderr.includes(`[${shell.label} / execute /`), thrown.stderr);
+  assert.match(thrown.stderr, /execute.*Exception/);
+  assert.doesNotMatch(thrown.stderr, /NativeCommandError/);
+});
+
 test("objects a command prints as a table reach its output, and exit status and errors read as before", { skip: !win && "PowerShell formatting is Windows-only" }, async () => {
   const grant = await folder();
   writeFileSync(path.join(grant.realPath, "notes.txt"), "release 1.2\n");
@@ -893,7 +1194,8 @@ test("objects a command prints as a table reach its output, and exit status and 
   assert.equal(table.status, "completed");
   assert.match(table.stdout, /Name\s+Length/);
   assert.match(table.stdout, /notes\.txt\s+\d+/);
-  assert.match((await run("Get-Process -Id $PID | Select-Object Id,ProcessName")).stdout, /powershell/i);
+  const shell = await resolveTerminalShell();
+  assert.match((await run("Get-Process -Id $PID | Select-Object Id,ProcessName")).stdout, shell.edition === "Desktop" ? /powershell/i : /pwsh/i);
   assert.match((await run("Get-ChildItem -Force")).stdout, /notes\.txt/);
   assert.equal((await run("'plain text'")).stdout.trim(), "plain text");
   // How a command ended is unchanged: a native exit code, a thrown error, an error written under Stop.

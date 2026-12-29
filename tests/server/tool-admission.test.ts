@@ -226,7 +226,7 @@ test("automatic knowledge writes and queries keep keyword access when embedding 
 
 test("a local authorization lookup failure cannot switch a paid image request to the fallback", async t => {
   const { getModelPreferences } = await import("@/lib/models/preferences");
-  const { generateStoredMedia } = await import("@/lib/media/generation");
+  const { generateStoredImage } = await import("@/lib/media/generation");
   const prefs = await getModelPreferences();
   prefs.image.fallback = { providerId: "openrouter", modelId: "google/gemini-3.1-flash-image-preview" };
   assert.ok(prefs.library.some(item => item.modelId === prefs.image.fallback?.modelId && item.modes.includes("image")));
@@ -239,7 +239,7 @@ test("a local authorization lookup failure cannot switch a paid image request to
     sent++;
     return Response.json({ error: { message: "Unexpected request" } }, { status: 400 });
   });
-  const result = await generateStoredMedia("image", { prompt: "Draw a tree" }, new AbortController().signal, {
+  const result = await generateStoredImage({ prompt: "Draw a tree" }, new AbortController().signal, {
     async beforeSubmit() { if (++checks === 1) throw failure; },
   }).catch(error => error);
   assert.equal(sent, 0);

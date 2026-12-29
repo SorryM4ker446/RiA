@@ -4,7 +4,10 @@ import { syncBuiltinESMExports } from "node:module";
 import fs, { writeFile } from "node:fs/promises";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { after, beforeEach, test, type TestContext } from "node:test";
+import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
+import { localAccessCookie } from "../helpers/local-access";
+import { wordTableDocument } from "../helpers/document-fixtures";
 
 const cleanup = createTestDatabase();
 const { db } = await import("@/db");
@@ -15,6 +18,7 @@ const { restoreAccountBackup } = await import("@/lib/backups/restore");
 const { exclusiveDataOperation } = await import("@/lib/server/data-operations");
 const { indexDocument } = await import("@/lib/documents/store");
 const { ASSISTANT_TOOL_MESSAGE_PREFIX } = await import("@/lib/ai/ui-message");
+const { documentDownload, documentExportUrl } = await import("@/lib/document-processor/schema");
 const { documentSourceUrl } = await import("@/lib/documents/types");
 const { hashDocumentContent } = await import("@/lib/documents/chunks");
 const { documentEmbeddingText } = await import("@/lib/documents/lexical");
@@ -30,6 +34,7 @@ beforeEach(async (t: TestContext) => {
   for (const file of await files.listBackupFiles()) await files.removeBackupFile(file.id, file.extension);
   await db.knowledgeDocument.deleteMany({});
   await db.chat.deleteMany({});
+  await db.mediaAsset.deleteMany({});
   await db.workspacePreference.deleteMany({});
   clearDocumentVectorIndex();
 });
@@ -116,7 +121,11 @@ test("an archive written before format 2 still restores its documents, with the 
   const source = { documentId: "legacy-doc", chunkId: "legacy-chunk", anchorChunkId: "legacy-chunk", filename: "旧手册.txt",
     snippet: "仓库每周四开放。", ordinal: 0, pageNumber: null, contentHash: hashDocumentContent("旧手册") };
   const outdated = { ...source, contentHash: hashDocumentContent("更早的版本") };
-  const content = ASSISTANT_TOOL_MESSAGE_PREFIX + JSON.stringify({ tools: [], documentSources: [source, outdated],
+  const tools = [source, outdated].map((revision, i) => ({
+    toolName: "convertDocument", toolCallId: "legacy-" + i, state: "output-available",
+    output: { documentId: revision.documentId, contentHash: revision.contentHash, filename: "copy.html", format: "html", downloadUrl: documentExportUrl(revision, "html") },
+  }));
+  const content = ASSISTANT_TOOL_MESSAGE_PREFIX + JSON.stringify({ tools, documentSources: [source, outdated],
     text: `[current](${documentSourceUrl(source)}) [older](${documentSourceUrl(outdated)})` });
   const manifest = {
     format: "ria-account-backup", version: 1, createdAt: new Date().toISOString(),
@@ -148,8 +157,70 @@ test("an archive written before format 2 still restores its documents, with the 
   const older = { ...outdated, ...ids };
   assert.equal(answer.text, `[current](${documentSourceUrl(current)}) [older](${documentSourceUrl(older)})`);
   assert.deepEqual(answer.documentSources, [current, older]);
+  assert.equal(documentDownload(answer.tools[0].output)?.downloadUrl, documentExportUrl(current, "html"));
+  assert.equal(documentDownload(answer.tools[1].output)?.downloadUrl, documentExportUrl(older, "html"));
   assert.ok(restored.chunks[0].search?.terms.includes(Buffer.from("仓库").toString("hex")));
   assert.ok((await retrieveDocuments("仓库开放")).sources.some(source => source.snippet.includes("每周四")));
+});
+
+test("restored library and attachment downloads retain the selected labels and reject inconsistent original links", async () => {
+  const { createMediaAsset } = await import("@/lib/media/storage");
+  const { DOCUMENT_ATTACHMENT_TYPES } = await import("@/lib/media/limits");
+  const { saveChatMessage } = await import("@/lib/chat/store");
+  const { encodePersistedUserMessage, encodePersistedAssistantToolMessage, decodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+  const libraryExport = await import("@/app/api/documents/[id]/export/route");
+  const mediaExport = await import("@/app/api/media/[id]/export/route");
+  const { document } = await indexDocument({ filename: "library.md", format: "md", byteSize: 30, pages: [{ pageNumber: null, text: "![图例](chart.png)" }] });
+  const asset = await createMediaAsset({ bytes: await wordTableDocument([["原文", "20"]], false), mediaType: DOCUMENT_ATTACHMENT_TYPES[1], kind: "attachment", description: "source.docx" });
+  const chat = await db.chat.create({ data: { title: "Download copies" } });
+  await saveChatMessage({ chatId: chat.id, role: "user", content: encodePersistedUserMessage({
+    type: "user-message", text: "Convert", files: [{ url: "/api/media/" + asset.id, mediaType: asset.mediaType, filename: "source.docx" }],
+  }) });
+  const base = { toolName: "convertDocument", state: "output-available" };
+  const options = { format: "html" as const, targetLocale: "en-US" as const };
+  const source = { documentId: document.id, contentHash: document.contentHash };
+  const attached = { attachmentId: asset.id };
+  const output = { ...source, ...options, filename: "library.html", downloadUrl: documentExportUrl(source, options.format, options.targetLocale) };
+  const media = { ...attached, ...options, filename: "source.html", downloadUrl: documentExportUrl(attached, options.format, options.targetLocale) };
+  await saveChatMessage({ chatId: chat.id, role: "assistant", content: encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "Done.", tools: [
+      { ...base, toolCallId: "library", input: { ...options, documentId: document.id }, output },
+      { ...base, toolCallId: "attachment", input: { ...options, ...attached }, output: media },
+      { ...base, toolCallId: "invalid", output: { ...output, downloadUrl: documentExportUrl(source, "html", "zh-CN") } },
+      { ...base, toolCallId: "other", toolName: "ext_converter", input: attached, output: media },
+      { ...base, toolCallId: "failed", state: "output-error", input: { ...options, ...attached }, errorText: "Conversion failed" },
+      { ...base, toolCallId: "different", input: { ...options, ...attached }, output },
+    ],
+  }) });
+  const backup = await exclusiveDataOperation(() => archive.createAccountBackup(false));
+  await exclusiveDataOperation(() => restoreAccountBackup(backup.id));
+  const restored = await db.knowledgeDocument.findFirstOrThrow();
+  const attachment = await db.mediaAsset.findFirstOrThrow();
+  assert.notEqual(restored.id, document.id);
+  assert.notEqual(attachment.id, asset.id);
+  const message = await db.message.findFirstOrThrow({ where: { role: "assistant" } });
+  const [library, file, invalid, other, failed, different] = decodePersistedAssistantToolMessage(message.content)!.tools;
+  assert.deepEqual(library.input, { ...options, documentId: restored.id });
+  assert.deepEqual(file.input, { ...options, attachmentId: attachment.id });
+  assert.equal(documentDownload(invalid.output), null);
+  assert.deepEqual(other.input, attached);
+  assert.deepEqual(other.output, media);
+  assert.deepEqual(failed.input, { ...options, attachmentId: attachment.id });
+  assert.equal(failed.state, "output-error");
+  assert.equal(failed.output, undefined);
+  assert.deepEqual(different.input, { ...options, attachmentId: attachment.id });
+  assert.equal(documentDownload(different.output)?.documentId, restored.id);
+  for (const [tool, route, id, label] of [
+    [library, libraryExport, restored.id, "[Image: 图例]"],
+    [file, mediaExport, attachment.id, "Column 1"],
+  ] as const) {
+    const download = documentDownload(tool.output);
+    assert.equal(download?.targetLocale, "en-US");
+    assert.ok(download.downloadUrl.includes("/" + id + "/export?"));
+    const response = await route.GET(new NextRequest("http://localhost" + download.downloadUrl, { headers: { cookie: localAccessCookie() } }), { params: Promise.resolve({ id }) });
+    assert.equal(response.status, 200);
+    assert.ok((await response.text()).includes(label));
+  }
 });
 
 function archiveBytes(manifest: unknown, blocks: Buffer[] = []) {

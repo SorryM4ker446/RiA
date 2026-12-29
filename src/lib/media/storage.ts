@@ -9,6 +9,7 @@ import { ASSET_ID_PATTERN, mediaUrl, type MediaReference } from "@/lib/media/mes
 import { generationRecipeSchema, type GenerationRecipe } from "@/lib/media/generation-recipe";
 import { LOCAL_WORKSPACE_ID } from "@/lib/local/workspace";
 import { localDataDirectory } from "@/lib/local/data-directory";
+import { withVideoReferences } from "./video-references";
 
 import { t } from "@/lib/locale";
 const extensions: Record<string, string> = {
@@ -231,15 +232,16 @@ async function removeClaimedAsset(asset: MediaAsset) {
 
 export async function deleteMediaAsset(id: string, olderThan?: Date) {
   if (!ASSET_ID_PATTERN.test(id)) throw pathError();
-  const asset = await db.$transaction(async (tx) => {
+  const asset = await withVideoReferences(async tx => {
     const existing = await tx.mediaAsset.findFirst({ where: { id } });
     if (!existing) throw pathError();
     const claimed = await tx.mediaAsset.updateMany({ where: {
       id, references: { none: {} }, usedByGenerations: { none: {} }, ...(olderThan ? { lastUsedAt: { lt: olderThan } } : {}),
     }, data: { deletedAt: new Date() } });
-    if (claimed.count !== 1) throw new ApiError({ code: "CONFLICT", message: t("server.media.stillReferenced") });
-    return existing;
+    return claimed.count === 1 ? existing : null;
   });
+  // Commit repaired links even when they prevent removal.
+  if (!asset) throw new ApiError({ code: "CONFLICT", message: t("server.media.stillReferenced") });
   await removeClaimedAsset(asset);
   return asset.byteSize;
 }
@@ -260,7 +262,7 @@ async function listManagedFiles() {
 }
 
 export async function getMediaStats() {
-  const assets = await db.mediaAsset.findMany({ select: { relativePath: true, lastUsedAt: true, _count: { select: { references: true, usedByGenerations: true } } } });
+  const assets = await withVideoReferences(tx => tx.mediaAsset.findMany({ select: { relativePath: true, lastUsedAt: true, _count: { select: { references: true, usedByGenerations: true } } } }));
   const files = await listManagedFiles();
   const known = new Set(assets.map((asset) => asset.relativePath));
   const cutoff = Date.now() - MEDIA_LIMITS.orphanGraceMs;
@@ -276,7 +278,7 @@ export async function getMediaStats() {
 
 export async function cleanupMedia() {
   const cutoff = new Date(Date.now() - MEDIA_LIMITS.orphanGraceMs);
-  const candidates = await db.mediaAsset.findMany({ where: { lastUsedAt: { lt: cutoff }, references: { none: {} }, usedByGenerations: { none: {} } } });
+  const candidates = await withVideoReferences(tx => tx.mediaAsset.findMany({ where: { lastUsedAt: { lt: cutoff }, references: { none: {} }, usedByGenerations: { none: {} } } }));
   let removedCount = 0, freedBytes = 0, failedCount = 0;
   for (const asset of candidates) {
     try { freedBytes += await deleteMediaAsset(asset.id, cutoff); removedCount += 1; }

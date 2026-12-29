@@ -5,7 +5,6 @@ import { browserApi } from "./browser-api";
 const fixtureModels = {
   chat: ["anthropic/claude-opus-4.6", "google/gemini-3-flash-preview"],
   image: ["google/gemini-3.1-flash-image-preview"],
-  video: ["bytedance/seedance-2.0"],
   embedding: ["openai/text-embedding-3-small"],
 } as const;
 type FixtureMode = keyof typeof fixtureModels;
@@ -28,7 +27,7 @@ export async function mockConversationModelPreferences(page: Page, chat: { id: s
 }
 
 /** A library row shaped exactly as the settings page reads it. */
-export function fixtureLibraryItem(modelId: string, modes: ("chat" | "image" | "video" | "embedding")[], overrides: Record<string, unknown> = {}) {
+export function fixtureLibraryItem(modelId: string, modes: ("chat" | "image" | "embedding")[], overrides: Record<string, unknown> = {}) {
   return {
     providerId: "openrouter", modelId, name: modelId, description: "Fixture",
     modes, supportsImageInput: true, endpointImageInput: null, supportsTools: modes.includes("chat"),
@@ -44,18 +43,17 @@ export function fixtureLibraryItem(modelId: string, modes: ("chat" | "image" | "
  */
 export function modelsRouteFixture(
   library: ReturnType<typeof fixtureLibraryItem>[],
-  selected: { chat?: string | null; chatFallback?: string | null; image?: string | null; video?: string | null; embedding?: string | null } = {},
+  selected: { chat?: string | null; chatFallback?: string | null; image?: string | null; embedding?: string | null } = {},
 ) {
   const libraryItem = (modelId: string | null | undefined) => (modelId ? library.find((item) => item.modelId === modelId) : undefined);
   return {
     data: {
-      version: 3,
+      version: 4,
       callLimits: { maxConcurrent: 4, backgroundDailyCalls: 20, backgroundMaxEstimatedUsd: null, backgroundDailyEstimatedUsd: null, timeZone: "Asia/Shanghai" },
       defaultMode: "chat",
       thinking: { enabled: true, effort: "high" },
       chat: { model: libraryItem(selected.chat) ? modelRef(selected.chat!) : null, fallback: libraryItem(selected.chatFallback) ? modelRef(selected.chatFallback!) : null },
       image: { model: libraryItem(selected.image) ? modelRef(selected.image!) : null, fallback: null },
-      video: { model: libraryItem(selected.video) ? modelRef(selected.video!) : null, fallback: null },
       embedding: libraryItem(selected.embedding) ? modelRef(selected.embedding!) : null,
       legacyCandidates: [],
       library,
@@ -72,7 +70,7 @@ export function modelsRouteFixture(
 /** Loads official-catalog-shaped offline records into the real model library. */
 export async function configureOfflineModels(
   page: Page,
-  options: { chat?: string; chatFallback?: string; image?: string; video?: string; embedding?: string } = {},
+  options: { chat?: string; chatFallback?: string; image?: string; embedding?: string } = {},
   modes: readonly FixtureMode[] = fixtureModes,
 ) {
   for (const mode of modes) {
@@ -89,7 +87,6 @@ export async function configureOfflineModels(
   if (options.chat !== undefined) settings.chat.model = modelRef(options.chat);
   if (options.chatFallback !== undefined) settings.chat.fallback = modelRef(options.chatFallback);
   if (options.image !== undefined) settings.image.model = modelRef(options.image);
-  if (options.video !== undefined) settings.video.model = modelRef(options.video);
   if (options.embedding !== undefined) settings.embedding = modelRef(options.embedding);
   if (Object.values(options).some(Boolean)) {
     const saved = await browserApi(page, "/api/models", "PUT", settings);

@@ -10,7 +10,7 @@ import { runWorkspaceUpgrade } from "./desktop-workspace-upgrade";
 import { findAvailablePort } from "./next-server";
 import { resolveDataRoot, resolveDesktopPaths } from "./paths";
 import { removeLegacyWebCache, settleDataLocation, webCacheForThisRun, writeNotes } from "./desktop-data-location";
-import { DesktopSettingsStore } from "./settings";
+import { DesktopSettingsStore, systemDesktopLocale, type DesktopLocale } from "./settings";
 import { createChatStorageWorker, DesktopChatStorage } from "./chat-storage";
 import { importLegacyChatStorage } from "./legacy-chat-storage";
 import { probeUpdateLocation } from "./update-location";
@@ -61,8 +61,12 @@ if (!singleInstanceLock) {
   app.quit();
 }
 
+let startupLocale: DesktopLocale = "en-US";
+
 async function bootstrap() {
   await app.whenReady();
+  const systemLanguages = app.getPreferredSystemLanguages();
+  startupLocale = systemDesktopLocale(systemLanguages);
   /*
     Windows groups a taskbar entry and routes a notification by this id, and
     takes the notification's name and icon from the Start menu shortcut the
@@ -104,15 +108,23 @@ async function bootstrap() {
   writeNotes(runtime.logger, location.notes);
   removeLegacyWebCache(app.getPath("userData"), runtime.logger);
 
-  runWorkspaceUpgrade({ desktopPaths: runtime.desktopPaths, logger: runtime.logger });
+  // The data location is settled, but the renderer has not loaded its language yet.
+  runtime.settingsStore = new DesktopSettingsStore(runtime.desktopPaths.settingsFile, systemLanguages);
+  startupLocale = runtime.settingsStore.getLocale();
+  runWorkspaceUpgrade({ desktopPaths: runtime.desktopPaths, logger: runtime.logger, locale: startupLocale });
 
-  runDesktopMigrations({
-    databaseFile: runtime.desktopPaths.databaseFile,
-    migrationsDirectory: runtime.desktopPaths.migrationsDirectory,
-    backupsDirectory: runtime.desktopPaths.backupsDirectory,
-    logger: runtime.logger,
-  });
-  runtime.settingsStore = new DesktopSettingsStore(runtime.desktopPaths.settingsFile);
+  try {
+    runDesktopMigrations({
+      databaseFile: runtime.desktopPaths.databaseFile,
+      migrationsDirectory: runtime.desktopPaths.migrationsDirectory,
+      backupsDirectory: runtime.desktopPaths.backupsDirectory,
+      logger: runtime.logger,
+    });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    const message = startupLocale === "en-US" ? "Could not migrate the workspace database." : "无法迁移工作区数据库。";
+    throw new Error(`${message}\n${runtime.desktopPaths.databaseFile}\n${detail}`, { cause: error });
+  }
   runtime.chatStorage = new DesktopChatStorage(join(dirname(runtime.desktopPaths.settingsFile), "chat-storage.db"), createChatStorageWorker);
   await importLegacyChatStorage({ store: runtime.chatStorage, logFile: runtime.desktopPaths.logFile, logger: runtime.logger, quitting: () => runtime.isQuitting });
   if (runtime.isQuitting) return;
@@ -292,7 +304,13 @@ if (singleInstanceLock) {
     if (runtime.isQuitting) return;
     const message = error instanceof Error ? error.message : String(error);
     runtime.logger?.error("Desktop application failed to start", error);
-    if (!smokeTest) dialog.showErrorBox(`${PRODUCT_NAME} failed to start`, `${message}\n\nSee the desktop log for details.`);
+    if (!smokeTest) {
+      const english = startupLocale === "en-US";
+      dialog.showErrorBox(
+        english ? `${PRODUCT_NAME} failed to start` : `${PRODUCT_NAME} 启动失败`,
+        `${message}\n\n${english ? "See the desktop log for details." : "详情请查看桌面应用日志。"}`,
+      );
+    }
     shutdownDesktop(1);
   });
 }

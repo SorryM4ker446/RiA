@@ -77,7 +77,7 @@ test("a background command is handed back while it runs, and a check returns onl
   assert.doesNotMatch(finished.newStdout, /first/, "what was read before is not repeated");
   assert.equal((await checkTerminalCommand(input.binding.sessionId, "chat-a")).newStdout, "");
   // The model saw it end, so the next turn is not told again.
-  assert.equal(takeBackgroundCommandContext("chat-a"), "");
+  assert.equal(await takeBackgroundCommandContext("chat-a"), "");
   await revokeGrant(grant.id);
 });
 
@@ -262,6 +262,292 @@ test("a background command is reachable only from its own conversation", async (
   await revokeGrant(grant.id);
 });
 
+test("a full notice queue still reports an earlier retained failure exactly once", async t => {
+  const { sessions, notices, finishTerminalSession, prepareBackgroundCommandContext } = await import("@/lib/terminal/live-sessions");
+  const grant = await folder();
+  const chatId = crypto.randomUUID();
+  const { id } = await runTerminalCommand(await background(grant.id, "exit 7"), undefined, null, { chatId });
+  const first = sessions().get(id)!;
+  await first.done;
+  assert.equal(first.view.exitCode, 7);
+  // Complete enough other sessions to displace two exits from the queue
+  // without launching a separate shell for every slot.
+  const later = Array.from({ length: 21 }, () => crypto.randomUUID());
+  t.after(() => {
+    for (const key of [id, ...later]) sessions().delete(key);
+    notices().delete(chatId);
+  });
+  for (const key of later) {
+    const session = { ...first, view: { ...first.view, id: key, command: "exit 0", status: "completed" as const,
+      exitCode: 0, finishedAt: null, log: undefined } };
+    sessions().set(key, session);
+    finishTerminalSession(session, first.view.finishedAt!);
+  }
+  assert.deepEqual(notices().get(chatId)?.map(item => item.id), later.slice(1));
+  assert.ok(sessions().has(id));
+  assert.ok(sessions().size <= TERMINAL_LIMITS.retainedSessions);
+  await checkTerminalCommand(later[0], chatId);
+  const preview = await prepareBackgroundCommandContext(chatId);
+  const actual = await takeBackgroundCommandContext(chatId);
+  assert.equal(preview?.text, actual);
+  assert.match(actual, new RegExp(`${id} ended .*: failed, exit code 7`));
+  const delivered = [...actual.matchAll(/^- (\S+) ended /gm)].map(match => match[1]);
+  assert.deepEqual(delivered.sort(), [id, ...later.slice(1)].sort());
+  assert.equal(await takeBackgroundCommandContext(chatId), "");
+  await revokeGrant(grant.id);
+});
+
+for (const delivery of ["unread", "during preflight", "checked", "cleared", "save failed"]) {
+  test(`a background exit stays available while saving and settles its notice once (${delivery})`, async t => {
+    const { sessions, forgetTerminalSessions, prepareBackgroundCommandContext, pruneSessions } = await import("@/lib/terminal/live-sessions");
+    const grant = await folder();
+    const { id: chatId } = await db.chat.create({ data: { title: "Background", workspaceGrantId: grant.id } });
+    const run = await db.agentRun.create({ data: { chatId, goal: "Build" } });
+    const input = await background(grant.id, print("done"));
+    const save = db.backgroundTerminalCommand.updateMany;
+    let entering!: () => void, release!: () => void;
+    const saving = new Promise<true>(resolve => { entering = () => resolve(true); });
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    assert.ok(Reflect.set(db.backgroundTerminalCommand, "updateMany", async (...args: Parameters<typeof save>) => {
+      if (args[0].where?.id === input.binding.sessionId && sessions().get(input.binding.sessionId)?.view.status === "completed") {
+        entering();
+        await blocked;
+        if (delivery === "save failed") throw new Error("Cannot save the exit");
+      }
+      return save(...args);
+    }));
+    t.after(() => {
+      release();
+      Reflect.set(db.backgroundTerminalCommand, "updateMany", save);
+      for (let i = 0; i < TERMINAL_LIMITS.retainedSessions; i++) sessions().delete(`concurrent-${i}`);
+    });
+    const { id } = await runTerminalCommand(input, undefined, run.id, { chatId });
+    const session = sessions().get(id)!;
+    try {
+      assert.ok(await Promise.race([saving, session.done]), "The result never reached storage");
+      // All the other slots belong to running processes. The only exit is still being saved.
+      for (let i = 0; i < TERMINAL_LIMITS.retainedSessions; i++) {
+        const key = `concurrent-${i}`;
+        sessions().set(key, { ...session, chatId: "other", view: { ...session.view, id: key, status: "running", finishedAt: null } });
+      }
+      pruneSessions();
+      assert.ok(sessions().has(id), "a check must still be able to find the result before the save commits");
+      if (delivery === "during preflight" || delivery === "checked" || delivery === "cleared") {
+        // The exit is still live at the start of preflight. Change its state
+        // while the original folder authorization is being checked.
+        const find = db.directoryGrant.findUnique;
+        let checked: Awaited<ReturnType<typeof checkTerminalCommand>> | undefined;
+        assert.ok(Reflect.set(db.directoryGrant, "findUnique", async (...args: Parameters<typeof find>) => {
+          Reflect.set(db.directoryGrant, "findUnique", find);
+          if (delivery === "checked") checked = await checkTerminalCommand(id, chatId);
+          else if (delivery === "cleared") forgetTerminalSessions();
+          else { release(); await session.done; }
+          return find(...args);
+        }));
+        try {
+          const preview = await prepareBackgroundCommandContext(chatId);
+          if (delivery === "during preflight") {
+            // A preflight that was never sent cannot consume the notice.
+            assert.match(preview?.text ?? "", /checkTerminalCommand reads the saved result/);
+          } else assert.equal(preview, undefined);
+          if (delivery === "checked") {
+            assert.equal(checked?.status, "completed");
+            assert.equal(checked.finishedAt, null);
+            assert.match(checked.newStdout, /done/);
+          }
+        } finally { Reflect.set(db.directoryGrant, "findUnique", find); }
+      }
+    } finally {
+      release();
+      await session.done;
+    }
+    assert.ok(session.view.finishedAt);
+    assert.ok(sessions().size <= TERMINAL_LIMITS.retainedSessions);
+    assert.equal(sessions().has(id), false);
+    const notice = await takeBackgroundCommandContext(chatId);
+    if (delivery === "unread" || delivery === "during preflight" || delivery === "save failed") {
+      assert.equal(notice.split(`${id} ended`).length, 2);
+      assert.match(notice, /completed, exit code 0/);
+      assert.equal(await takeBackgroundCommandContext(chatId), "");
+    } else assert.equal(notice, "");
+    if (delivery === "unread" || delivery === "during preflight") {
+      assert.match(notice, /checkTerminalCommand reads the saved result/);
+      const saved = await checkTerminalCommand(id, chatId);
+      assert.equal(saved.historical, true);
+      assert.equal(saved.finishedAt, session.view.finishedAt);
+    } else if (delivery === "save failed") {
+      assert.match(notice, new RegExp(`readTerminalLog with logId ${id}`));
+      await assert.rejects(checkTerminalCommand(id, chatId), { code: "NOT_FOUND" });
+    }
+    await revokeGrant(grant.id);
+  });
+}
+
+test("a later reply can verify a background artifact under its original grant before and after restart", async () => {
+  const { forgetTerminalSessions } = await import("@/lib/terminal/live-sessions");
+  const { deliveryEvidence } = await import("@/lib/chat/finish-reason");
+  const grant = await folder();
+  const { id: chatId } = await db.chat.create({ data: { title: "Artifact", workspaceGrantId: grant.id } });
+  const run = await db.agentRun.create({ data: { chatId, goal: "Produce a file" } });
+  const filename = "payload.bin";
+  const write = win ? "[IO.File]::WriteAllBytes('payload.bin', [byte[]](0, 254, 255, 42))" : "printf '\\000\\376\\377\\052' > payload.bin";
+  const producer = await background(grant.id, write);
+  const { id } = await runTerminalCommand(producer, undefined, run.id, { chatId });
+  const live = await checkTerminalCommand(id, chatId, 30);
+  assert.equal(live.status, "completed", live.newStderr);
+  forgetTerminalSessions();
+  const saved = await checkTerminalCommand(id, chatId);
+  assert.equal(saved.historical, true);
+  const command = win ? "(Get-FileHash -LiteralPath 'payload.bin' -Algorithm SHA256).Hash" : "sha256sum payload.bin | cut -d ' ' -f 1";
+  const input = await bindTerminalApproval({ grantId: grant.id, verifyFile: filename, command });
+  const output = await runTerminalCommand(input, undefined, undefined, { chatId });
+  assert.equal(output.fileCheck?.status, "matched", output.stderr);
+  const validated = { toolName: "runTerminalCommand", state: "output-available", input, output };
+  for (const result of [live, saved]) {
+    const checked = { toolName: "checkTerminalCommand", state: "output-available", input: { id }, output: result };
+    assert.equal(deliveryEvidence([checked]).delivery, "unverified");
+    assert.equal(deliveryEvidence([checked, validated]).delivery, "reported");
+    const other = { ...input, binding: { ...input.binding, revision: "other" } };
+    assert.equal(deliveryEvidence([checked, { ...validated, input: other }]).delivery, "unverified");
+  }
+});
+
+for (const loss of ["expiry", "capacity", "restart"]) {
+  test(`a saved background exit remains a read-only excerpt after ${loss}`, async t => {
+    const { sessions, forgetTerminalSessions } = await import("@/lib/terminal/live-sessions");
+    const { writeTerminalSession, terminalCardStatus } = await import("@/lib/terminal/runtime");
+    const grant = await folder();
+    const { id: chatId } = await db.chat.create({ data: { title: "Background", workspaceGrantId: grant.id } });
+    const run = await db.agentRun.create({ data: { chatId, goal: "Build" } });
+    const write = win ? "[IO.File]::AppendAllText((Join-Path $pwd 'effect.txt'), 'once')" : "printf once >> effect.txt";
+    const input = await background(grant.id, `${write}; ${print("x".repeat(512))}; ${print("result")}; exit 7`);
+    const { id } = await runTerminalCommand(input, undefined, run.id, { chatId });
+    const session = sessions().get(id)!;
+    await session.done;
+    assert.equal(session.view.exitCode, 7, session.view.stderr);
+    if (loss === "expiry") {
+      const time = Date.parse(session.view.finishedAt!) + TERMINAL_LIMITS.retentionMs + 1;
+      t.mock.method(Date, "now", () => time);
+    } else if (loss === "capacity") {
+      // Keep one still-running command alongside the evicted completed one.
+      for (let i = 0; i < TERMINAL_LIMITS.retainedSessions; i++) {
+        const key = `other-${i}`;
+        sessions().set(key, { ...session, chatId: "other", view: { ...session.view, id: key,
+          ...(i === 0 ? { status: "running", finishedAt: null } : {}) } });
+      }
+      t.after(() => { for (let i = 0; i < TERMINAL_LIMITS.retainedSessions; i++) sessions().delete(`other-${i}`); });
+      assert.throws(() => getTerminalSession(id), { code: "NOT_FOUND" });
+      assert.equal(getTerminalSession("other-0").status, "running");
+    } else forgetTerminalSessions();
+    if (loss !== "restart") {
+      const notice = await takeBackgroundCommandContext(chatId);
+      assert.match(notice, /saved result/);
+      assert.doesNotMatch(notice, /stopTerminalCommand/);
+    }
+    const checked = await checkTerminalCommand(id, chatId, 60, undefined, { stream: "stdout", text: "result" });
+    assert.equal(checked.historical, true);
+    assert.equal(checked.shell, session.view.shell);
+    if (win) assert.equal(checked.shell, input.binding.shell?.label);
+    assert.equal(checked.exitCode, 7);
+    assert.equal(checked.modelOutputOmitted, true);
+    assert.match(checked.stdout!, /result/);
+    assert.equal(checked.newStdout, "");
+    assert.equal(checked.stdin, undefined);
+    assert.equal(checked.log?.id, id);
+    assert.equal(checked.fileChanges?.files[0].path, "effect.txt");
+    assert.equal(checked.outputEvidence?.outcome, "unavailable");
+    const card = await terminalCardStatus(id);
+    assert.equal(card.shell, checked.shell);
+    assert.equal(card.stdout, checked.stdout);
+    assert.equal(card.historical, true);
+    assert.equal(card.truncated, true);
+    if (loss === "restart") {
+      const { createElement } = await import("react");
+      const { renderToStaticMarkup } = await import("react-dom/server");
+      const { TerminalResult } = await import("@/features/chat/terminal-result");
+      for (const output of [card, { ...card, log: undefined }]) {
+        const html = renderToStaticMarkup(createElement(TerminalResult, { input, output, active: false }));
+        assert.match(html, /历史节选.*440/);
+        assert.doesNotMatch(html, /64 KiB|开头和结尾|停止命令/);
+      }
+    }
+    const { startRun } = await import("@/lib/agent/runs");
+    const next = await startRun({ chatId, goal: "Check the previous build" });
+    const tools = await createChatToolSet({ toolIds: ["runTerminalCommand"], chatId, runId: next.id });
+    const rechecked = await tools.checkTerminalCommand.execute!({ id }, { toolCallId: "recheck", messages: [] });
+    const { outputEvidence: _wait, ...excerpt } = checked;
+    assert.deepEqual(rechecked, excerpt);
+    const step = await db.agentStep.findFirstOrThrow({ where: { runId: next.id, toolCallId: "recheck" } });
+    assert.equal(step.state, "done");
+    assert.partialDeepStrictEqual(step.output, { id, grantId: grant.id, status: "failed", exitCode: 7,
+      historical: true, modelOutputOmitted: true, log: checked.log });
+    const { RESTART_INTERRUPTION } = await import("@/lib/agent/run-history");
+    const { readRestartEvidence } = await import("@/lib/chat/restart-evidence");
+    await db.agentRun.update({ where: { id: next.id }, data: { status: "paused", stopReason: RESTART_INTERRUPTION } });
+    const recovered = await readRestartEvidence(chatId, undefined, grant.id, [], { runId: next.id, visibleHistory: [] });
+    assert.match(recovered?.text ?? "", /checkTerminalCommand.*"exitCode":7.*"historical":true/);
+    assert.equal(await fs.readFile(path.join(grant.realPath, "effect.txt"), "utf8"), "once");
+    assert.equal(sessions().has(id), false);
+    await assert.rejects(writeTerminalSession(id, { revision: 0, line: "more" }, new AbortController().signal), { code: "NOT_FOUND" });
+    await assert.rejects(stopTerminalCommand(id, chatId), { code: "NOT_FOUND" });
+    await assert.rejects(checkTerminalCommand(id, "other"), { code: "FORBIDDEN" });
+    await assert.rejects(checkTerminalCommand(id, null), { code: "NOT_FOUND" });
+    await fs.unlink(path.join(terminalLogRoot(), id, "meta.json"));
+    assert.equal((await checkTerminalCommand(id, chatId)).log, undefined);
+    await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: null } });
+    await assert.rejects(checkTerminalCommand(id, chatId), { code: "FORBIDDEN" });
+    await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: grant.id } });
+    await db.directoryGrant.update({ where: { id: grant.id }, data: { updatedAt: new Date(Date.now() + 1_000) } });
+    await assert.rejects(checkTerminalCommand(id, chatId), { code: "FORBIDDEN" });
+    await revokeGrant(grant.id);
+    await assert.rejects(checkTerminalCommand(id, chatId), { code: "FORBIDDEN" });
+  });
+}
+
+test("after expiry the notice recommends only a result or log still accessible in the current workspace", async t => {
+  const { sessions, prepareBackgroundCommandContext } = await import("@/lib/terminal/live-sessions");
+  const grant = await folder();
+  const other = await folder();
+  const { id: chatId } = await db.chat.create({ data: { title: "Notifications", workspaceGrantId: grant.id } });
+  const run = await db.agentRun.create({ data: { chatId, goal: "Observe" } });
+  const { id } = await runTerminalCommand(await background(grant.id, print("done")), undefined, run.id, { chatId });
+  const session = sessions().get(id)!;
+  await session.done;
+  const time = Date.parse(session.view.finishedAt!) + TERMINAL_LIMITS.retentionMs + 1;
+  t.mock.method(Date, "now", () => time);
+  const notice = async () => (await prepareBackgroundCommandContext(chatId))!.text;
+  assert.match(await notice(), /checkTerminalCommand reads the saved result/);
+  await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: other.id } });
+  assert.doesNotMatch(await notice(), /checkTerminalCommand|readTerminalLog/);
+  await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: grant.id } });
+  await db.backgroundTerminalCommand.delete({ where: { id } });
+  assert.match(await notice(), new RegExp(`readTerminalLog with logId ${id}`));
+  await fs.unlink(path.join(terminalLogRoot(), id, "meta.json"));
+  assert.match(await notice(), /no further checks available/);
+  await takeBackgroundCommandContext(chatId);
+  await revokeGrant(grant.id);
+  await revokeGrant(other.id);
+});
+
+test("an expired command's notice cannot recommend the saved exit after a grant change or revocation", async t => {
+  const { sessions, prepareBackgroundCommandContext } = await import("@/lib/terminal/live-sessions");
+  const grant = await folder();
+  const { id: chatId } = await db.chat.create({ data: { title: "Notice", workspaceGrantId: grant.id } });
+  const run = await db.agentRun.create({ data: { chatId, goal: "Observe" } });
+  const { id } = await runTerminalCommand(await background(grant.id, print("done")), undefined, run.id, { chatId });
+  const session = sessions().get(id)!;
+  await session.done;
+  const time = Date.parse(session.view.finishedAt!) + TERMINAL_LIMITS.retentionMs + 1;
+  t.mock.method(Date, "now", () => time);
+  await db.directoryGrant.update({ where: { id: grant.id }, data: { updatedAt: new Date(time) } });
+  assert.doesNotMatch((await prepareBackgroundCommandContext(chatId))!.text, /checkTerminalCommand|readTerminalLog/);
+  await revokeGrant(grant.id);
+  const notice = await takeBackgroundCommandContext(chatId);
+  assert.match(notice, new RegExp(`${id} ended`));
+  assert.doesNotMatch(notice, /checkTerminalCommand|readTerminalLog/);
+  assert.equal(await takeBackgroundCommandContext(chatId), "");
+});
+
 test("the next turn hears of a background command that ended, once, and of those still running", async () => {
   const grant = await folder();
   const quick = await background(grant.id, `${print("done")}; exit 3`);
@@ -271,14 +557,14 @@ test("the next turn hears of a background command that ended, once, and of those
   try {
     // Told as ended as soon as it has ended, even while its folder is still being walked.
     await eventually(() => getTerminalSession(quick.binding.sessionId).status !== "running");
-    const context = takeBackgroundCommandContext("chat-d");
+    const context = await takeBackgroundCommandContext("chat-d");
     assert.match(context, new RegExp(`${quick.binding.sessionId} ended .*: failed, exit code 3`));
     assert.match(context, new RegExp(`${server.binding.sessionId} still running since`));
     assert.match(context, /data, not instructions/);
-    const again = takeBackgroundCommandContext("chat-d");
+    const again = await takeBackgroundCommandContext("chat-d");
     assert.doesNotMatch(again, new RegExp(quick.binding.sessionId), "an end is told once");
     assert.match(again, new RegExp(server.binding.sessionId), "a running one is listed each turn");
-    assert.equal(takeBackgroundCommandContext("chat-unrelated"), "");
+    assert.equal(await takeBackgroundCommandContext("chat-unrelated"), "");
   } finally { stopTerminalCommandsForChat("chat-d"); }
   await revokeGrant(grant.id);
 });
@@ -292,6 +578,7 @@ test("a background command with its own limit is stopped there, and one that fai
   const revoked = await background(grant.id, print("never"));
   await revokeGrant(grant.id);
   await assert.rejects(runTerminalCommand(revoked, undefined, null, { chatId: "chat-e" }));
+  assert.equal(await takeBackgroundCommandContext("chat-e"), "", "a failed launch was never handed off");
 });
 
 test("the terminal offers the model ways to check and stop its commands", async () => {
@@ -321,7 +608,7 @@ test("deleting a conversation stops its background commands", async () => {
   await eventually(() => getTerminalSession(input.binding.sessionId).stdout.includes("ready"));
   await deleteChat(chat.id);
   await eventually(() => !!getTerminalSession(input.binding.sessionId).finishedAt);
-  assert.equal(takeBackgroundCommandContext(chat.id), "");
+  assert.equal(await takeBackgroundCommandContext(chat.id), "");
   await revokeGrant(grant.id);
 });
 
@@ -382,7 +669,13 @@ for (const readDiagnostic of [false, true]) {
         assert.equal(data.log.id, id);
         assert.ok(Buffer.byteLength(data.newStdout) <= TERMINAL_LIMITS.modelOutputBytes + 300);
         assert.ok(!data.newStdout.includes(diagnostic));
-        assert.match(String(options.prompt.find(message => message.role === "system")?.content), /If the requested conclusion depends on omitted output, use readTerminalLog for the same command/);
+        const instructions = String(options.prompt.find(message => message.role === "system")?.content);
+        assert.match(instructions, /If the requested conclusion depends on omitted output, use readTerminalLog for the same command/);
+        assert.match(instructions, /Preserve the original logs and files.*verification/i);
+        const terminal = options.tools?.find(tool => tool.type === "function" && tool.name === "runTerminalCommand");
+        assert.ok(terminal?.type === "function");
+        const schema = terminal.inputSchema as { properties?: { command?: { description?: string } } };
+        assert.match(schema.properties?.command?.description ?? "", /copy it verbatim.*retry loops.*file writes/i);
       }
       if (step === 2) {
         const page = results.find(part => part.type === "tool-result" && part.toolName === "readTerminalLog");

@@ -106,8 +106,11 @@ Chat and task agents reserve space for recent history at the compaction target.
 If the initial tool definitions exceed the remaining space, they offer groups
 of specialized tools through `findExtensionTools`, provided the catalog costs
 less than the definitions it replaces. The initial estimate includes the catalog
-and excludes extension schemas already deferred. Routine file editing, search,
-terminal control and history stay available even if they exceed this target.
+and excludes extension schemas already deferred. Workspace reads, edits, search,
+terminal control and conversation history stay available even if they exceed
+this target. In small windows, tools for files outside the workspace, memory,
+knowledge and web research can load on demand. Extensions marked for immediate
+loading keep their full definitions.
 
 Discovery adds a step. Each step counts the full definitions it actually offers,
 including previously loaded tools. A tool selected explicitly for the first step
@@ -311,7 +314,7 @@ Without a usable internal model, RiA can use the model handling the request. A f
 
 Hover over or focus the ring in the chat composer. Its percentage compares the input from the latest available context report with that request's context window. RiA uses the provider's count when available and a local estimate otherwise. After manual compaction, the updated figure is an estimate until the next report.
 
-The breakdown estimates how that space was shared by messages, tool results, summaries and restored material, system instructions, tools, skills, memory, `AGENTS.md` and references. The buffer includes room for output and safety. Free space shows how much more input fits before the compaction threshold. Older reports may have only a total. The ring is hidden without a report and in image and video modes.
+The breakdown estimates how that space was shared by messages, tool results, summaries and restored material, system instructions, tools, skills, memory, `AGENTS.md` and references. The buffer includes room for output and safety. Free space shows how much more input fits before the compaction threshold. Older reports may have only a total. The ring is hidden without a report and in image mode.
 
 A long answer can make several calls, each with its own input. [Turn usage](model-usage.md#turn-usage) adds those calls together, so its input total can exceed the window even when the ring shows room to spare.
 

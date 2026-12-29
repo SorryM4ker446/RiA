@@ -5,17 +5,18 @@ import { LEGACY_PANEL_VISIBILITY_STORAGE_KEY, PANEL_VISIBILITY_STORAGE_KEY, read
 import type { ChatScopedPreferences } from "@/features/chat/types";
 import { CHAT_PREFS_STORAGE_PREFIX } from "@/features/chat/types";
 import { settingsRequest } from "@/features/settings/api-client";
-import { providerIds, type ModelLibraryItem, type ModelPreferences, type ModelRef } from "@/lib/models/preferences-schema";
+import { activeModelMode, providerIds, type ModelLibraryItem, type ModelPreferences, type ModelRef } from "@/lib/models/preferences-schema";
 
-export async function loadAccountChatDefaults(): Promise<{ preferences: ChatScopedPreferences; library: ModelLibraryItem[] }> {
-  const { data } = await settingsRequest<{ data: ModelPreferences }>("/api/models");
+export async function loadAccountChatDefaults() {
+  const { data, reviewInheritedQueue } = await settingsRequest<{ data: ModelPreferences; reviewInheritedQueue?: boolean }>("/api/models");
   return {
-    preferences: { modelMode: data.defaultMode, selectedChatModel: data.chat.model, selectedImageModel: data.image.model, selectedVideoModel: data.video.model },
+    reviewInheritedQueue: reviewInheritedQueue === true,
+    preferences: { modelMode: data.defaultMode, selectedChatModel: data.chat.model, selectedImageModel: data.image.model },
     library: data.library,
   };
 }
 export function staleChatModelWarning(preferences: Partial<ChatScopedPreferences> | null, library: ModelLibraryItem[]) {
-  const selections = [["chat", preferences?.selectedChatModel], ["image", preferences?.selectedImageModel], ["video", preferences?.selectedVideoModel]] as const;
+  const selections = [["chat", preferences?.selectedChatModel], ["image", preferences?.selectedImageModel]] as const;
   if (selections.some(([mode, saved]) => saved && !library.some(item => item.providerId === saved.providerId && item.modelId === saved.modelId && item.modes.includes(mode)))) {
     return t("chatPrefs.staleModelWarning");
   }
@@ -27,12 +28,11 @@ export function resolveChatPreferences(stored: Partial<ChatScopedPreferences> | 
     modelMode: stored?.modelMode ?? defaults.modelMode,
     selectedChatModel: stored?.selectedChatModel ?? defaults.selectedChatModel,
     selectedImageModel: stored?.selectedImageModel ?? defaults.selectedImageModel,
-    selectedVideoModel: stored?.selectedVideoModel ?? defaults.selectedVideoModel,
   };
 }
 
 export function getDefaultChatPreferences(): ChatScopedPreferences {
-  return { modelMode: "chat", selectedChatModel: null, selectedImageModel: null, selectedVideoModel: null };
+  return { modelMode: "chat", selectedChatModel: null, selectedImageModel: null };
 }
 
 export function getChatPrefsStorageKey(chatId: string): string { return `${storagePrefix()}${CHAT_PREFS_STORAGE_PREFIX}${chatId}`; }
@@ -62,13 +62,16 @@ export function parseModelRefValue(value: string): ModelRef | null {
   return match;
 }
 
-export function readChatPreferences(chatId: string): ChatScopedPreferences | null {
+export function readChatPreferences(chatId: string, inherited: { modelMode: ModelMode; reviewQueue: boolean } = { modelMode: "chat", reviewQueue: false }): (ChatScopedPreferences & { queueNeedsReview?: true }) | null {
   try {
     const raw = window.localStorage.getItem(getChatPrefsStorageKey(chatId));
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<ChatScopedPreferences>;
-    const modelMode: ModelMode = parsed.modelMode === "chat" || parsed.modelMode === "image" || parsed.modelMode === "video" ? parsed.modelMode : "chat";
-    return { modelMode, selectedChatModel: readStoredModelRef(parsed.selectedChatModel), selectedImageModel: readStoredModelRef(parsed.selectedImageModel), selectedVideoModel: readStoredModelRef(parsed.selectedVideoModel) };
+    const parsed = JSON.parse(raw) as Partial<Omit<ChatScopedPreferences, "modelMode">> & { modelMode?: unknown };
+    // A saved model alone says nothing about which mode paused the queue.
+    const mode = parsed.modelMode === "chat" || parsed.modelMode === "image" || parsed.modelMode === "video" ? parsed.modelMode : undefined;
+    const modelMode = mode ? activeModelMode(mode) : inherited.modelMode;
+    const reviewQueue = mode ? mode === "video" : inherited.reviewQueue;
+    return { modelMode, ...(reviewQueue && { queueNeedsReview: true as const }), selectedChatModel: readStoredModelRef(parsed.selectedChatModel), selectedImageModel: readStoredModelRef(parsed.selectedImageModel) };
   } catch { return null; }
 }
 

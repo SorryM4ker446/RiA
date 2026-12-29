@@ -2,6 +2,9 @@ import { expect, test, type Page } from "@playwright/test";
 import { browserApi, browserData } from "../helpers/browser-api";
 import { startDesktopWindow } from "../helpers/desktop-window";
 import { configureOfflineModels } from "../helpers/model-fixture";
+import { join } from "node:path";
+import { reportAnalysisTasks, seedBackgroundReports } from "../fixtures/report-lookups";
+import { decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
 
 type Session = Awaited<ReturnType<typeof startDesktopWindow>>;
 const parentOnly = "请按华南分部的口径核对，只采用已确认的报销期限。";
@@ -16,6 +19,79 @@ function requests(server: Session["server"], system: string) {
 async function waitForParent(server: Session["server"], id: string) {
   await expect.poll(() => server.readRows("SELECT id FROM agent_runs WHERE chatId=? AND status='running'", id)).toEqual([]);
 }
+
+test("desktop preserves an ordered answer from separate report checks across reload @desktop", async () => {
+  const session = await startDesktopWindow();
+  const { page, server } = session;
+  try {
+    await expect(page.locator(".desktop-startup")).toHaveCount(0);
+    await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
+    const { id } = (await browserApi(page, "/api/conversations", "POST", { title: "舞台记录" })).body.data;
+    await page.goto(server.origin + "/chat?conversationId=" + id);
+    const draft = page.locator("textarea[data-chat-draft]");
+    await expect(draft).toBeVisible();
+    const { reports, index, question } = reportAnalysisTasks.find(task => task.scenario === "report-ordered-pair")!.build();
+    const report = seedBackgroundReports(join(server.root, "app.db"), id, reports)[index];
+    await draft.fill(`OFFLINE_REPORT_PAIR ${report} ${question}`);
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    const answer = page.locator('[data-message-role="assistant"]');
+    await expect(answer).toContainText("C-482/C-731");
+    await waitForParent(server, id);
+    const checks = server.providerCalls.filter(call => call.stream && JSON.stringify(call.messages).includes("OFFLINE_REPORT_PAIR"));
+    const guidance = checks.map(call => JSON.stringify(call.messages.filter(message => message.role === "user")));
+    expect(guidance).toHaveLength(3);
+    expect(guidance[1]).not.toContain("different nth");
+    expect(guidance[2]).toMatch(/different nth.*component alone cannot verify a combined answer/);
+    await page.reload();
+    await expect(answer).toContainText("C-482/C-731");
+    const rows = server.readRows("SELECT content FROM messages WHERE chatId=? AND role='assistant'", id);
+    expect(rows).toHaveLength(1);
+    const reply = decodePersistedAssistantToolMessage(String(rows[0].content));
+    expect(reply?.completion?.delivery).toBe("reported");
+    expect(reply?.text).toBe("C-482/C-731");
+    expect(reply?.tools.map(item => item.output)).toMatchObject(["C-482", "C-731"].map(answer =>
+      ({ id: report, answer, verification: { matches: true } })));
+  } finally { await session.close(); }
+});
+
+for (const retry of [false, true]) test(retry
+  ? "desktop retains a rejected scan and reports the corrected result after reload @desktop"
+  : "desktop reports an existing result after reload while the proposed write stays unexecuted @desktop", async () => {
+  const session = await startDesktopWindow();
+  const { page, server } = session;
+  try {
+    await expect(page.locator(".desktop-startup")).toHaveCount(0);
+    await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
+    const { id } = (await browserApi(page, "/api/conversations", "POST", { title: "赛事报告" })).body.data;
+    const { reports, index } = reportAnalysisTasks.find(task => task.scenario === "report-finishers")!.build();
+    await page.goto(server.origin + "/chat?conversationId=" + id);
+    const draft = page.locator("textarea[data-chat-draft]");
+    await expect(draft).toBeVisible();
+    const report = seedBackgroundReports(join(server.root, "app.db"), id, reports, { delivered: true })[index];
+    await draft.fill(`OFFLINE_HELD_REPORT ${report} ${retry ? "OFFLINE_CORRECT_EXTRACT " : ""}只核对已保存的报告，不执行提议的修改。`);
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    const answer = page.locator('[data-message-role="assistant"]');
+    await expect(answer).toContainText("已完赛人数 4");
+    await waitForParent(server, id);
+    const calls = server.providerCalls.filter(call => call.stream && JSON.stringify(call.messages).includes("OFFLINE_HELD_REPORT"));
+    expect(JSON.stringify(calls[1].messages)).toMatch(/requested unit, range, filters and exceptions.*delimiters for exact fields/);
+    await page.reload();
+    await expect(answer).toContainText("已完赛人数 4");
+    const rows = server.readRows("SELECT content FROM messages WHERE chatId=? AND role='assistant'", id);
+    expect(rows).toHaveLength(1);
+    const reply = decodePersistedAssistantToolMessage(String(rows[0].content));
+    expect(reply?.completion?.delivery).toBe("reported");
+    expect(reply?.tools.map(item => item.toolName)).toEqual(retry
+      ? ["checkSubagents", "analyzeReport", "analyzeReport"] : ["checkSubagents", "analyzeReport"]);
+    if (retry) {
+      expect(calls).toHaveLength(4);
+      expect(JSON.stringify(calls[2].messages)).toContain("retryExtract");
+      expect(reply?.tools[1].state).toBe("output-error");
+      expect(JSON.parse(reply!.tools[1].errorText!).error.details.reason).toBe("invalid-report-extract");
+    }
+    expect(reply?.tools.at(-1)?.output).toMatchObject({ id: report, answer: "4", notRunCount: 1 });
+  } finally { await session.close(); }
+});
 
 async function delegate(session: Session, mode: "fresh" | "summary" | "fork", scenario?: "empty" | "stop" | "pending") {
   const { page, server } = session;

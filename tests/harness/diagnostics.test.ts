@@ -3,8 +3,10 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
+import type { JSONReport, JSONReportSpec, JSONReportSuite } from "@playwright/test/reporter";
 import JSZip from "jszip";
 import playwrightConfig from "../../playwright.config.ts";
+import { EVAL_PLAN } from "../helpers/eval-records";
 import { createTempDirectory } from "../helpers/temp-directory";
 
 test("browser suites that own their servers build once without starting a shared service", () => {
@@ -58,14 +60,104 @@ test("browser suites that own their servers build once without starting a shared
   } finally { remove(); }
 });
 
-test("listing real model scenarios never requests a key or launches a service", () => {
-  const listed = spawnSync(process.execPath, ["scripts/on-demand.mjs", "real", "--list", "--reporter=list"], {
-    encoding: "utf8", windowsHide: true,
-    env: { ...process.env, RIA_REAL_PROVIDER: "", RIA_REAL_MODEL: "", RIA_REAL_API_KEY: "" },
-  });
-  assert.equal(listed.status, 0, listed.stderr);
-  assert.match(listed.stdout, /@real/);
-  assert.doesNotMatch(listed.stdout, /Real-model scenarios with|Creating an optimized production build/);
+test("real model recovery rejects missing arguments and a reused output before requesting credentials", () => {
+  const { root, remove } = createTempDirectory("ria-eval-resume-");
+  try {
+    const history = join(root, "prior.jsonl");
+    writeFileSync(history, "previous run");
+    const run = (...args: string[]) => spawnSync(process.execPath, [
+      "scripts/on-demand.mjs", "real", "--provider", "openrouter", "--model", "fixture", ...args,
+    ], {
+      encoding: "utf8", windowsHide: true,
+      env: { ...process.env, RIA_REAL_API_KEY: "", RIA_EVAL_OUT: history, RIA_EVAL_RESUME_FROM: "" },
+    });
+    for (const args of [["--resume-from"], ["--resume-from="], ["--resume-from", "--workers=1"], ["--max-usd"]]) {
+      const result = run(...args);
+      assert.equal(result.status, 2);
+      assert.match(result.stderr, /requires a value/);
+    }
+    const reused = run("--resume-from", history);
+    assert.equal(reused.status, 2);
+    assert.match(reused.stderr, /new RIA_EVAL_OUT/);
+    assert.equal(readFileSync(history, "utf8"), "previous run");
+  } finally { remove(); }
+});
+
+test("real model listings expose all evaluation groups by tag without a key or service", () => {
+  function specs(suite: JSONReportSuite): JSONReportSpec[] {
+    return [...suite.specs, ...(suite.suites ?? []).flatMap(specs)];
+  }
+  function list(tag?: string) {
+    const extra = tag ? ["-g", tag] : [];
+    const listed = spawnSync(process.execPath, ["scripts/on-demand.mjs", "real", "--list", "--reporter=json", ...extra], {
+      encoding: "utf8", windowsHide: true,
+      env: { ...process.env, RIA_REAL_PROVIDER: "", RIA_REAL_MODEL: "", RIA_REAL_API_KEY: "", RIA_EVAL_REPEATS: "1" },
+    });
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.match(listed.stdout, /@real/);
+    assert.doesNotMatch(listed.stdout, /Real-model scenarios with|Creating an optimized production build/);
+    const report: JSONReport = JSON.parse(listed.stdout);
+    const selected = report.suites.flatMap(specs);
+    if (!tag) {
+      const ids = selected.filter(spec => spec.title.includes("@eval")).flatMap(spec => spec.tests.flatMap(entry => {
+        const plan = entry.annotations.filter(a => a.type === EVAL_PLAN);
+        assert.equal(plan.length, 1, spec.title);
+        const { repeats, scenarios } = JSON.parse(plan[0].description!);
+        assert.equal(repeats, 1, spec.title);
+        assert.ok(Array.isArray(scenarios) && scenarios.length && scenarios.every(id => typeof id === "string" && id.trim()), spec.title);
+        return scenarios;
+      }));
+      assert.equal(ids.length, 118);
+      assert.equal(new Set(ids).size, ids.length, "a scenario may only appear in one test");
+    }
+    return selected.map(spec => spec.title);
+  }
+  const evaluations = list().filter(line => line.includes("@eval"));
+  assert.equal(evaluations.length, 94);
+  assert.equal(new Set(evaluations).size, evaluations.length);
+  assert.equal(evaluations.filter(line => line.includes("@baseline")).length, 12);
+  for (const line of evaluations) {
+    const tags = line.split(" ").filter(word => word.startsWith("@"));
+    assert.ok(tags.includes("@real"), line);
+    assert.ok(tags.some(tag => !["@real", "@eval", "@baseline", "@practical"].includes(tag)), line);
+    assert.equal(new Set(tags).size, tags.length, line);
+  }
+  assert.deepEqual(evaluations.filter(line => line.includes("@workflow")), evaluations.filter(line => line.includes("workflow: ")));
+
+  const comparisons = evaluations.filter(line => /@subagent-context|@handoff-transfer/.test(line));
+  assert.equal(comparisons.length, 15);
+  assert.deepEqual(list("@context-modes"), comparisons);
+  const modes = ["fresh", "summary", "fork"];
+  for (const [group, tasks] of [
+    ["subagent-context", ["review", "revision", "lookup"]],
+    ["handoff-transfer", ["catalog", "comparison"]],
+  ] as const) {
+    const cases = comparisons.filter(line => line.includes("@" + group));
+    assert.equal(cases.length, tasks.length * modes.length);
+    for (const task of tasks) for (const mode of modes) {
+      const matches = cases.filter(line => line.includes("@task-" + task) && line.includes("@mode-" + mode));
+      assert.equal(matches.length, 1, `${group} ${task} ${mode}`);
+      assert.ok(matches[0].includes(`${group}-${task}-${mode} `));
+      assert.ok(matches[0].includes("@delegation"));
+      assert.doesNotMatch(matches[0], /@baseline|@practical/);
+    }
+  }
+  const review = list("(?=.*@task-review)(?=.*@mode-fork)");
+  assert.equal(review.length, 1);
+  assert.match(review[0], /subagent-context-review-fork /);
+
+  const practical = evaluations.filter(line => line.includes("@practical"));
+  assert.equal(practical.length, 33);
+  assert.deepEqual(list("@practical"), practical);
+  assert.ok(practical.every(line => !line.includes("@baseline")));
+  for (const [tag, count] of Object.entries({
+    "@terminal-operations": 14, "@workspace-tasks": 8, "@report-analysis": 14, "@build-diagnostics": 4,
+    "@project-verification": 2, "@edit-conflict": 2, "@document-revision": 1, "@toolchain": 1, "@handoff-verification": 2,
+  })) assert.equal(practical.filter(line => line.includes(tag)).length, count, tag);
+  assert.equal(practical.filter(line => line.includes("@delegation") && line.includes("@terminal-evidence")).length, 1);
+  const combined = list("@terminal-operations|@workspace-tasks");
+  assert.equal(combined.length, 19, "the three repairs belong to both groups and must run only once");
+  assert.deepEqual(combined, practical.filter(line => line.includes("@terminal-operations") || line.includes("@workspace-tasks")));
 });
 
 test("a first browser failure preserves a trace, screenshot and reports without retrying", { timeout: 45_000 }, async () => {

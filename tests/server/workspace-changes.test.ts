@@ -124,9 +124,10 @@ test("batch edits support separate contextual and formatting requests under one 
   for (const name of ["a.ts", "b.ts"]) await writeFile(ws.file(name), before);
   const expectedHash = contentHash(Buffer.from(before));
   const request = await bindBatchEdit({ grantId: ws.grant.id, changes: [
-    { path: "a.ts", expectedHash, format: "typescript" },
-    { path: "b.ts", expectedHash, edits: [{ oldText: "1", contextBefore: "n=", newText: "3" }] },
+    { path: "./a.ts", expectedHash, format: "typescript" },
+    { path: ".\\b.ts", expectedHash, edits: [{ oldText: "1", contextBefore: "n=", newText: "3" }] },
   ] });
+  assert.deepEqual(request.binding.files.map(file => file.path), ["a.ts", "b.ts"]);
   assert.equal((await applyBatchEdit(request, ws)).status, "done");
   assert.equal(await readFile(ws.file("a.ts"), "utf8"), "const n = 1;\n");
   assert.equal(await readFile(ws.file("b.ts"), "utf8"), "const n=3;\n");
@@ -310,8 +311,9 @@ test("managed file operations check collisions and keep bytes for undo and redo"
   await writeFile(ws.file("original.bin"), Buffer.from([0, 42, 255]));
   await writeFile(ws.file("taken.bin"), "existing");
   await assert.rejects(make("copy", "original.bin", "taken.bin"), { code: "CONFLICT" });
+  await assert.rejects(make("copy", "./original.bin", ".\\taken.bin"), { code: "CONFLICT" });
   assert.equal((await applyOrganize(await make("mkdir", "整理"), ws)).status, "done");
-  assert.equal((await applyOrganize(organizeInput.parse(await make("copy", "original.bin", "copy.bin")), ws)).status, "done");
+  assert.equal((await applyOrganize(organizeInput.parse(await make("copy", "./original.bin", ".\\copy.bin")), ws)).status, "done");
   assert.deepEqual(await readFile(ws.file("copy.bin")), Buffer.from([0, 42, 255]));
   assert.equal((await applyOrganize(await make("rename", "copy.bin", "renamed.bin"), ws)).status, "done");
   assert.equal((await applyOrganize(await make("move", "renamed.bin", "整理/moved.bin"), ws)).status, "done");
@@ -1070,6 +1072,12 @@ test("a directory move and explicit replacement are approved together, tracked a
   assert.equal(bound.binding.entries.at(-1)?.replaces?.bytes, 8);
   const result = await applyOrganize(organizeInput.parse(JSON.parse(JSON.stringify(bound))), ws);
   assert.equal(result.status, "done", JSON.stringify(result.items));
+  assert.deepEqual(result.fileChanges.files.find(file => file.path === "dst/sub/data.bin")?.after,
+    { bytes: 3, hash: contentHash(Buffer.from([0, 42, 255])) });
+  assert.deepEqual(result.fileChanges.files.find(file => file.path === "target.txt")?.after,
+    { bytes: 3, hash: contentHash(Buffer.from("new")) });
+  assert.equal(result.fileChanges.files.find(file => file.path === "src/sub/data.bin")?.after, null);
+  assert.doesNotMatch(JSON.stringify(result.fileChanges), /[a-f0-9]{64}/);
   assert.deepEqual(await readFile(ws.file("dst/sub/data.bin")), Buffer.from([0, 42, 255]));
   await assert.rejects(readFile(ws.file("src")), { code: "ENOENT" });
   assert.equal(await readFile(ws.file("target.txt"), "utf8"), "new");

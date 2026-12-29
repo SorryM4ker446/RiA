@@ -1509,6 +1509,14 @@ test("a legacy restore that repeats AGENTS.md is rebuilt without losing other fi
     const draft = await restoreReferencedFiles({ files, workspaceId: grant.id, request: "Check AGENTS.md and contract.txt.", inputTokens: 32_000, projectInstructions: source });
     assert.doesNotMatch(draft, /CURRENT-AGENTS-BODY/);
     assert.match(draft, /OTHER-RESTORED-BODY/);
+    for (const name of ["./contract.txt", ".\\contract.txt", "./.\\contract.txt"]) {
+      const text = await restoreReferencedFiles({ files, workspaceId: grant.id, request: "Check ./AGENTS.md and " + name, inputTokens: 32_000, projectInstructions: source });
+      assert.match(text, /OTHER-RESTORED-BODY/);
+      assert.doesNotMatch(text, /CURRENT-AGENTS-BODY/);
+    }
+    for (const name of ["../contract.txt", "other/./contract.txt", "C:\\.\\contract.txt", ".//contract.txt"]) {
+      assert.equal(await restoreReferencedFiles({ files, workspaceId: grant.id, request: "Check " + name, inputTokens: 32_000 }), "");
+    }
 
     const chat = await db.chat.create({ data: { title: "Restore with AGENTS.md", workspaceGrantId: grant.id, ephemeral: true } });
     const boundary = await db.message.create({ data: { chatId: chat.id, role: "assistant", content: "Earlier work completed.", createdAt: new Date(1000) } });

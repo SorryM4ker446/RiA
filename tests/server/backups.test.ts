@@ -8,7 +8,7 @@ import { join, dirname } from "node:path";
 import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
-import { testPng } from "../helpers/model-provider";
+import { testPng, testVideo } from "../helpers/model-provider";
 const cleanup = createTestDatabase();
 const { db } = await import("@/db");
 
@@ -21,7 +21,7 @@ const { defaultModelPreferences } = await import("@/lib/models/preferences-schem
 const { exclusiveDataOperation, protectDataOperation } = await import("@/lib/server/data-operations");
 const { indexDocument } = await import("@/lib/documents/store");
 const { saveChatMessage } = await import("@/lib/chat/store");
-const { encodeMediaMessage } = await import("@/lib/media/message-codec");
+const { decodeMediaMessage, encodeMediaMessage } = await import("@/lib/media/message-codec");
 const { encodePersistedUserMessage, decodePersistedUserMessage } = await import("@/lib/ai/ui-message");
 import { textPdf, wordDocument } from "../helpers/document-fixtures";
 const routes = { root: await import("@/app/api/backups/route"), item: await import("@/app/api/backups/[id]/route"), begin: await import("@/app/api/backups/import/route"), upload: await import("@/app/api/backups/import/[id]/route") };
@@ -202,6 +202,101 @@ test("backup preview reports models that restore would add or remove",async()=>{
   assert.equal((await getModelPreferences()).chat.model,null);
 });
 
+test("an inherited queue pause survives preference writes but stays with the installation that owned the queue", async () => {
+  const models = await import("@/app/api/models/route");
+  const read = () => models.GET(req("/api/models")).then(response => payload(response));
+  const legacy = { ...defaultModelPreferences(), version: 3, defaultMode: "video", video: { model: null, fallback: null } };
+  await db.workspacePreference.create({ data: { id: "local", settings: legacy } });
+  const first = await read();
+  assert.equal(first.data.defaultMode, "chat");
+  assert.equal(first.reviewInheritedQueue, true);
+  assert.ok(!("reviewInheritedQueue" in first.data));
+  await payload(await models.PUT(req("/api/models", "PUT", { ...first.data, backupMaxCount: 7 })));
+  assert.equal((await read()).reviewInheritedQueue, true);
+  const backup = await exclusiveDataOperation(() => archive.createAccountBackup(false));
+  await exclusiveDataOperation(() => restoreAccountBackup(backup.id));
+  assert.ok(!(await read()).reviewInheritedQueue);
+  assert.equal((await getModelPreferences()).backupMaxCount, 7);
+  assert.equal(await db.modelRequest.count(), 0);
+});
+
+test("older video archives and their next backup preserve playback bytes, inputs, selections and historical costs", async () => {
+  const video = { providerId: "openrouter", modelId: "shared" } as const;
+  const text = { providerId: "deepseek", modelId: "shared" } as const;
+  const selections = { modelMode: "chat", selectedChatModel: text, selectedImageModel: null };
+  const oldSelections = { ...selections, modelMode: "video", selectedVideoModel: video };
+  const chat = await db.chat.create({ data: { title: "Saved video", modelPreferences: oldSelections } });
+  const reference = await storage.createMediaAsset({ bytes: testPng, mediaType: "image/png", kind: "attachment" });
+  const recipe = { version: 1 as const, type: "video" as const, modelId: video.modelId, prompt: "Saved scene",
+    inputImages: [{ assetId: reference.id, mediaType: "image/png" as const }], aspectRatio: "9:16" as const, duration: 5, fps: 24 };
+  const saved = await storage.createMediaAsset({ bytes: testVideo, mediaType: "video/mp4", kind: "generated-video",
+    modelId: video.modelId, sourceChatId: chat.id, generation: recipe });
+  await saveChatMessage({ chatId: chat.id, role: "assistant", content: encodeMediaMessage({
+    type: "video-result", modelId: video.modelId, assetId: saved.id, text: recipe.prompt,
+  }) });
+  const usage = { mode: "video", modelId: video.modelId, source: "media", durationMs: 120 };
+  await db.modelRequest.createMany({ data: [
+    { ...usage, requestId: "paid", status: "success", costUsd: 2.5, costSource: "provider" },
+    { ...usage, requestId: "waiting", status: "pending", costSource: "unknown" },
+  ] });
+
+  const backup = await exclusiveDataOperation(() => archive.createAccountBackup(false));
+  const path = await files.backupFile(backup.id), raw = await readFile(path), length = raw.readUInt32BE(8);
+  const manifest = readManifest(raw, length);
+  assert.deepEqual(manifest.chats[0].modelPreferences, selections, "new exports normalize even unopened conversations");
+  assert.deepEqual((await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).modelPreferences, oldSelections);
+  // Rebuild the earlier manifest around the original media blocks.
+  const entry = { description: "", supportsImageInput: false, supportsTools: false, contextLength: null,
+    pricing: {}, addedAt: manifest.createdAt, lastSeenAt: manifest.createdAt };
+  manifest.preferences = { ...manifest.preferences, version: 3, defaultMode: "video",
+    video: { model: video, fallback: null }, chat: { model: text, fallback: null },
+    library: [{ ...entry, ...video, name: "Generator", modes: ["video"] }, { ...entry, ...text, name: "Text", modes: ["chat"] }] };
+  manifest.chats[0].modelPreferences = oldSelections;
+  const json = Buffer.from(JSON.stringify(manifest)), header = Buffer.from(raw.subarray(0, 44));
+  header.writeUInt32BE(json.length, 8);
+  createHash("sha256").update(json).digest().copy(header, 12);
+  const original = Buffer.concat([header, json, raw.subarray(44 + length)]);
+  await writeFile(path, original);
+  const preview = await archive.inspectAccountBackup(backup.id);
+  assert.deepEqual(preview.models, { removed: [], restored: [{ ...text, name: "Text" }] });
+  assert.equal(preview.counts.usage, 2);
+  assert.equal(preview.counts.assets, 2);
+
+  let previous = saved.id;
+  for (const version of [3, 4]) {
+    const source = version === 3 ? backup : await exclusiveDataOperation(() => archive.createAccountBackup(false));
+    const bytes = await readFile(await files.backupFile(source.id));
+    assert.equal(readManifest(bytes, bytes.readUInt32BE(8)).preferences.version, version);
+    await exclusiveDataOperation(() => restoreAccountBackup(source.id));
+    const preferences = await getModelPreferences();
+    assert.equal(preferences.version, 4);
+    assert.equal(preferences.defaultMode, "chat");
+    assert.deepEqual(preferences.chat.model, text);
+    assert.deepEqual(preferences.library.map(({ name }) => name), ["Text"]);
+    const restored = await db.chat.findFirstOrThrow({ include: { messages: true } });
+    assert.deepEqual(restored.modelPreferences, selections);
+    const message = restored.messages[0];
+    const result = decodeMediaMessage(message.content);
+    assert.equal(result?.type, "video-result");
+    assert.ok(result.assetId && result.assetId !== previous);
+    previous = result.assetId;
+    const output = await db.mediaAsset.findUniqueOrThrow({ where: { id: previous }, include: { inputs: true, references: true } });
+    assert.equal(output.sourceChatId, restored.id);
+    assert.deepEqual(output.references, [{ messageId: message.id, assetId: output.id }]);
+    assert.deepEqual(await storage.readMediaAsset(output), testVideo);
+    const input = await storage.getMediaAsset(output.inputs[0].inputAssetId);
+    assert.notEqual(input.id, reference.id);
+    assert.deepEqual(await storage.readMediaAsset(input), testPng);
+    assert.deepEqual(output.generation, { ...recipe, inputImages: [{ assetId: input.id, mediaType: "image/png" }] });
+    assert.deepEqual(await db.modelRequest.findMany({ orderBy: { requestId: "asc" },
+      select: { mode: true, status: true, costUsd: true, costSource: true, errorCode: true } }), [
+      { mode: "video", status: "success", costUsd: 2.5, costSource: "provider", errorCode: null },
+      { mode: "video", status: "interrupted", costUsd: null, costSource: "unknown", errorCode: "PROCESS_INTERRUPTED" },
+    ]);
+  }
+  assert.deepEqual(await readFile(path), original, "the original archive is unchanged");
+});
+
 test("archives written before model references were provider-qualified still import",async()=>{
   const current=defaultModelPreferences();
   current.library=[{providerId:"openrouter",modelId:"anthropic/claude-opus-4.6",name:"Claude",description:"",modes:["chat","embedding"],supportsImageInput:false,endpointImageInput:null,supportsTools:true,contextLength:null,pricing:{},addedAt:new Date().toISOString(),lastSeenAt:new Date().toISOString()}];
@@ -210,14 +305,14 @@ test("archives written before model references were provider-qualified still imp
   const backup=await exclusiveDataOperation(()=>archive.createAccountBackup(false));
   const path=await files.backupFile(backup.id),raw=await readFile(path);
   const length=raw.readUInt32BE(8),manifest=readManifest(raw,length);
-  const current3=manifest.preferences;
+  const currentPreferences=manifest.preferences;
   // Version 2: the library era. Bare ids, a separate `embeddingModelId`, and
   // rates keyed by model id alone.
-  const version2={version:2,defaultMode:current3.defaultMode,
+  const version2={version:2,defaultMode:currentPreferences.defaultMode,
     chat:{modelId:"anthropic/claude-opus-4.6",fallbackId:null},image:{modelId:null,fallbackId:null},video:{modelId:null,fallbackId:null},
-    embeddingModelId:"anthropic/claude-opus-4.6",legacyCandidates:current3.legacyCandidates,library:current3.library,
+    embeddingModelId:"anthropic/claude-opus-4.6",legacyCandidates:currentPreferences.legacyCandidates,library:currentPreferences.library,
     rates:{"anthropic/claude-opus-4.6":{inputPerMillion:3,outputPerMillion:15,perRequest:null}},
-    backupRetentionDays:current3.backupRetentionDays,backupMaxCount:current3.backupMaxCount};
+    backupRetentionDays:currentPreferences.backupRetentionDays,backupMaxCount:currentPreferences.backupMaxCount};
   // Version 1: before the library existed at all. Ids become migration
   // candidates rather than active selections.
   const version1={version:1,defaultMode:"chat",
@@ -233,7 +328,7 @@ test("archives written before model references were provider-qualified still imp
     const json=Buffer.from(JSON.stringify(next)),header=Buffer.from(raw.subarray(0,44));
     header.writeUInt32BE(json.length,8);createHash("sha256").update(json).digest().copy(header,12);
     await writeFile(path,Buffer.concat([header,json,raw.subarray(44+length)]));
-    // An archive of any of the three eras is readable, and the diff is keyed
+    // An archive of any supported era is readable, and the diff is keyed
     // by provider and model rather than by model id alone.
     assert.deepEqual((await archive.inspectAccountBackup(fresh.id)).models.removed,[]);
     assert.equal((await exclusiveDataOperation(()=>restoreAccountBackup(fresh.id))).restored,true);
@@ -364,6 +459,30 @@ test("corrupt, incomplete and unconfirmed backups never replace live data",async
   const {data}=await payload(await routes.begin.POST(req("/api/backups/import","POST",{bytes:100})),201);
   assert.equal((await routes.upload.POST(req(`/api/backups/import/${data.id}`,"POST"),context(data.id))).status,409);
   await payload(await routes.upload.DELETE(req(`/api/backups/import/${data.id}`,"DELETE"),context(data.id)));
+});
+
+test("a backup links unopened historical video URLs to their own library assets, including the safety backup", async () => {
+  const video = await storage.createMediaAsset({ bytes: testVideo, mediaType: "video/mp4", kind: "generated-video" });
+  const content = encodeMediaMessage({ type: "video-result", videoUrl: `/api/media/${video.id}`, modelId: "old", text: "Scene" });
+  const chat = await db.chat.create({ data: { title: "Historical", messages: { create: [
+    { role: "assistant", content }, { role: "assistant", content },
+  ] } }, include: { messages: true } });
+  await db.messageMedia.create({ data: { assetId: video.id, messageId: chat.messages[0].id } });
+  const backup = await exclusiveDataOperation(() => archive.createAccountBackup(false));
+  assert.equal(await db.message.count({ where: { content } }), 2, "export leaves the original messages intact");
+  assert.equal(await db.messageMedia.count(), 1);
+  await exclusiveDataOperation(() => restoreAccountBackup(backup.id));
+  const restored = await db.mediaAsset.findFirstOrThrow({ include: { references: true } });
+  assert.notEqual(restored.id, video.id);
+  assert.deepEqual(await storage.readMediaAsset(restored), testVideo);
+  assert.equal(restored.references.length, 2);
+  const messages = await db.message.findMany();
+  assert.equal(messages.length, 2);
+  for (const message of messages) {
+    assert.equal(decodeMediaMessage(message.content)?.assetId, restored.id);
+    assert.ok(!message.content.includes(video.id));
+    assert.ok(restored.references.some(ref => ref.messageId === message.id));
+  }
 });
 
 test("portable backups refuse unresolved legacy videos instead of silently omitting their files",async()=>{

@@ -1,24 +1,32 @@
 import { projectAccess } from "./file-access";
 import { bindTerminalApproval, checkTerminalCommand, runTerminalCommand, stopTerminalCommand, verifyTerminalApproval } from "@/lib/terminal/runtime";
 import { terminalGrant } from "@/lib/terminal/grant";
+import { resolveTerminalShell, type TerminalShell } from "@/lib/terminal/shell";
 import { terminalModelOutput } from "@/lib/terminal/model-output";
-import { terminalInputSchema, type TerminalInput } from "@/lib/terminal/schema";
+import { terminalInputSchema, terminalModelInput as modelInput, type TerminalInput } from "@/lib/terminal/schema";
+import { inspectionCommand, inspectionName } from "@/lib/terminal/inspect-command";
 import { readTerminalLog } from "@/lib/terminal/logs";
 import { jsonSchema, zodSchema } from "ai";
 import { implementBuiltin } from "./implement";
 
-const modelInput = terminalInputSchema.omit({ binding: true, autoReview: true });
-
-export const terminalTool = implementBuiltin("runTerminalCommand", {
-  access: (_, root) => projectAccess(root, true),
-  modelInputSchema: jsonSchema<TerminalInput>(() => zodSchema(modelInput).jsonSchema, { validate: async value => {
+function terminalInputForTurn(signal?: AbortSignal, expected?: TerminalShell) {
+  return jsonSchema<TerminalInput>(() => zodSchema(modelInput).jsonSchema, { validate: async value => {
     // The model boundary strips approval state from new calls. The SDK also
     // validates a resumed approval here, with its original server binding.
+    if (value && typeof value === "object" && "inspectTool" in value && !("command" in value) && !("binding" in value)) {
+      const name = inspectionName.safeParse(value.inspectTool);
+      if (name.success) value = { ...value, command: inspectionCommand(name.data) };
+    }
     const parsed = terminalInputSchema.safeParse(value);
     // Bind before the SDK emits input-available, so the preview and saved
     // approval contain the same directory, permission revision and session ID.
-    return parsed.success ? { success: true, value: await bindTerminalApproval(parsed.data) } : { success: false, error: parsed.error };
-  } }),
+    return parsed.success ? { success: true, value: await bindTerminalApproval(parsed.data, signal, expected) } : { success: false, error: parsed.error };
+  } });
+}
+
+export const terminalTool = implementBuiltin("runTerminalCommand", {
+  access: (_, root) => projectAccess(root, true),
+  modelInputSchema: terminalInputForTurn(),
   verifyApproval: async (input, { authorizeFolder, signal }) => {
     const command = terminalInputSchema.parse(input);
     await authorizeFolder(command.grantId);
@@ -28,6 +36,7 @@ export const terminalTool = implementBuiltin("runTerminalCommand", {
   // Long output reaches the model as its beginning and end, with the log to read the rest.
   modelOutput: async output => terminalModelOutput({ output }),
   reviewAction: input => ({ kind: "command", command: input.command, cwd: input.binding?.cwd ?? "",
+    ...(input.binding?.shell ? { shell: input.binding.shell } : {}),
     ...(input.binding?.workspaceRoot && input.binding.workspaceRoot !== input.binding.cwd ? { workspaceRoot: input.binding.workspaceRoot } : {}),
     ...(input.runInBackground || input.interactive ? { runInBackground: true } : {}), ...(input.interactive ? { interactive: true } : {}) }),
   execute: async ({ input, signal, runId, subagentId, unattended, chatId, verifyWorkspaceTarget, canStartStep }) => {
@@ -35,6 +44,28 @@ export const terminalTool = implementBuiltin("runTerminalCommand", {
     return result;
   },
 });
+
+// Bind the description and validation to the same installation for this turn.
+// A failed discovery must leave unrelated workspace tools usable.
+export async function terminalForTurn(signal?: AbortSignal): Promise<typeof terminalTool> {
+  let shell: TerminalShell;
+  try { shell = await resolveTerminalShell(signal); }
+  catch (error) {
+    signal?.throwIfAborted();
+    if (!(error instanceof Error) || !("code" in error) || error.code !== "SERVICE_UNAVAILABLE") throw error;
+    return { ...terminalTool, modelDescription: "PowerShell is unavailable on this device. No terminal command can run.",
+      bindForApproval: async () => { throw error; },
+      modelInputSchema: jsonSchema<TerminalInput>(() => zodSchema(modelInput).jsonSchema,
+        { validate: async () => ({ success: false, error }) }) };
+  }
+  const redirect = shell.edition === "Desktop"
+    ? " With ErrorActionPreference=Stop, native stderr redirected by 2>&1 can interrupt a successful script." : "";
+  return { ...terminalTool,
+    modelDescription: `Interpreter: ${shell.label}.${redirect} ${terminalTool.modelDescription}`,
+    modelInputSchema: terminalInputForTurn(signal, shell),
+    bindForApproval: async input => { await bindTerminalApproval(input, signal, shell); },
+  };
+}
 
 export const readTerminalLogTool = implementBuiltin("readTerminalLog", {
   access: "control",

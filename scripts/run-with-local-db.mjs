@@ -1,13 +1,13 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
-import { closeSync, mkdirSync, openSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { closeSync, mkdirSync, openSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveAppRuntime, resolveLocalDataPaths } from "../electron/data-paths.ts";
 
 const require = createRequire(import.meta.url);
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const defaultDatabaseFile = ".desktop-data/dev/app.db";
 const migrateScript = resolve(repositoryRoot, "scripts", "migrate-local-db.mjs");
 
 const input = process.argv.slice(2);
@@ -20,31 +20,19 @@ if (!command) {
   process.exit(1);
 }
 
-const configuredDatabaseFile = process.env.LOCAL_DATABASE_FILE?.trim() || defaultDatabaseFile;
-const databasePath = isAbsolute(configuredDatabaseFile)
-  ? configuredDatabaseFile
-  : resolve(repositoryRoot, configuredDatabaseFile);
+const paths = resolveLocalDataPaths(resolveAppRuntime(), repositoryRoot);
+const databasePath = paths.databaseFile;
 
 mkdirSync(dirname(databasePath), { recursive: true });
 closeSync(openSync(databasePath, "a"));
 
-/**
- * The access credential is handed to the service through a file beside the
- * database. An environment variable cannot be used: the server bundle is built
- * before the service starts, so a value provided at start-up never reaches it.
- * Only a launcher that asks for a fixed credential writes this file.
- */
-const accessTokenFile = join(dirname(databasePath), ".local-access-token");
-const requestedToken = process.env.LOCAL_ACCESS_TOKEN?.trim();
-if (requestedToken && /^[a-f0-9]{32,128}$/.test(requestedToken)) {
-  writeFileSync(accessTokenFile, `${requestedToken}\n`, { encoding: "utf8", mode: 0o600 });
-} else {
-  rmSync(accessTokenFile, { force: true });
-}
-
 const childEnvironment = {
   ...process.env,
-  APP_RUNTIME: process.env.APP_RUNTIME?.trim() || "web",
+  APP_RUNTIME: paths.runtime,
+  LOCAL_DATABASE_FILE: databasePath,
+  LOCAL_MEDIA_DIRECTORY: paths.mediaDirectory,
+  MEDIA_DIRECTORY: paths.mediaDirectory,
+  LOCAL_BACKUPS_DIRECTORY: paths.backupsDirectory,
   DATABASE_URL: `file:${databasePath.replaceAll("\\", "/")}`,
 };
 
@@ -90,9 +78,24 @@ function deployMigrations() {
   if (result.status !== 0) process.exit(result.status ?? 1);
 }
 
+const [executable, args] = resolveNodeCommand(command, input);
 if (shouldMigrate) {
   prepareWorkspaceUpgrade();
   deployMigrations();
+}
+
+// A rejected upgrade, build or database check leaves the existing
+// service's entry untouched. Standalone test services request a pinned entry.
+const startsNext = command === "next" && (input[0] === "dev" || input[0] === "start");
+const requestedToken = process.env.LOCAL_ACCESS_TOKEN?.trim();
+const startsStandalone = command === "node" && input[0] && resolve(repositoryRoot, input[0]) === resolve(repositoryRoot, ".desktop-runtime/server.js");
+if (startsNext || startsStandalone || (command === "node" && requestedToken)) {
+  const accessTokenFile = join(dirname(databasePath), ".local-access-token");
+  if (requestedToken && /^[a-f0-9]{32,128}$/.test(requestedToken)) {
+    writeFileSync(accessTokenFile, `${requestedToken}\n`, { encoding: "utf8", mode: 0o600 });
+  } else {
+    try { unlinkSync(accessTokenFile); } catch (error) { if (error.code !== "ENOENT") throw error; }
+  }
 }
 
 /**
@@ -101,12 +104,11 @@ if (shouldMigrate) {
  * because only that process can consume it.
  */
 let localAccessCode = null;
-if (command === "next" && (input[0] === "dev" || input[0] === "start")) {
+if (startsNext) {
   localAccessCode = randomBytes(24).toString("hex");
   childEnvironment.LOCAL_HANDSHAKE_CODE = localAccessCode;
 }
 
-const [executable, args] = resolveNodeCommand(command, input);
 const child = spawn(executable, args, {
   cwd: repositoryRoot,
   env: childEnvironment,
@@ -119,8 +121,8 @@ if (localAccessCode) {
   // hostnames as cross-origin, so the printed entry keeps that host too.
   const entryOrigin = childEnvironment.APP_ORIGIN?.trim() || `http://localhost:${port}`;
   console.log(
-      `\n本地工作区入口（无需账户）：${entryOrigin}/api/local-access?handshake=${localAccessCode}\n` +
-      "该链接只能使用一次，服务重新启动后需要重新打开。\n",
+    `\nLocal workspace (no account required): ${entryOrigin}/api/local-access?handshake=${localAccessCode}\n` +
+      "This link works only once. Use the new link after restarting the server.\n",
   );
 }
 

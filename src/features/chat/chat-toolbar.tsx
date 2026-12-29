@@ -1,5 +1,6 @@
 "use client";
 import { useLocale } from "@/lib/locale/client";
+import { assistantText } from "@/lib/assistants/defaults";
 import { t, tf, localizeMessage } from "@/lib/locale";
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -88,7 +89,7 @@ export function ChatHeader({
   const snapshot = ownedByTask ? null : activeChat?.assistantConfig;
   const currentTemplate = assistants.find(item => item.id === snapshot?.templateId);
   const hasTemplateUpdate = snapshot && currentTemplate && currentTemplate.revision !== snapshot.templateRevision;
-  const templateName = snapshot ? (snapshot.templateId.startsWith("builtin_") ? localizeMessage(snapshot.name) : snapshot.name) : null;
+  const templateName = snapshot ? assistantText(snapshot.templateId, snapshot).name : null;
   const memoryOff = activeChat?.ephemeral === true;
   const title = activeChat?.title ?? (awaitingConversation ? null : t("chat.toolbar.newChat"));
   const choosing = isPending || !canApplyAssistant;
@@ -112,7 +113,7 @@ export function ChatHeader({
             <DropdownMenuRadioGroup value={snapshot?.templateId ?? ""} onValueChange={value => void applyAssistant(value || null)}>
               <DropdownMenuRadioItem value="" disabled={choosing}>{t("ui.chat.chat-toolbar.generalAssistant")}</DropdownMenuRadioItem>
               {snapshot && !currentTemplate ? <DropdownMenuRadioItem value={snapshot.templateId} disabled={choosing}>{templateName}</DropdownMenuRadioItem> : null}
-              {assistants.map(item => <DropdownMenuRadioItem key={item.id} value={item.id} disabled={choosing}>{item.builtin ? localizeMessage(item.config.name) : item.config.name}</DropdownMenuRadioItem>)}
+              {assistants.map(item => <DropdownMenuRadioItem key={item.id} value={item.id} disabled={choosing}>{assistantText(item.id, item.config).name}</DropdownMenuRadioItem>)}
             </DropdownMenuRadioGroup>
             {ownedByTask ? <p className="chat-header-menu-note">{t("chat.toolbar.taskGeneralAssistant")}</p> : null}
             {snapshot ? <DropdownMenuItem onSelect={() => setDetailsOpen(true)}><Info aria-hidden="true" />{t("ui.assistants.template-details.templateDetails")}</DropdownMenuItem> : null}
@@ -139,7 +140,7 @@ export function ChatHeader({
       ) : null}
       {isWorking ? <>
         <Badge className="shrink-0" variant="outline">{t("chat.toolbar.statusGenerating")}</Badge>
-        <span role="status" className="sr-only">{modelMode === "image" ? t("chat.toolbar.pendingImage") : modelMode === "video" ? t("chat.toolbar.pendingVideo") : t("chat.toolbar.pendingChat")}</span>
+        <span role="status" className="sr-only">{modelMode === "image" ? t("chat.toolbar.pendingImage") : t("chat.toolbar.pendingChat")}</span>
       </> : null}
     </div>
   );

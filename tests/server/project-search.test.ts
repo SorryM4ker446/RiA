@@ -121,6 +121,46 @@ test("recursive regex searches do not follow junctions or expose protected files
   await assert.rejects(search({ ...query, directory: outside }), { reason: "outside-grant" });
 });
 
+test("delivery requires a complete chain of pages from the same workspace search", async t => {
+  const { deliveryEvidence } = await import("@/lib/chat/finish-reason");
+  const { grantId, write, search } = await workspace(t);
+  write("notes/items.txt", "item one\nitem two\nitem three\n");
+  const page = async (args: Record<string, unknown>) => {
+    const input = { grantId, limit: 1, ...args };
+    return { toolName: "searchProjectFiles", state: "output-available", input, output: await search(input) };
+  };
+  const first = await page({ directory: "notes", literal: "item" });
+  assert.ok(first.output.nextCursor);
+  const second = await page({ cursor: first.output.nextCursor });
+  assert.ok(second.output.nextCursor);
+  const end = await page({ cursor: second.output.nextCursor });
+  assert.equal(end.output.status, "found");
+  const unrelated = await page({ literal: "absent" });
+  assert.equal(deliveryEvidence([first, unrelated, second, end]).delivery, "reported");
+  assert.equal(deliveryEvidence([first, second]).delivery, "unverified");
+  assert.equal(deliveryEvidence([first, end]).delivery, "unverified");
+  assert.equal(deliveryEvidence([first, end, second]).delivery, "unverified");
+  for (const replacement of [
+    { ...end, state: "output-error" },
+    { ...end, input: { ...end.input, grantId: "other" } },
+    { ...end, output: { ...end.output, grantId: "other" } },
+    { ...end, output: { ...end.output, directory: "other" } },
+    { ...end, output: { ...end.output, status: "incomplete", unavailable: 1 } },
+    { ...end, output: { ...end.output, status: "truncated", nextCursor: null } },
+  ]) assert.equal(deliveryEvidence([first, second, replacement]).delivery, "unverified");
+  const failed = { toolName: "readProjectFile", state: "output-error", input: { grantId, path: "other.txt" } };
+  assert.equal(deliveryEvidence([failed, first, second, end]).delivery, "unverified");
+  const other = await page({ directory: "notes", literal: "item" });
+  const otherEnd = await page({ cursor: other.output.nextCursor, limit: 10 });
+  assert.notEqual(first.output.nextCursor, other.output.nextCursor);
+  assert.equal(deliveryEvidence([first, other, otherEnd]).delivery, "unverified");
+  assert.equal(deliveryEvidence([first, other, second, end]).delivery, "unverified");
+  assert.equal(deliveryEvidence([first, other, second, otherEnd, end]).delivery, "reported");
+  const repeated = { ...second, output: { ...second.output, nextCursor: first.output.nextCursor } };
+  assert.equal(deliveryEvidence([first, repeated, second, end]).delivery, "unverified");
+  assert.equal(deliveryEvidence([first, second, end, { ...end }]).delivery, "unverified");
+});
+
 test("regex pages preserve UTF-16 columns, original byte hashes, filters and ownership", async t => {
   const { grantId, write, search } = await workspace(t);
   const bytes = Buffer.from("\uFEFF😀中标1 标22\r\n标3\r\n", "utf16le");

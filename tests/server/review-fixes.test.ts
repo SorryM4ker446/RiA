@@ -4,6 +4,7 @@ import type { TestContext } from "node:test";
 import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
+import { createTempDirectory } from "../helpers/temp-directory";
 
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
@@ -93,14 +94,14 @@ test("a second tool set for one run does not collide on the step position", asyn
   assert.equal(steps.every(step => step.state === "done"), true);
 });
 
-test("a binary document is refused rather than read as replacement characters", async () => {
-  const { mkdtempSync, writeFileSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
+test("a binary document is refused rather than read as replacement characters", async t => {
+  const { writeFileSync } = await import("node:fs");
   const { join } = await import("node:path");
   const { resolveWithinGrant, resolveGrant } = await import("@/lib/local-files/safe-path");
   const { createGrant } = await import("@/lib/local-files/grants");
 
-  const root = mkdtempSync(join(tmpdir(), "ria-readable-"));
+  const { root, remove } = createTempDirectory("ria-readable-");
+  t.after(remove);
   writeFileSync(join(root, "notes.md"), "# notes");
   writeFileSync(join(root, "notes.txt"), "plain");
   // A real PDF header, so the refusal cannot be mistaken for a missing file.

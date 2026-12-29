@@ -1,7 +1,8 @@
 "use client";
 import { useLocale } from "@/lib/locale/client";
 
-import { formatList, t, tf, localizeMessage } from "@/lib/locale";
+import { assistantText } from "@/lib/assistants/defaults";
+import { formatList, t, tf } from "@/lib/locale";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -10,7 +11,7 @@ import type { AssistantSnapshot } from "@/lib/assistants/schema";
 
 /** The template a conversation runs on. Opens from its own button, or from elsewhere when `open` is given. */
 export function TemplateDetails({ snapshot, open, onOpenChange, returnFocus }: { snapshot: AssistantSnapshot; open?: boolean; onOpenChange?: (open: boolean) => void; returnFocus?: () => void }) {
-  useLocale();
+  const { name, description } = assistantText(snapshot.templateId, snapshot, useLocale());
   const controlled = open !== undefined;
   return (
     <Sheet {...(controlled ? { open, onOpenChange } : {})}>
@@ -18,10 +19,10 @@ export function TemplateDetails({ snapshot, open, onOpenChange, returnFocus }: {
       {/* Opened from elsewhere there is no trigger to go back to, so the opener says where the keyboard returns. */}
       <SheetContent side="right" className="template-details-sheet flex flex-col gap-5 overflow-y-auto p-5 sm:p-6" onCloseAutoFocus={returnFocus ? event => { event.preventDefault(); returnFocus(); } : undefined}>
         <header className="flex flex-col gap-2 pr-8">
-          <SheetTitle className="break-words text-lg font-semibold">{tf("ui.assistants.template-details.templateDetails2", { name: snapshot.templateId.startsWith("builtin_") ? localizeMessage(snapshot.name) : snapshot.name })}</SheetTitle>
+          <SheetTitle className="break-words text-lg font-semibold">{tf("ui.assistants.template-details.templateDetails2", { name })}</SheetTitle>
           <SheetDescription>{t("ui.assistants.template-details.templateConfigurationUsedByThisConversation")}</SheetDescription>
         </header>
-        {snapshot.description ? <p className="break-words text-sm leading-6 text-muted-foreground">{snapshot.templateId.startsWith("builtin_") ? localizeMessage(snapshot.description) : snapshot.description}</p> : null}
+        {snapshot.description ? <p className="break-words text-sm leading-6 text-muted-foreground">{description}</p> : null}
         <dl className="grid grid-cols-2 gap-4 text-sm">
           <div className="flex flex-col items-start gap-1.5">
             <dt className="text-xs text-muted-foreground">{t("ui.assistants.template-details.snapshotVersion")}</dt>

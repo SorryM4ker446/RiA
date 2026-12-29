@@ -1,6 +1,8 @@
 "use client";
 import { forwardRef, type ComponentType } from "react";
 import { X } from "lucide-react";
+import { skillText } from "@/lib/plugins/display";
+import { toolText } from "@/tools/display";
 import { t, tf } from "@/lib/locale";
 import type { MessageInvocation } from "@/lib/chat/invocation-schema";
 import { SKILL_ICON, toolIcon } from "@/features/chat/slash-menu";
@@ -30,8 +32,8 @@ export const ComposerChoices = forwardRef<HTMLDivElement, { words: ChoiceWord[] 
 /** The same words on a sent message. */
 export function MessageChoices({ invocation }: { invocation: MessageInvocation }) {
   const words = [
-    ...(invocation.tool ? [{ key: invocation.tool.id, label: invocation.tool.label, icon: toolIcon(invocation.tool.id, invocation.tool.id.startsWith("ext")) }] : []),
-    ...(invocation.skills ?? []).map(skill => ({ key: `${skill.packageId}:${skill.skillId}`, label: skill.label, icon: SKILL_ICON })),
+    ...(invocation.tool ? [{ key: invocation.tool.id, label: toolText(invocation.tool.id, "displayName", invocation.tool.label), icon: toolIcon(invocation.tool.id, invocation.tool.id.startsWith("ext")) }] : []),
+    ...(invocation.skills ?? []).map(skill => ({ key: `${skill.packageId}:${skill.skillId}`, label: skillText(skill)?.skillName ?? skill.label, icon: SKILL_ICON })),
   ];
   return <p className="message-choices" aria-label={t("chat.slash.usedLabel")}>
     {words.map(word => { const Icon = word.icon; return <span key={word.key} className="composer-choice"><Icon aria-hidden={true} className="composer-choice-glyph" />{word.label}</span>; })}

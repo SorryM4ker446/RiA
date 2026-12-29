@@ -74,10 +74,7 @@ export const apiMessages = {
   "api.tools.modelUnsupportedSuffix": "不支持工具调用。",
 
   // --- media generation ----------------------------------------------------
-  // The image and video routes share one fallback today, but each keeps its
-  // own key so the two surfaces can be worded differently later.
-  "api.image.generateFailed": "媒体生成或保存失败，请稍后重试。",
-  "api.video.generateFailed": "媒体生成或保存失败，请稍后重试。",
+  "api.image.generateFailed": "图片生成或保存失败，请稍后重试。",
 
   // --- local access --------------------------------------------------------
   "api.localAccess.notTopLevel": "本地访问凭证只能通过本机的直接访问获取。",

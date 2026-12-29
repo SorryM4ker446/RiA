@@ -1,4 +1,6 @@
 import { failedOperation, reportedOutcome, skippedToolCall } from "@/lib/chat/tool-outcome";
+import { TerminalOutcomes } from "@/lib/chat/terminal-outcomes";
+import { terminalBindingSchema } from "@/lib/terminal/schema";
 import { getToolName, isToolUIPart, type UIMessage } from "ai";
 import { formatList, t, tf, type Locale } from "@/lib/locale";
 
@@ -52,6 +54,24 @@ function phase(part: Call) {
   }
 }
 
+// The process can exit before its final file snapshot is available.
+function terminalPhase(output: Record<string, unknown>) {
+  return output.status === "running" ? 0 : output.finishedAt === null ? 1 : 2;
+}
+
+// A failed command or check may have no output. Keep a bound session
+// distinct when the provider reuses a call ID, but ignore partial input.
+function runIdentity(part: Call, tool: string) {
+  const output = record(part.output);
+  if (!terminal.has(tool)) return output.runId;
+  if (typeof output.id === "string" && output.id) return JSON.stringify([tool, output.id]);
+  if (part.state === "input-streaming") return output.runId;
+  const input = record(part.input);
+  const candidate = tool === "runTerminalCommand" ? record(input.binding).sessionId : input.id;
+  const id = typeof candidate === "string" && terminalBindingSchema.shape.sessionId.safeParse(candidate).data;
+  return id ? JSON.stringify([tool, id]) : output.runId;
+}
+
 function callsOf(parts: UIMessage["parts"], imagePreview?: boolean) {
   const calls = new Map<string, Call>();
   const firstRun = new Map<string, string>();
@@ -59,14 +79,18 @@ function callsOf(parts: UIMessage["parts"], imagePreview?: boolean) {
   for (const part of parts) {
     if (part.type === "text" && part.text.trim()) answered = true;
     if (!isToolUIPart(part)) continue;
-    const run = record(part.output).runId;
+    const tool = getToolName(part);
+    const run = runIdentity(part, tool);
     const key = part.toolCallId;
     // Preserve the original slot when a live call first learns its run ID.
     if (typeof run === "string" && !firstRun.has(key)) firstRun.set(key, run);
     const id = typeof run === "string" && run !== firstRun.get(key) ? JSON.stringify([run, key]) : key;
     const existing = calls.get(id);
-    if (existing && phase(existing) >= phase(part)) continue;
-    if (answered && !existing && !hasCard(getToolName(part), imagePreview)) {
+    if (existing && phase(existing) >= phase(part)) {
+      if (!terminal.has(tool) || part.state !== "output-available" || part.preliminary
+        || terminalPhase(record(existing.output)) >= terminalPhase(record(part.output))) continue;
+    }
+    if (answered && !existing && !hasCard(tool, imagePreview)) {
       restart = id;
       answered = false;
     }
@@ -99,8 +123,7 @@ export function toolActivity(parts: UIMessage["parts"], toolName: (id: string) =
   let group: { tool: string; mkdir: boolean; count: number; first: string } | undefined;
   let continuing = false;
   const issues = new Set<string>();
-  const commands = new Map<string, string>();
-  const endedCommands = new Set<string>();
+  const commands = new TerminalOutcomes();
   const changes = (count: number, mkdir: boolean) => tf(mkdir ? "activity.directories" : "activity.changes", { count }, locale);
   for (const [id, part] of calls) {
     // A later step starts a fresh display, but warnings cover the whole reply.
@@ -134,6 +157,7 @@ export function toolActivity(parts: UIMessage["parts"], toolName: (id: string) =
     }
 
     const background = status === "running";
+    let settling = false, observedExit: number | undefined;
     const terminalStopped = (tool === "stopTerminalCommand" || tool === "checkTerminalCommand") && status === "stopped";
     const receipt = reportedOutcome(tool, output);
     const reported = receipt ? `activity.${receipt}` as const : undefined;
@@ -162,18 +186,18 @@ export function toolActivity(parts: UIMessage["parts"], toolName: (id: string) =
       written += count;
       if (mkdir) directories += count;
     } else if (terminal.has(tool) && !skipped) {
-      const command = typeof output.id === "string" ? output.id : id;
-      // Parallel checks may appear in request order, with an older running
-      // snapshot after a confirmed terminal state for the same command.
-      if (background && endedCommands.has(command)) continue;
-      if (status === "completed" || status === "stopped" || status === "failed" || status === "timed-out") endedCommands.add(command);
-      if (failed || background) commands.set(command, background ? t("activity.backgroundPending", locale) : tf("activity.failed", { name }, locale));
-      else if (status === "completed" || terminalStopped) commands.delete(command);
+      const outcome = commands.observe(tool, part.input, output, part.state === "output-available");
+      if (outcome === "stale") continue;
+      settling = outcome === "pending" && !background;
+      failed = outcome === "error" || (tool === "runTerminalCommand" && (outcome === "failed" || (outcome === "repeated" && failed)));
+      if (tool !== "runTerminalCommand" && !failed && !terminalStopped && !background && typeof output.exitCode === "number") {
+        observedExit = output.exitCode;
+      }
     } else if (failed && fileTools.has(tool) && tool.startsWith("edit")) {
       issues.add(tf("activity.failed", { name: label }, locale));
     }
     const key = skipped ? "activity.skipped" : failed ? "activity.failed" : background ? "activity.background"
-      : terminalStopped ? "activity.stopped" : reported ?? "activity.done";
+      : settling ? "activity.commandSettling" : terminalStopped ? "activity.stopped" : reported ?? "activity.done";
     continuing = false;
     if (count && key === "activity.done") {
       const prior = group?.tool === tool && group.mkdir === mkdir ? lines.pop() : undefined;
@@ -185,7 +209,9 @@ export function toolActivity(parts: UIMessage["parts"], toolName: (id: string) =
     } else {
       group = undefined;
       const tone = key === "activity.failed" ? "error" : key === "activity.partial" ? "warning" : undefined;
-      lines.push({ id, text: tf(key, { name: label }, locale), active: false, tone });
+      const text = observedExit === undefined ? tf(key, { name: label }, locale)
+        : tf(settling ? "activity.commandExitSettling" : "activity.commandExit", { name: label, code: observedExit }, locale);
+      lines.push({ id, text, active: false, tone });
     }
     if (lines.length > maxLines) lines.shift();
   }
@@ -198,7 +224,8 @@ export function toolActivity(parts: UIMessage["parts"], toolName: (id: string) =
   if (check) issues.add(tf("activity.check", { count: check }, locale));
   if (notRun) issues.add(tf("activity.notRun", { count: notRun }, locale));
   if (unknown) issues.add(t("activity.unknown", locale));
-  for (const issue of commands.values()) issues.add(issue);
+  if (commands.pending.size) issues.add(t("activity.backgroundPending", locale));
+  for (const { tool } of commands.failures.values()) issues.add(tf("activity.failed", { name: toolName(tool) || t("activity.tool", locale) }, locale));
   const notices = [...issues];
   if (notices.length > 3) notices.splice(2, notices.length, tf("activity.more", { count: notices.length - 2 }, locale));
   const warning = formatList(notices, locale) || null;

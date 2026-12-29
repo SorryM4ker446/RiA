@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 /**
  * Where local data lives for each runtime. Browser development and tests keep
@@ -76,9 +76,11 @@ export function resolveLocalDataPaths(
     ? absoluteOrResolved(environment.DESKTOP_USER_DATA_DIR.trim(), checkoutRoot)
     : resolveElectronUserDataDirectory(environment);
 
+  // Match Electron's resolveDataRoot. A leading space can identify a different directory.
+  const desktopOverride = environment.DESKTOP_DATA_DIR;
   const defaultBase =
     runtime === APP_RUNTIME.desktop
-      ? join(desktopUserData, "data")
+      ? (desktopOverride ? resolve(desktopOverride) : join(desktopUserData, "data"))
       : runtime === APP_RUNTIME.test
         ? join(checkoutRoot, ".desktop-data", "test", "local-workspace")
         : join(checkoutRoot, ".desktop-data", "dev");
@@ -87,18 +89,19 @@ export function resolveLocalDataPaths(
     ? absoluteOrResolved(environment.LOCAL_DATABASE_FILE.trim(), checkoutRoot)
     : join(defaultBase, "app.db");
 
-  // Media sits beside the database unless a runtime pins an absolute location.
-  const mediaDirectory = environment.LOCAL_MEDIA_DIRECTORY?.trim()
-    ? absoluteOrResolved(environment.LOCAL_MEDIA_DIRECTORY.trim(), checkoutRoot)
-    : join(defaultBase, "media");
+  // A database override selects a workspace, including its adoption record.
+  // The standalone server uses MEDIA_DIRECTORY for the same media root.
+  const dataDirectory = dirname(databaseFile);
+  const media = environment.LOCAL_MEDIA_DIRECTORY?.trim() || environment.MEDIA_DIRECTORY?.trim();
+  const mediaDirectory = media ? absoluteOrResolved(media, checkoutRoot) : join(dataDirectory, "media");
 
   const backupsDirectory = environment.LOCAL_BACKUPS_DIRECTORY?.trim()
     ? absoluteOrResolved(environment.LOCAL_BACKUPS_DIRECTORY.trim(), checkoutRoot)
-    : join(defaultBase, "backups");
+    : join(dataDirectory, "backups");
 
   const logsDirectory = environment.LOCAL_LOGS_DIRECTORY?.trim()
     ? absoluteOrResolved(environment.LOCAL_LOGS_DIRECTORY.trim(), checkoutRoot)
-    : join(defaultBase, "logs");
+    : join(dataDirectory, "logs");
 
   return { runtime, databaseFile, mediaDirectory, backupsDirectory, logsDirectory };
 }

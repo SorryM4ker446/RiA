@@ -1,6 +1,6 @@
 # Media library
 
-Open **Media library** in the conversation sidebar, or follow its link from **Settings → Storage**. The browser and Electron use the same `/media` page and private media APIs. The library shows stored uploaded images and generated images/videos.
+Open **Media library** in the conversation sidebar, or follow its link from **Settings → Storage**. The browser and Electron use the same `/media` page and private media APIs. The library shows uploaded images, generated images and historical videos.
 
 ## Browse and inspect
 
@@ -37,9 +37,9 @@ Without a default image model, or with no key for its provider, the tool is not 
 
 ## Generate again
 
-For pictures and videos made from text or stored media, RiA saves a versioned recipe with the provider, model, prompt and reference images in order. The recipe includes the requested aspect ratio when supplied and any video duration or frame rate requested. Each request produces one result. The chat UI supplies `chatId` to record the source. Deleting the source conversation clears that link and leaves the file and recipe in the library.
+For images made from text or stored media, RiA saves a versioned recipe with the provider, model, prompt, ordered reference images and optional aspect ratio. Each request produces one result. The chat UI supplies `chatId` to record the source. Deleting the source conversation clears that link and leaves the file and recipe in the library.
 
-The library itself no longer offers regeneration: the detail's ⋯ menu has **Show in File Explorer** instead (below), and regeneration stays an API (`POST /api/media/:id/regenerate`). It requires explicit confirmation and reuses the stored recipe through the normal image/video generation service, including its input validation, configuration checks and quota. A successful request creates a separate file in the library. It does not replace the original file, alter chat history or append a chat message. Failed requests retain the original resource and references.
+The library offers **Show in File Explorer** in the detail menu. Only the API (`POST /api/media/:id/regenerate`) can regenerate images. It requires confirmation and applies the same input, configuration and quota checks as image generation. A successful request creates a separate file in the library. It does not replace the original file, alter chat history or append a chat message. Failed requests retain the original resource and references.
 
 ## Viewing and finding a file
 
@@ -51,17 +51,17 @@ The full prompt is shown only in the media detail, where it can be copied; pictu
 
 **Show in File Explorer** selects the asset's own file. The service resolves the path from the asset id with the same checks a read makes (`POST /api/media/:id/locate`: inside the media folder, the file itself, not a link, the recorded size) and returns `{ data: { absolutePath } }`, or `404` when the file is gone; the desktop app only shows what it is handed (`revealPath`). Outside the desktop app the action says it needs the desktop app.
 
-The recipe records application request parameters, not a provider's effective output settings. Unspecified defaults and remote model behavior can change. The installed OpenRouter video adapter does not forward the SDK's `fps` option, so a saved requested FPS is not a guarantee about the actual video's frame rate. Reusing a recipe does not promise identical output. There is no fallback model substitution.
+The recipe records application request parameters, not a provider's effective output settings. Unspecified defaults and remote model behavior can change. Historical videos retain any requested duration and frame rate. Their actual playback properties may differ. Reusing a recipe does not promise identical output. There is no fallback model substitution.
 
 Uploaded files and older generated assets without complete recipes remain browsable, downloadable and safely deletable, but cannot be regenerated. Recipes are not reconstructed from old descriptions. An unavailable original model or missing input metadata prevents regeneration; missing input bytes fail before the provider call. Legacy inline media enters the library only after opening its conversation triggers the existing migration.
 
-If you switch conversations while an image or video is being made, its result belongs to the conversation that started it. When a save response is lost, RiA checks for the saved prompt or result before treating the write as failed. Check the original conversation and refresh the library before retrying a generation. A second request can produce another file and another charge.
+If you switch conversations while an image is being made, its result belongs to the conversation that started it. When a save response is lost, RiA checks for the saved prompt or result before treating the write as failed. Check the original conversation and refresh the library before retrying a generation. A second request can produce another file and another charge.
 
 If an unused input is deleted during generation, RiA cannot save an output that depends on it. A completed file can remain on disk until the normal cleanup grace period expires.
 
 ## Retention and cleanup
 
-**Delete asset** requires confirmation and permanently deletes only an asset with no message or generation-input references. Referenced resources show their links and cannot be deleted. Removing messages or source conversations does not automatically remove files. Generated outputs retain their inputs for future regeneration; deleting those outputs releases their inputs with a fresh 24-hour cleanup grace period.
+**Delete asset** requires confirmation and permanently deletes only an asset with no message or generation-input references. Referenced resources show their links and cannot be deleted. Removing messages or source conversations does not automatically remove files. Generated images and historical videos protect their reference images. Deleting the last dependent result starts a fresh 24-hour cleanup grace period for those inputs.
 
 **Disk usage and cleanup** shows managed-file usage, reference counts and eligible files. Bulk cleanup requires confirmation and leaves recent files and referenced inputs in place. After cleanup, RiA refreshes the current filter and checks whether the open asset still exists. If the response is lost, RiA checks the library without repeating the cleanup. A confirmed deletion stays removed even if the list refresh fails. See [Media storage](media-storage.md#deletion-and-cleanup) for the grace period and backups.
 
@@ -71,11 +71,11 @@ If an unused input is deleted during generation, RiA cannot save an output that 
 | --- | --- |
 | `GET /api/media/library` | `{ data, pageInfo: { nextCursor, hasMore } }`; `type=all/image/video`, `kind=all/attachment/generated-image/generated-video`, `usage=all/referenced/unused`, `limit=1..100` (default 24), optional `cursor` |
 | `GET /api/media/:id/details` | `{ data }` with safe file metadata, recipe or null, source/associated conversations, message and generation reference counts, dependent result IDs and `regenerationUnavailable` reason or null |
-| `POST /api/media/:id/regenerate` | Strict JSON `{ "confirm": true }`, at most 16 KiB; HTTP 201 `{ modelId, asset }` on success |
+| `POST /api/media/:id/regenerate` | Strict JSON `{ "confirm": true }`, at most 16 KiB; HTTP 201 `{ modelId, modelProvider, asset }` for images, HTTP 409 for videos |
 | `POST /api/media/:id/locate` | No body; `{ data: { absolutePath } }` for the asset's own file after the checks a read makes, `404` when it is missing |
 
 Cursors are scoped to the exact filters. Unknown or duplicate query parameters, malformed cursors and invalid limits return 400. Lists/details do not expose filesystem paths or configuration secrets. Asset URLs still require the local access credential. Unknown asset IDs return 404; a missing credential, origin checks and quotas use the [standard API error contract](api-security.md).
 
-Regeneration attempts have a user quota of six per minute. Once a valid recipe is resolved, calls also consume the existing shared image quota (six per minute) or video quota (three per minute). Moving between chat generation and library regeneration does not bypass those quotas. Existing attachment/output size limits and desktop Cookie/Host checks remain unchanged.
+Historical videos remain available through the **Video** filter and in their original conversations. Playback and downloads require no model key. Video regeneration is unavailable even with a complete recipe. A rejected request leaves image quotas and billing unchanged.
 
 No configuration variable or external service is required for browsing, downloading or cleanup. Regeneration uses the existing configured OpenRouter key. SQL migrations add nullable recipe/source metadata and input-reference links without rewriting old media; desktop upgrades use the existing database backup procedure. That backup still excludes media files.
