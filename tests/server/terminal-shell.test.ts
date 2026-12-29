@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { test } from "node:test";
+import { encodedPowerShellCommand } from "@/lib/terminal/powershell";
 import {
   powerShellCandidates, probeTerminalShell, resolveTerminalShell, selectTerminalShell, shellDescription,
   terminalShellResolver, verifyTerminalShell, type TerminalShell,
@@ -112,4 +114,20 @@ test("the selected installation passes the real startup check and its identity s
     const legacy = await selectTerminalShell([], new AbortController().signal);
     assert.equal(legacy?.edition, "Desktop");
     assert.match(legacy!.label, /^Windows PowerShell 5\.1\./);
+  });
+
+test("Windows PowerShell can verify its host and run a command without starting a C# compiler",
+  { skip: process.platform !== "win32" }, () => {
+    function run(mode?: "probe") {
+      const startup = Buffer.from(encodedPowerShellCommand(mode), "base64").toString("utf16le");
+      const script = "function Add-Type { throw 'Unexpected compiler invocation' }\n" + startup;
+      const result = spawnSync(systemShell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+        Buffer.from(script, "utf16le").toString("base64")], {
+        windowsHide: true, timeout: 5000, encoding: "utf8", input: mode ? "" : "[Console]::WriteLine(13 * 37)",
+      });
+      assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+      return result.stdout;
+    }
+    assert.equal(shellDescription(systemShell, run("probe"))?.edition, "Desktop");
+    assert.equal(run().trim(), "481");
   });

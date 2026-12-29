@@ -124,20 +124,42 @@ export async function probeTerminalShell(file: string, signal: AbortSignal): Pro
     if (!before) return;
     const options = probeOptions(signal);
     options.env.PSModulePath = windows.join(windows.dirname(file), "Modules");
+    const started = performance.now();
     const { child } = spawnPowerShell(file, options, "probe");
     const stdout = await new Promise<string>((resolve, reject) => {
       let output = "";
-      child.once("error", reject);
+      let overflow = false;
+      // No installation paths, environment values or child output in diagnostics.
+      function report(reason: string, code?: string | number | null) {
+        if (!signal.aborted) console.warn("terminal.shell.probe_failed", {
+          host: file === desktop ? "Desktop" : "Core", code, reason,
+          durationMs: Math.round(performance.now() - started),
+        });
+      }
+      child.once("error", (error: NodeJS.ErrnoException) => {
+        report("spawn", error.code);
+        reject(error);
+      });
       child.stdin?.end();
       child.stderr?.resume();
       child.stdout!.setEncoding("utf8").on("data", chunk => {
-        if (output.length + chunk.length > options.maxBuffer) child.kill();
-        else output += chunk;
+        if (overflow) return;
+        if (output.length + chunk.length > options.maxBuffer) {
+          overflow = true;
+          child.kill();
+        } else output += chunk;
       });
-      child.once("close", code => resolve(code === 0 ? output : ""));
+      child.once("close", code => {
+        if (child.pid === undefined) return; // Spawn failed and already emitted an error.
+        if (code === 0 && !overflow) return resolve(output);
+        report(overflow ? "output-limit" : child.killed ? "timeout" : "exit", code);
+        resolve("");
+      });
     });
+    signal.throwIfAborted();
     const info = shellDescription(file, stdout);
     if (!info || await identity(file) !== before) return;
+    signal.throwIfAborted();
     return { path: file, ...info, id: shellId(before, info.label) };
   } catch {
     signal.throwIfAborted();

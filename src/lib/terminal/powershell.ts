@@ -8,30 +8,55 @@ function storePowerShell(file: string) {
   return /[\\/]WindowsApps[\\/]Microsoft\.PowerShell_[^\\/]+$/i.test(path.win32.dirname(file));
 }
 
+// A cold C# compiler can consume the entire startup check. Ordinary hosts
+// only need these fixed Windows calls. Run the same code for discovery and
+// commands, before reading any input, with no compiler or profile dependency.
 const attachShell = `
-  [DllImport("kernel32.dll", SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
-  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
-  [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint id);
-  public static void Attach(uint parentId) {
-    IntPtr job = CreateJob();
-    if (!AssignProcessToJobObject(job, GetCurrentProcess())) {
-      int error = Marshal.GetLastWin32Error(); CloseHandle(job); throw new Win32Exception(error);
+  & {
+    $name = [Reflection.AssemblyName]::new('RiATerminal')
+    $assembly = if ($riaDesktop) { [AppDomain]::CurrentDomain.DefineDynamicAssembly($name, 'Run') }
+      else { [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly($name, 'Run') }
+    $builder = $assembly.DefineDynamicModule('Native').DefineType('RiATerminalJob', 'Public,Abstract,Sealed')
+    function Add-JobMethod($name, [type]$result, [type[]]$arguments) {
+      $method = $builder.DefinePInvokeMethod($name, 'kernel32.dll', $name, 'Public,Static,PinvokeImpl', 'Standard',
+        $result, $arguments, 'Winapi', 'Unicode')
+      $method.SetImplementationFlags('PreserveSig')
     }
-    IntPtr parent = OpenProcess(0x100000, false, parentId);
-    if (parent == IntPtr.Zero) throw new Win32Exception();
-    var watcher = new System.Threading.Thread(() => {
-      uint result = WaitForSingleObject(parent, 0xffffffff);
-      CloseHandle(parent);
-      if (result == 0) Environment.Exit(125);
-    });
-    watcher.IsBackground = true; watcher.Start();
+    Add-JobMethod CreateJobObjectW ([IntPtr]) @([IntPtr], [IntPtr])
+    Add-JobMethod SetInformationJobObject ([bool]) @([IntPtr], [int], [byte[]], [uint32])
+    Add-JobMethod GetCurrentProcess ([IntPtr]) @()
+    Add-JobMethod AssignProcessToJobObject ([bool]) @([IntPtr], [IntPtr])
+    Add-JobMethod OpenProcess ([IntPtr]) @([uint32], [bool], [uint32])
+    Add-JobMethod WaitForSingleObject ([uint32]) @([IntPtr], [uint32])
+    $native = $builder.CreateType()
+
+    # JOBOBJECT_EXTENDED_LIMIT_INFORMATION starts with two 64-bit time
+    # limits, then LimitFlags. Set JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+    $length = if ([IntPtr]::Size -eq 8) { 144 } else { 112 }
+    $limits = [byte[]]::new($length)
+    [BitConverter]::GetBytes([uint32]0x2000).CopyTo($limits, 16)
+    $job = $native::CreateJobObjectW([IntPtr]::Zero, [IntPtr]::Zero)
+    if ($job -eq [IntPtr]::Zero) { throw 'Could not create the terminal job.' }
+    if (-not $native::SetInformationJobObject($job, 9, $limits, $length)) { throw 'Could not configure terminal cleanup.' }
+    if (-not $native::AssignProcessToJobObject($job, $native::GetCurrentProcess())) { throw 'Could not join the terminal job.' }
+
+    # A background thread has no PowerShell runspace. Bind the parent
+    # wait and exit calls directly; both handles live until process exit.
+    $parent = $native::OpenProcess(0x100000, $false, ${process.pid})
+    if ($parent -eq [IntPtr]::Zero) { throw 'Could not watch the terminal service.' }
+    $expr = [Linq.Expressions.Expression]
+    $wait = $expr::Call($native.GetMethod('WaitForSingleObject'), $expr::Constant($parent), $expr::Constant([uint32]::MaxValue))
+    $exit = $expr::Call([Environment].GetMethod('Exit'), $expr::Constant(125))
+    $watcher = [Threading.Thread]::new($expr::Lambda([Threading.ThreadStart], $expr::Block($wait, $exit)).Compile())
+    $watcher.IsBackground = $true
+    $watcher.Start()
   }
 `;
 
 // A job owns the shell and ordinary descendant processes. Closing its last
 // handle (including shell termination) kills the remaining members. This is
 // process lifetime management, not a filesystem or network sandbox.
-const jobSource = (store: boolean) => `
+const storeJob = `
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
@@ -65,7 +90,7 @@ public static class RiATerminalJob {
       return job;
     } finally { Marshal.FreeHGlobal(data); }
   }
-  ${store ? storeSupervisor : attachShell}
+  ${storeSupervisor}
 }
 `;
 
@@ -99,11 +124,6 @@ export function encodedPowerShellCommand(scriptBytes?: number | "probe", expecte
   }
   $command = [Text.Encoding]::UTF8.GetString($bytes)
   `;
-  const attach = store ? "" : `
-  Add-Type -TypeDefinition @'
-${jobSource(false)}
-'@
-  [RiATerminalJob]::Attach(${process.pid})`;
   const startup = `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -118,7 +138,7 @@ $riaLabel = $riaName + ' ' + $PSVersionTable.PSVersion.ToString()`;
 try {
   ${check}
   ${encoding}
-  ${attach}
+  ${store ? "" : attachShell}
   ${script}
   $riaStage = 'parse'
   $riaScript = [ScriptBlock]::Create($command)
@@ -145,7 +165,7 @@ try {
 try {
   ${encoding}
   Add-Type -TypeDefinition @'
-${jobSource(true)}
+${storeJob}
 '@
   $worker = @'
 ${worker}
