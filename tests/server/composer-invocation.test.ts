@@ -16,6 +16,7 @@ const chatRoute = await import("@/app/api/chat/route");
 const runRoute = await import("@/app/api/tools/run/route");
 const catalogRoute = await import("@/app/api/tools/route");
 const { createChat } = await import("@/lib/chat/store");
+const { compactionsSettled } = await import("@/lib/chat/compaction");
 const { resolveInvocation } = await import("@/lib/chat/invocation");
 const { saveAssistant } = await import("@/lib/assistants/store");
 const { assistantConfigSchema } = await import("@/lib/assistants/schema");
@@ -26,12 +27,13 @@ const { slashQuery, filterSlashItems } = await import("@/features/chat/slash-men
 
 beforeEach(async (t: TestContext) => {
   t.mock.method(console, "error", () => {}); t.mock.method(console, "info", () => {});
+  await compactionsSettled();
   resetProviderState(); globalThis.__riaRateLimitStore?.clear();
   process.env.APP_RUNTIME = "test"; process.env.OPENROUTER_API_KEY = "offline-fixture-placeholder";
   await db.chat.deleteMany({}); await db.scheduledJob.deleteMany({}); await db.pluginPackage.deleteMany({});
   await seedTestModelPreferences(db);
 });
-after(async () => { await db.$disconnect(); cleanup(); });
+after(async () => { await compactionsSettled(); await db.$disconnect(); cleanup(); });
 
 const usage = { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 10, text: 10, reasoning: 0 } };
 const post = (body: unknown) => chatRoute.POST(new NextRequest("http://localhost/api/chat", { method: "POST", headers: { cookie: localAccessCookie(), "content-type": "application/json" }, body: JSON.stringify(body) }));
@@ -192,4 +194,58 @@ test("a slash opens the menu only where a word could start", () => {
   assert.deepEqual(slashQuery("/搜 索", 2), { query: "搜", start: 0 }, "the caret decides, not the end of the text");
   const item = (label: string, description = "") => ({ key: label, group: "tools" as const, label, description, icon: () => null, run: () => {} });
   assert.deepEqual(filterSlashItems([item("转换文档", "把文件变成 Word"), item("Word 助手"), item("其他")], "word").map(row => row.label), ["Word 助手", "转换文档"]);
+});
+
+test("chat conversion honors the explicit label language only for the selected source and turn", async t => {
+  const { indexDocument } = await import("@/lib/documents/store");
+  const { documentDownload } = await import("@/lib/document-processor/schema");
+  const source = async (name: string) => (await indexDocument({
+    filename: name + ".md", format: "md", byteSize: 48, pages: [{ pageNumber: null, text: "# " + name + "\n\n![用户 Alt](chart.png)" }],
+  })).document;
+  const selected = await source("报表"), other = await source("附录");
+  const choice = { tool: { id: "convertDocument", label: "转换并导出文档" }, document: { id: selected.id, filename: selected.filename }, format: "html", targetLocale: "en-US" };
+  const cases = [
+    { id: selected.id, language: undefined, expected: "en-US", invocation: choice },
+    { id: selected.id, language: "zh-CN", expected: "en-US", invocation: choice },
+    { id: other.id, language: "zh-CN", expected: "zh-CN", invocation: choice },
+    { id: selected.id, language: "zh-CN", expected: "zh-CN", invocation: undefined },
+  ];
+  const calls = script(t, cases.flatMap(({ id, language }) => [
+    { tool: { name: "convertDocument", input: { documentId: id, format: "html", targetLocale: language } } },
+    { text: "Done." },
+  ]));
+  for (const [index, item] of cases.entries()) {
+    const chat = await createChat({ title: "Conversion " + index });
+    const response = await post({ chatId: chat.id, messages: [user("convert-" + index, "请处理这份文档", item.invocation)] });
+    assert.equal(response.status, 200);
+    await wireText(response);
+    if (item.invocation) assert.deepEqual(calls[index * 2].tools, ["convertDocument"]);
+    const answer = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" } });
+    const call = decodePersistedAssistantToolMessage(answer.content)?.tools[0];
+    assert.equal(call?.state, "output-available");
+    const download = documentDownload(call?.output);
+    assert.equal(download?.documentId, item.id);
+    assert.equal(download?.targetLocale, item.expected);
+    assert.ok(download?.downloadUrl.endsWith("&targetLocale=" + item.expected));
+    assert.equal((call?.input as { targetLocale?: string }).targetLocale, item.expected);
+  }
+});
+
+test("conversion settings follow attached documents without affecting other files or the hidden library picker", async () => {
+  const { selectedConversionSchema } = await import("@/lib/chat/invocation");
+  const first = crypto.randomUUID(), second = crypto.randomUUID(), image = crypto.randomUUID();
+  const message = {
+    text: "转换附件", notice: null,
+    files: [first, second, image].map(id => ({ url: "/api/media/" + id, mediaType: id === image ? "image/png" : "application/pdf" })),
+    invocation: { tool: { id: "convertDocument", label: "转换" }, document: { id: "library", filename: "report.md" }, targetLocale: "en-US" as const },
+  };
+  const schema = selectedConversionSchema(message)!;
+  for (const attachmentId of [first, second]) {
+    assert.equal(schema.parse({ attachmentId, format: "html" }).targetLocale, "en-US");
+  }
+  for (const attachmentId of [image, crypto.randomUUID()]) {
+    assert.equal(schema.parse({ attachmentId, format: "html", targetLocale: "zh-CN" }).targetLocale, "zh-CN");
+  }
+  assert.equal(schema.parse({ documentId: "library", format: "html" }).targetLocale, undefined);
+  assert.equal(selectedConversionSchema({ ...message, invocation: { ...message.invocation, targetLocale: undefined } }), undefined);
 });

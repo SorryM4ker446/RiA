@@ -7,6 +7,7 @@ import { getChatModel } from "@/lib/ai/client";
 import { getModelProvider } from "@/lib/models/providers";
 import { getLatestUserMessage, getTextFromUIMessage, interruptedApprovalError } from "@/lib/ai/ui-message";
 import { readMessageNotice } from "@/lib/chat/invocation-schema";
+import { selectedConversionSchema } from "./invocation";
 import { t } from "@/lib/locale";
 import { ApiError, apiErrorPayload, normalizeApiError } from "@/lib/server/api-error";
 import { createModelTools } from "@/tools/execution";
@@ -323,7 +324,8 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     regenerating: !!conversation.regenerationSnapshot, summary: conversation.regenerationSnapshot ? null : stored?.summary,
     covered: !!stored?.coveredIds.length, updates: appliedInstructions(resumedRecords),
   };
-  const request = input.latestUserMessage?.text ?? (input.isApprovalResume ? getLatestUserMessage(messages)?.text : undefined) ?? "";
+  const turnMessage = input.latestUserMessage ?? (input.isApprovalResume ? getLatestUserMessage(messages) : null);
+  const request = turnMessage?.text ?? "";
   // File discovery and image edits constrain their inputs to the last user
   // turn. Keep its original words and applied revisions together on replay too.
   const refreshToolRequest = () => {
@@ -344,6 +346,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     });
   }
   const modelTools = toolsEnabled ? await createModelTools({ onStepRecordFailure: () => { unverified = true; },
+    conversionSchema: selectedConversionSchema(turnMessage),
     captureParentContext: captureBatch, beforeReview: runtime.requirePermission,
     acceptsReportCursor: (id, search, offset): boolean => stepContext.acceptsReportCursor(id, search, offset),
     nextReportCursor: (id, search): number | undefined => stepContext.nextReportCursor(id, search),

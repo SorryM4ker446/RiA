@@ -492,6 +492,7 @@ function directReportCursors(): ReportCursors {
 }
 
 export async function createModelTools(options?: TurnConstraints & { budget?: ContextBudget; modelRef?: ModelRef; chatId?: string | null; toolIds?: string[]; runId?: string | null; usesMemory?: boolean; documentCollections?: string[]; unattended?: boolean; scheduled?: boolean; compactionAllowance?: CompactionAllowance;
+  conversionSchema?: typeof import("@/lib/document-processor/schema").documentConvertSchema;
   acceptsReportCursor?: ReportCursors["accepts"];
   nextReportCursor?: ReportCursors["next"];
   beforeReview?: () => Promise<void>;
@@ -526,6 +527,10 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
     && !(tool.id === "askUser" && options?.unattended)
     && !((EXTERNAL_FILE_TOOLS.has(tool.id) || tool.id === EXTERNAL_FILE_DISCOVERY) && (!options?.chatId || options.scheduled || options.unattended)));
   const ownWords = (messages: ModelMessage[]) => options?.subagent ? options.subagent.userText : userWords(messages);
+  if (options?.conversionSchema) {
+    const conversion = descriptors.findIndex(tool => tool.id === "convertDocument");
+    if (conversion >= 0) descriptors[conversion] = { ...descriptors[conversion], inputSchema: options.conversionSchema };
+  }
 
   // Folder tools are told about the conversation's one workspace, never every
   // granted folder, so the model cannot pick a folder the user did not choose.
