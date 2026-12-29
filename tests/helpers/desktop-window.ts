@@ -6,8 +6,9 @@ import { join, resolve } from "node:path";
 import { startStandaloneServer } from "./standalone-server";
 import { TEST_ACCESS_TOKEN } from "./workspace-entry";
 
-export async function startDesktopWindow(mode: "full" | "performance" = "full") {
-  const server = await startStandaloneServer({ modelFixture: true, desktopScheduler: true });
+export async function startDesktopWindow(mode: "full" | "performance" = "full", provider?: string | { key: string; limit: number }) {
+  const server = await startStandaloneServer({ desktopScheduler: true, ...(typeof provider === "object"
+    ? { metered: provider } : { modelFixture: true, serverEntry: provider }) });
   const profile = join(server.root, "profile");
   const config = join(server.root, "config");
   let desktop: ElectronApplication;
@@ -20,6 +21,7 @@ export async function startDesktopWindow(mode: "full" | "performance" = "full") 
       args: [resolve("tests/helpers/chat-window.cjs"), "--user-data-dir=" + profile],
       env: {
         ...process.env, NODE_OPTIONS: "", DESKTOP_SMOKE_TEST: "0", DESKTOP_FORCE_PACKAGED: "0",
+        RIA_REAL_API_KEY: "", OPENROUTER_API_KEY: "", DEEPSEEK_API_KEY: "",
         RIA_CHAT_TEST_ORIGIN: server.origin, RIA_CHAT_TEST_ROOT: server.root,
         RIA_CHAT_TEST_MODE: mode, DESKTOP_SESSION_TOKEN: TEST_ACCESS_TOKEN,
       },

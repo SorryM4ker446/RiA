@@ -121,7 +121,7 @@ async function readUsage(page: Page, origin: string): Promise<Usage> {
   return { requests: totals.requests, inputTokens: totals.inputTokens ?? 0, outputTokens: totals.outputTokens ?? 0, costUsd: totals.costUsd ?? 0, unknownCostRequests: totals.unknownCostRequests };
 }
 
-async function quota(key: string) {
+export async function quota(key: string) {
   const status = await fetch("https://openrouter.ai/api/v1/key", {
     headers: { Authorization: `Bearer ${key}` }, cache: "no-store", redirect: "error", signal: AbortSignal.timeout(12_000),
   });
