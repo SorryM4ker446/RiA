@@ -490,7 +490,7 @@ test("an unavailable search is shown as skipped in execution details and leaves 
   await page.goto("/chat");
   await expect(page.locator("article").last()).not.toContainText("工具详情");
   const details = await openExecutionDetails(page);
-  await expect(details.getByText("工具详情：webSearch · 已跳过", { exact: true })).toBeVisible();
+  await expect(details.locator('[data-call-id="skipped-search"]').getByText("工具详情：联网搜索 · 已跳过", { exact: true })).toBeVisible();
   await expect(details.getByText(/搜索来源/)).toHaveCount(0);
 });
 
@@ -513,9 +513,11 @@ test("execution details summarize the user request and disclose each tool indepe
   const calls = details.getByRole("region", { name: "工具调用", exact: true }).locator("details");
   await expect(calls).toHaveCount(2);
   await expect(calls.locator("summary")).toHaveText([
-    "工具详情：searchKnowledge · 执行完成",
-    "工具详情：webSearch · 执行完成",
+    "工具详情：知识检索 · 执行完成",
+    "工具详情：联网搜索 · 执行完成",
   ]);
+  await expect(calls.first()).toHaveAttribute("data-call-id", "search-two");
+  await expect(calls.nth(1)).toHaveAttribute("data-call-id", "search-one");
   await calls.first().locator("summary").click();
   await expect(calls.first().getByText("输入参数", { exact: true })).toBeVisible();
   await expect(calls.nth(1)).not.toHaveAttribute("open");
@@ -801,8 +803,9 @@ test("linked run summaries and tool details render as one request instead of dup
   await page.goto("/chat");
   const details = await openExecutionDetails(page);
   await expect(details.locator(".run-record-trigger")).toHaveCount(1);
-  await details.getByText("工具详情：readLocalFile · 执行完成", { exact: true }).click();
-  await expect(details.getByText("Saved file details", { exact: false })).toBeVisible();
+  const call = details.locator('[data-call-id="old-read"]');
+  await call.getByText("工具详情：读取资料文件 · 执行完成", { exact: true }).click();
+  await expect(call.getByText("Saved file details", { exact: false })).toBeVisible();
 });
 
 test("the approval card advances one decision at a time without opening execution records", async ({ page }) => {
@@ -1823,6 +1826,6 @@ for (const width of [1440, 390]) {
     await expect(reasoning).not.toHaveAttribute('open', '');
     await expect(page.locator('.chat-dock')).not.toContainText('查看执行详情');
     const records = await openExecutionDetails(page);
-    await expect(records.getByText('工具详情：createTask · 执行完成', { exact: true })).toBeVisible();
+    await expect(records.locator('[data-call-id="live-call"]').getByText('工具详情：创建任务 · 执行完成', { exact: true })).toBeVisible();
   });
 }

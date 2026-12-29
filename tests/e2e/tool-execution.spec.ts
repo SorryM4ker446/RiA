@@ -38,7 +38,7 @@ test("a task-only response exposes approval, creates the task after approval and
   await approve.click();
   await expect.poll(async () => (await browserData(page, "/api/tasks")).length).toBe(1);
   await openExecutionDetails(page);
-  await expect(page.getByText("工具详情：createTask · 执行完成", { exact: true })).toBeVisible();
+  await expect(page.getByText("工具详情：创建任务 · 执行完成", { exact: true })).toBeVisible();
   // A tool output is streamed before the SDK's end-of-stream persistence callback.
   // Wait for durable history before testing restoration from that history.
   await expect.poll(async () => {
@@ -47,7 +47,7 @@ test("a task-only response exposes approval, creates the task after approval and
   }).toBe(true);
   await page.reload();
   await openExecutionDetails(page);
-  await expect(page.getByText("工具详情：createTask · 执行完成", { exact: true })).toBeVisible();
+  await expect(page.getByText("工具详情：创建任务 · 执行完成", { exact: true })).toBeVisible();
   await expect(approve).toHaveCount(0);
   expect(await browserData(page, "/api/tasks")).toHaveLength(1);
   // Approved as it stood, so it is on and waiting for its time.
@@ -133,12 +133,12 @@ test("autonomous provider search keeps all evidence in execution details", async
   await expect(details.locator(".run-record-trigger").first()).toContainText("已完成");
   await details.getByText(/搜索来源（1）/).click();
   await expect(details.getByRole("link", { name: /Offline official release/ })).toHaveAttribute("href", "https://example.invalid/official-release");
-  await expect(details).toContainText("工具详情：webSearch");
+  await expect(details.getByText("工具详情：联网搜索 · 执行完成", { exact: true })).toBeVisible();
   await details.screenshot({ path: join(tmpdir(), "ria-execution-details-desktop.png"), animations: "disabled" });
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await details.screenshot({ path: join(tmpdir(), "ria-execution-details-mobile.png"), animations: "disabled" });
   await page.reload();
   await openExecutionDetails(page);
-  await expect(page.getByRole("dialog", { name: "执行记录", exact: true })).toContainText("工具详情：webSearch");
+  await expect(page.getByRole("dialog", { name: "执行记录", exact: true }).getByText("工具详情：联网搜索 · 执行完成", { exact: true })).toBeVisible();
 });
