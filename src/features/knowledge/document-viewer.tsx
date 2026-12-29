@@ -2,7 +2,7 @@
 import { DOCUMENT_LIMITS, type DocumentEditRestriction } from "@/lib/documents/types";
 import { useLocale } from "@/lib/locale/client";
 
-import { t, tf, localizeMessage } from "@/lib/locale";
+import { t, tf, localizeMessage, type Locale } from "@/lib/locale";
 
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
@@ -19,7 +19,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { downloadBlob } from "@/lib/download-blob";
 import { getApiErrorMessage } from "@/lib/api-error-message";
-import { exportFilename, formatLabels, type ExportFormat, type ProcessedDocument } from "@/lib/document-processor/schema";
+import { ExportLanguage } from "@/features/document-processor/export-language";
+import { documentExportUrl, exportFilename, formatLabel, type ExportFormat, type ProcessedDocument } from "@/lib/document-processor/schema";
 
 type DocumentView = { contentHash: string; filename: string; editRestriction: DocumentEditRestriction | null; chunks: { id: string; text: string; ordinal: number; pageNumber: number | null }[] };
 function outdatedCitation(document: DocumentView, version?: string) {
@@ -37,6 +38,7 @@ export function DocumentViewer({ id, version }: { id: string; version?: string }
   const [pageIndex, setPageIndex] = useState(0);
   const [saved, setSaved] = useState(false);
   const [view, setView] = useState("source");
+  const [targetLocale, setTargetLocale] = useState<Locale>();
   const [html, setHtml] = useState("");
   const [busy, setBusy] = useState("");
   const [actionError, setActionError] = useState("");
@@ -96,24 +98,33 @@ export function DocumentViewer({ id, version }: { id: string; version?: string }
       setSaved(true);
     });
   }
-  async function exportCopy(format: ExportFormat, signal: AbortSignal) {
-    const response = await fetch("/api/document-processor/export", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ filename: draft!.filename, content: pages.join("\n\n"), syntax: draft!.syntax, format }), signal });
+  async function exportCopy(format: ExportFormat, signal: AbortSignal, language?: Locale) {
+    const response = await fetch("/api/document-processor/export", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ filename: draft!.filename, content: pages.join("\n\n"), syntax: draft!.syntax, format, targetLocale: language }), signal });
     if (!response.ok) throw new Error(getApiErrorMessage(await response.json(), t("ui.knowledge.document-viewer.documentExportFailed")));
     return response;
   }
   function download(format: ExportFormat) {
     void run("export", async signal => {
       const editing = view !== "source" && draft;
-      const response = editing ? await exportCopy(format, signal) : await fetch(`/api/documents/${encodeURIComponent(id)}/export?format=${format}&version=${document!.contentHash}`, { signal });
+      const response = editing ? await exportCopy(format, signal, targetLocale) : await fetch(documentExportUrl({ documentId: id, contentHash: document!.contentHash }, format, targetLocale), { signal });
       if (!response.ok) throw new Error(getApiErrorMessage(await response.json(), t("ui.knowledge.document-viewer.documentExportFailed")));
       const blob = await response.blob();
       if (!signal.aborted) downloadBlob(blob, exportFilename(editing ? draft!.filename : document!.filename, format));
     });
   }
+  function changeLanguage(language?: Locale) {
+    if (language === targetLocale) return;
+    setTargetLocale(language);
+    setHtml("");
+    if (view === "preview") preview(language);
+  }
   function changeView(next: string) {
     setView(next);
-    if (next === "preview" && !html) void run("preview", async signal => {
-      const value = await (await exportCopy("html", signal)).text();
+    if (next === "preview" && !html) preview(targetLocale);
+  }
+  function preview(language?: Locale) {
+    void run("preview", async signal => {
+      const value = await (await exportCopy("html", signal, language)).text();
       if (!signal.aborted) setHtml(value);
     });
   }
@@ -162,10 +173,11 @@ export function DocumentViewer({ id, version }: { id: string; version?: string }
       {editing && !copyOnly && <Button size="sm" disabled={!!busy || !dirty || !hasText || !fits} onClick={save}>
         {busy === "save" ? <Spinner data-icon="inline-start" /> : <Save data-icon="inline-start" />}{busy === "save" ? t("documents.savingEdit") : t("documents.saveEdit")}
       </Button>}
+      <ExportLanguage value={targetLocale} onChange={changeLanguage} disabled={!!busy} />
       <DropdownMenu><DropdownMenuTrigger asChild><Button size="sm" variant="outline" disabled={!ready} aria-label={editing ? t("ui.knowledge.document-viewer.exportCopy") : t("conversationRow.export")}>
         {busy === "export" ? <Spinner data-icon="inline-start" /> : <Download data-icon="inline-start" />}{editing ? t("ui.knowledge.document-viewer.exportCopy") : t("conversationRow.export")}<ChevronDown data-icon="inline-end" />
       </Button></DropdownMenuTrigger><DropdownMenuContent align="start"><DropdownMenuGroup>
-        {(["docx", "md", "txt", "html"] as const).map(format => <DropdownMenuItem key={format} data-document-export={format} onSelect={() => download(format)}>{formatLabels[format]} · .{format}</DropdownMenuItem>)}
+        {(["docx", "md", "txt", "html"] as const).map(format => <DropdownMenuItem key={format} data-document-export={format} onSelect={() => download(format)}>{formatLabel(format)} · .{format}</DropdownMenuItem>)}
       </DropdownMenuGroup></DropdownMenuContent></DropdownMenu>
       {busy && busy !== "save" && <Button size="sm" variant="ghost" onClick={() => { operation.current?.abort(); }}>{t("backups.cancelAction")}</Button>}
     </div>}

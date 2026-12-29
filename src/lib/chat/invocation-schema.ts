@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { documentIdSchema } from "@/lib/documents/types";
-import { exportFormatSchema } from "@/lib/document-processor/schema";
+import { exportFormatSchema, targetLocaleSchema } from "@/lib/document-processor/schema";
 
 /**
  * What the user chose in the composer for one message: at most one tool and any
@@ -12,9 +12,10 @@ import { exportFormatSchema } from "@/lib/document-processor/schema";
 const label = z.string().trim().min(1).max(280);
 export const messageInvocationSchema = z.strictObject({
   tool: z.strictObject({ id: z.string().min(1).max(100), label }).optional(),
-  skills: z.array(z.strictObject({ packageId: z.string().min(1).max(100), skillId: z.string().min(1).max(100), label })).optional(),
+  skills: z.array(z.strictObject({ packageId: z.string().min(1).max(100), skillId: z.string().min(1).max(100), label, bundled: z.literal(true).optional() })).optional(),
   document: z.strictObject({ id: documentIdSchema, filename: label }).optional(),
   format: exportFormatSchema.optional(),
+  targetLocale: targetLocaleSchema.optional(),
 }).refine(value => value.tool || value.skills?.length, "A tool or a skill is required");
 export type MessageInvocation = z.infer<typeof messageInvocationSchema>;
 

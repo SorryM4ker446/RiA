@@ -35,7 +35,7 @@ function documentRuntimeFiles() {
       include(dependency, manifestPath);
     }
   }
-  for (const name of ["pdfjs-dist", "mammoth", "jszip", "tesseract.js", "@tesseract.js-data/eng", "@tesseract.js-data/chi_sim"]) include(name, `${process.cwd()}/package.json`);
+  for (const name of ["pdfjs-dist", "mammoth", "@xmldom/xmldom", "jszip", "tesseract.js", "@tesseract.js-data/eng", "@tesseract.js-data/chi_sim"]) include(name, `${process.cwd()}/package.json`);
   return files;
 }
 

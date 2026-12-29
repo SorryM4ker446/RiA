@@ -49,6 +49,20 @@ settings, heading styles, emphasis, real numbered/bulleted lists, code paragraph
 and table headers/cells. HTML includes standalone document styling and UTF-8.
 No Microsoft Office installation is required for export.
 
+Use **Export label language** beside **Export** or the chat conversion format
+to choose **English** or **简体中文** independently of the interface language.
+The preview and download use that choice for generated image and footnote
+labels. The source text, Markdown alt text, URLs and footnote contents stay
+as written. Changing the label language does not translate the document.
+
+**Default** keeps the existing Chinese labels. When parsing a Word file,
+RiA first checks for an explicit English or Chinese document language in its
+core properties (`dc:language`). An explicit choice overrides that metadata.
+The parser uses the resulting language for generated column names and
+merged-cell annotations. Existing knowledge documents retain their stored
+text, including annotations added at import. Word conversion does not
+extract embedded images, their alt text, review comments or native footnotes.
+
 Conversion uses text structure, not the original visual layout. Images, original
 pagination, headers/footers, merged cells and complex formatting are not preserved.
 PDF extraction order needs human review. External images remain descriptions and
@@ -71,7 +85,7 @@ Two built-in tools work with document content.
 | Tool | Behavior |
 | --- | --- |
 | `readDocument` | Read a knowledge document by `documentId`, with `offset` and `limit` (default 6,000, maximum 12,000 UTF-16 characters); returns page excerpts, a content version and `nextOffset` |
-| `convertDocument` | Prepare a download of a knowledge document (`documentId`) or a PDF or Word attachment (`attachmentId`) as `md`, `txt`, `html` or `docx`; returns a URL and a download button |
+| `convertDocument` | Prepare a download of a knowledge document (`documentId`) or a PDF or Word attachment (`attachmentId`) as `md`, `txt`, `html` or `docx`. The optional `targetLocale` controls generated labels. The tool returns a URL and a download button |
 
 The model can find document IDs through `searchKnowledge`. Access to knowledge
 documents follows the conversation's topic scope. Both tools follow the
@@ -98,12 +112,18 @@ All endpoints use the existing local session, Host/Origin checks and restore gat
 
 | Endpoint | Request / result |
 | --- | --- |
-| `POST /api/document-processor/parse` | Multipart `file` only, 33 MiB envelope. Returns extracted pages, editable content, syntax and limitations |
-| `POST /api/document-processor/export` | JSON `{ filename, content, syntax, format }`, at most 1 MiB; returns attachment bytes with UTF-8 filename metadata |
+| `POST /api/document-processor/parse` | Multipart `file` and optional `targetLocale`, 33 MiB envelope. Returns extracted pages, editable content, syntax, limitations and the selected or detected locale when available |
+| `POST /api/document-processor/export` | JSON `{ filename, content, syntax, format, targetLocale? }`, at most 1 MiB. Returns attachment bytes with UTF-8 filename metadata |
 | `GET /api/document-processor/source/:id` | Current full extracted knowledge document, without original file bytes |
 | `PATCH /api/documents/:id` | Save edited text with the current `contentHash` and a `pages` array of strings in the original page order |
 | `GET /api/documents/:id/export?format=docx&version=<hash>` | Download exactly the named source version; unsupported or duplicate parameters fail |
 | `GET /api/media/:id/export?format=docx` | Convert an existing PDF or Word attachment by its media ID |
+
+The parse and export requests accept `targetLocale` values `zh-CN` and `en-US`.
+For either GET download, append `&targetLocale=en-US` or `&targetLocale=zh-CN`.
+Omit the field to keep the default. Unsupported values and duplicate query
+parameters fail. When exporting a separate parse response, pass its
+`targetLocale` through to the export request to keep the labels consistent.
 
 Parsing shares the document-preview quota of 30 attempts per minute.
 Exports and layout previews share 20 attempts per minute. Saving changes uses

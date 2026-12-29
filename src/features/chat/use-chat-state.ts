@@ -1,5 +1,5 @@
 import { sameMessagePosition, unconfirmedResultFor, type TurnNotice } from "@/features/chat/page-utils";
-import { localizeMessage, t, tf } from "@/lib/locale";
+import { t, tf } from "@/lib/locale";
 import { useChatCommands, waitingChatCommand } from "@/features/commands/chat-commands";
 import { workspaceFetch } from "@/lib/workspace-client";
 import type { ModelMode, UploadableFilePart } from "@/features/chat/page-utils";
@@ -202,7 +202,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
   } = useMediaGeneration({ session, beginDirect, checkAfterDisconnect, isConversationReady, loadChats, setPageError, modelMode, selectedImageModel, selectedVideoModel, textareaRef, onUserMessage: setSentMessage });
   const {
     tools, skills, toolCatalogError, loadToolCatalog, choice, chooseTool, toggleSkill, removeLastChoice, removeTool,
-    setToolDocument, setToolFormat, clearChoice, convertDocuments, compactContext,
+    setToolDocument, setToolFormat, setToolTargetLocale, clearChoice, convertDocuments, compactContext,
   } = useTools({ session, beginDirect, loadChats, modelMode });
 
   // --- what the page is busy with --------------------------------------------------------------
@@ -307,7 +307,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
   const refusal = error && refusedSubmission(error.message);
   const retryChatOnly = !pageError && !preferencesError && refusal?.canChatOnly && refusal.id === state.restoredMessageId &&
     modelMode === "chat" && !isPending && !isWorkspaceSaving && !activeChat?.awaitingApproval &&
-    !choice.tool && !invocationOf(choice, localizeMessage) && !pendingQuestion(messages) && session.hasDraft
+    !choice.tool && !invocationOf(choice) && !pendingQuestion(messages) && session.hasDraft
     ? () => { if (refusal.id === session.restoredMessageId) void onSubmit({ draft: session.getSnapshot().draft, chatOnly: true }); } : undefined;
 
   // --- stopping ---------------------------------------------------------------------------------
@@ -408,7 +408,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
       setPageError(null);
       const restoreChoice = clearChoice();
       try {
-        const { failed } = await convertDocuments({ files: draft.attachments, document: choice.document, format: choice.format, text: "", invocation: invocationOf(choice, localizeMessage)! });
+        const { failed } = await convertDocuments({ files: draft.attachments, document: choice.document, format: choice.format, text: "", invocation: invocationOf(choice)! });
         if (failed) {
           if (sessionRef.current === source && source.getSnapshot().draft === draft) restoreChoice();
         }
@@ -447,7 +447,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     try { transfer = queued ? { draft: queued, release: undefined } : source.takeDraftForSubmission(); }
     catch { setPageError(t("chatState.storageUnavailable")); return; }
     const { draft: taken, release } = transfer;
-    const invocation = modelMode === "chat" && !queued ? invocationOf(choice, localizeMessage) : null;
+    const invocation = modelMode === "chat" && !queued ? invocationOf(choice) : null;
     const workspaceReferences = chatOnly ? undefined : taken.workspaceReferences?.filter(ref => content.includes(workspaceReferenceText(ref.path)));
     const message = { id: queued?.id ?? crypto.randomUUID(), role: "user" as const, metadata: { ...(invocation ? { invocation } : {}),
       ...(workspaceReferences?.length ? { workspaceReferences } : {}), createdAt: new Date().toISOString() }, parts: [...uploadParts, ...(hasContent ? [{ type: "text" as const, text: content }] : [])] };
@@ -801,7 +801,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     setEditingMessageText: actions.setEditingMessageText, editingMessageText: actions.editingMessageText, saveEditedMessage: actions.saveEditedMessage, cancelEditingMessage: actions.cancelEditingMessage,
     attachingImageKey, onReuseImageForEditing, reuseImageActionLabel, addToolApprovalResponse, onStop, onSubmit, canResumeExecution, resumeExecution,
     removeAttachmentAt: (index: number) => { setInputNotice(null); removeAttachmentAt(index); }, isUploadingAttachments, isDraggingFiles: composer.isDraggingFiles, onComposerDragOver: composer.onComposerDragOver, onComposerDragLeave: composer.onComposerDragLeave, onComposerDrop: composer.onComposerDrop,
-    tools, skills, choice, chooseTool, toggleSkill, removeLastChoice, removeTool, setToolDocument, setToolFormat, toolCatalogError: withoutGlobalEcho(toolCatalogError), loadToolCatalog,
+    tools, skills, choice, chooseTool, toggleSkill, removeLastChoice, removeTool, setToolDocument, setToolFormat, setToolTargetLocale, toolCatalogError: withoutGlobalEcho(toolCatalogError), loadToolCatalog,
     setInput, insertWorkspaceReference, handleTextareaKeyDown: composer.handleTextareaKeyDown, onTextareaPaste: composer.onTextareaPaste,
     textareaRef, session, reply, onAttachmentInputChange, fileInputRef, attachments,
     clearAttachments, attachmentNames, selectedImageModel, selectedVideoModel,

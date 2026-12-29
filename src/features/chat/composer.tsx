@@ -1,6 +1,8 @@
 "use client";
 import { useLocale } from "@/lib/locale/client";
-import { localizeMessage, t, tf } from "@/lib/locale";
+import { skillText } from "@/lib/plugins/display";
+import { toolText } from "@/tools/display";
+import { t, tf } from "@/lib/locale";
 import { modelRefKey } from "@/lib/models/preferences-schema";
 import { Button } from "@/components/ui/button";
 import {
@@ -78,6 +80,7 @@ type Props = Pick<
   | "removeTool"
   | "setToolDocument"
   | "setToolFormat"
+  | "setToolTargetLocale"
   | "loadToolCatalog"
   | "toolCatalogError"
   | "assistants"
@@ -170,7 +173,7 @@ export function Composer(props: Props) {
     : modelMode === "video"
       ? t("chat.composer.placeholderVideo")
       : choice.tool?.surface.user
-        ? localizeMessage(choice.tool.surface.user.hint)
+        ? toolText(choice.tool.extensionId ? "extension" : choice.tool.id, "hint", choice.tool.surface.user.hint)
         : choice.skills.length
           ? t("chat.slash.skillHint")
           : pendingQuestion(messages)
@@ -305,6 +308,8 @@ export function Composer(props: Props) {
           onDocumentChange={setToolDocument}
           format={choice.format}
           onFormatChange={setToolFormat}
+          targetLocale={choice.targetLocale}
+          onTargetLocaleChange={props.setToolTargetLocale}
           showFormat={choice.tool?.id === "convertDocument"}
           hasAttachments={attachments.length > 0}
           scope={activeChat?.documentScope}
@@ -397,11 +402,11 @@ function DraftForm({
   const choiceWords: ChoiceWord[] = modelMode !== "chat" ? [] : [
     ...(choice.tool ? [{
       key: choice.tool.id,
-      label: choice.tool.extensionId ? toolLabel(choice.tool) : localizeMessage(choice.tool.displayName),
+      label: toolLabel(choice.tool),
       icon: toolIcon(choice.tool.id, Boolean(choice.tool.extensionId)),
       remove: removeTool,
     }] : []),
-    ...choice.skills.map(skill => ({ key: `${skill.packageId}:${skill.skillId}`, label: skill.name, icon: SKILL_ICON, remove: () => toggleSkill(skill) })),
+    ...choice.skills.map(skill => ({ key: `${skill.packageId}:${skill.skillId}`, label: skillText(skill)?.skillName ?? skill.name, icon: SKILL_ICON, remove: () => toggleSkill(skill) })),
   ];
   const choicesRef = useRef<HTMLDivElement>(null);
   const keepDraftFocus = useRef(false);

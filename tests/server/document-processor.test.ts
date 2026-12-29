@@ -158,3 +158,70 @@ test("a document excerpt across pages names each page's start, once, and its off
   assert.equal(second.text, "第二页的内容。");
   assert.equal(second.nextOffset, 16);
 });
+
+test("generated image and footnote labels preserve mixed-language source text across export formats", async () => {
+  const content = "原文 [^注1]\n\n![本人 Alt](chart.png)\n\n[^注1]: 我的注释 Note";
+  for (const targetLocale of [undefined, "zh-CN", "en-US"] as const) {
+    const input = { filename: "示例", syntax: "markdown", content, targetLocale };
+    const english = targetLocale === "en-US";
+    const image = english ? "[Image: 本人 Alt]" : "[图片：本人 Alt]";
+    const note = english ? "Footnote 注1:" : "注释 注1：";
+    const convert = async (format: string) => Buffer.from((await exportDocument({ ...input, format })).bytes);
+    const html = (await convert("html")).toString();
+    assert.ok(html.includes('<html lang="' + (targetLocale ?? "zh-CN") + '">'));
+    const zip = await JSZip.loadAsync(await convert("docx"));
+    const word = await zip.file("word/document.xml")!.async("string");
+    for (const text of [html, word]) {
+      for (const literal of [image, note, "原文", "我的注释 Note"]) assert.ok(text.includes(literal), literal);
+    }
+    assert.ok((await convert("txt")).toString().includes(image));
+    assert.equal((await convert("md")).toString(), content);
+    if (targetLocale) {
+      assert.ok((await zip.file("docProps/core.xml")!.async("string")).includes("<dc:language>" + targetLocale + "</dc:language>"));
+      assert.match(await zip.file("_rels/.rels")!.async("string"), /Target="docProps\/core.xml"/);
+    } else assert.equal(zip.file("docProps/core.xml"), null);
+  }
+});
+
+test("Word table labels prefer the explicit target, then a single valid document language, then Chinese", async () => {
+  const zip = await JSZip.loadAsync(await wordTableDocument([["原始列", "总计 25"]], false));
+  const parse = async (languageXml: string, targetLocale?: string) => {
+    zip.file("docProps/core.xml", '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:d="http://purl.org/dc/elements/1.1/">' + languageXml + '</cp:coreProperties>');
+    const form = new FormData();
+    form.set("file", new File([await zip.generateAsync({ type: "arraybuffer" })], "原始.docx"));
+    if (targetLocale) form.set("targetLocale", targetLocale);
+    return parseRoute.POST(request("/api/document-processor/parse", form));
+  };
+  const english = "<d:language>en-GB</d:language>";
+  for (const [xml, override, expected] of [
+    [english, undefined, "en-US"], [english, "zh-CN", "zh-CN"], ["<d:language>zh-Hant</d:language>", "en-US", "en-US"],
+    [english + english, undefined, undefined], ["<d:language>?</d:language>", undefined, undefined],
+    ["<d:language>fr-FR</d:language>", undefined, undefined], [english + " ".repeat(65536), undefined, undefined],
+  ] as const) {
+    const response = await parse(xml, override);
+    assert.equal(response.status, 200, await response.clone().text());
+    const { data } = await response.json();
+    assert.equal(data.targetLocale, expected);
+    assert.ok(data.content.includes(expected === "en-US" ? "| Column 1 | Column 2 |" : "| 列 1 | 列 2 |"));
+    assert.ok(data.content.includes("| 原始列 | 总计 25 |"));
+  }
+  assert.equal((await parse(english, "fr-FR")).status, 400);
+});
+
+test("a document tool download binds the target language and rejects stale or ambiguous options", async () => {
+  const { document } = await seed();
+  const tools = await createChatToolSet({ toolIds: ["convertDocument"] });
+  const output = await tools.convertDocument.execute!({ documentId: document.id, format: "html", targetLocale: "en-US" }, { toolCallId: "export", messages: [] });
+  const file = documentDownload(output);
+  assert.ok(file);
+  assert.equal(file.targetLocale, "en-US");
+  assert.ok(file.downloadUrl.endsWith("&targetLocale=en-US"));
+  assert.equal(documentDownload({ ...file, targetLocale: "zh-CN" }), null);
+  const get = (url: string) => downloadRoute.GET(request(url), context(document.id));
+  const response = await get(file.downloadUrl);
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /\[Image: 图示\]/);
+  assert.equal((await get(file.downloadUrl + "&targetLocale=zh-CN")).status, 400);
+  assert.equal((await get(file.downloadUrl.replace("en-US", "nl-NL"))).status, 400);
+  assert.equal((await get(file.downloadUrl.replace(file.contentHash!, "0".repeat(64)))).status, 409);
+});

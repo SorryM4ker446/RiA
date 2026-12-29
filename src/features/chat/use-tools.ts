@@ -1,8 +1,10 @@
-import { localizeMessage, t, tf } from "@/lib/locale";
+import { skillText } from "@/lib/plugins/display";
+import { toolText } from "@/tools/display";
+import { getLocale, t, tf, type Locale } from "@/lib/locale";
 import type { ModelMode, UploadableFilePart } from "@/features/chat/page-utils";
 import { encodePersistedAssistantToolMessage, encodePersistedUserMessage, type PersistedAssistantToolItem } from "@/lib/ai/ui-message";
 import type { MessageInvocation } from "@/lib/chat/invocation-schema";
-import { formatLabels, type ExportFormat } from "@/lib/document-processor/schema";
+import { formatLabel, type ExportFormat } from "@/lib/document-processor/schema";
 import { assetIdFromUrl } from "@/lib/media/message-codec";
 import { UIMessage } from "ai";
 import { DRAFT_CHAT, type BeginDirect, type ConversationSession } from "./conversation-session";
@@ -13,25 +15,28 @@ import type { SkillCatalogItem, ToolCatalogItem, ToolDocumentSelection } from "@
 import { COMPACT_CONTEXT_TOOL } from "@/lib/chat/compact-context";
 
 /** What the composer has chosen for the next message: at most one tool, and any number of skills. */
-export type ComposerChoice = { tool: ToolCatalogItem | null; skills: SkillCatalogItem[]; document: ToolDocumentSelection | null; format: ExportFormat };
+export type ComposerChoice = { tool: ToolCatalogItem | null; skills: SkillCatalogItem[]; document: ToolDocumentSelection | null; format: ExportFormat; targetLocale?: Locale };
 export const EMPTY_CHOICE: ComposerChoice = { tool: null, skills: [], document: null, format: "docx" };
 /** The tool that needs a document chosen beside the text. */
 export const DOCUMENT_TOOLS = new Set(["readDocument", "convertDocument"]);
 
-export const toolLabel = (tool: ToolCatalogItem) => tool.extensionName ? tool.displayName.slice(tool.extensionName.length + 3) || tool.displayName : tool.displayName;
+export function toolLabel(tool: ToolCatalogItem, locale = getLocale()) {
+  if (!tool.extensionId) return toolText(tool.id, "displayName", tool.displayName, locale);
+  return tool.extensionName ? tool.displayName.slice(tool.extensionName.length + 3) || tool.displayName : tool.displayName;
+}
 
 export function catalogToolName(tools: readonly ToolCatalogItem[], id: string) {
   const tool = tools.find(item => item.id === id);
-  return tool ? (tool.extensionId ? toolLabel(tool) : localizeMessage(tool.displayName)) : null;
+  return tool ? toolLabel(tool) : toolText(id, "displayName", "") || null;
 }
 
-export function invocationOf(choice: ComposerChoice, localize: (value: string) => string): MessageInvocation | null {
+export function invocationOf(choice: ComposerChoice): MessageInvocation | null {
   if (!choice.tool && !choice.skills.length) return null;
   return {
-    ...(choice.tool ? { tool: { id: choice.tool.id, label: choice.tool.extensionId ? toolLabel(choice.tool) : localize(choice.tool.displayName) } } : {}),
-    ...(choice.skills.length ? { skills: choice.skills.map(skill => ({ packageId: skill.packageId, skillId: skill.skillId, label: skill.name })) } : {}),
+    ...(choice.tool ? { tool: { id: choice.tool.id, label: toolLabel(choice.tool) } } : {}),
+    ...(choice.skills.length ? { skills: choice.skills.map(skill => ({ packageId: skill.packageId, skillId: skill.skillId, label: skillText(skill)?.skillName ?? skill.name, ...(skill.bundled ? { bundled: skill.bundled } : {}) })) } : {}),
     ...(choice.tool && DOCUMENT_TOOLS.has(choice.tool.id) && choice.document ? { document: { id: choice.document.id, filename: choice.document.filename } } : {}),
-    ...(choice.tool?.id === "convertDocument" ? { format: choice.format } : {}),
+    ...(choice.tool?.id === "convertDocument" ? { format: choice.format, ...(choice.targetLocale ? { targetLocale: choice.targetLocale } : {}) } : {}),
   };
 }
 
@@ -82,6 +87,7 @@ export function useTools({ session, beginDirect, loadChats, modelMode }: Options
   const removeTool = useCallback(() => setChoice(current => ({ ...current, tool: null, document: null })), []);
   const setToolDocument = useCallback((document: ToolDocumentSelection | null) => setChoice(current => ({ ...current, document })), []);
   const setToolFormat = useCallback((format: ExportFormat) => setChoice(current => ({ ...current, format })), []);
+  const setToolTargetLocale = useCallback((targetLocale?: Locale) => setChoice(current => ({ ...current, targetLocale })), []);
   // Restoring a failed operation must not displace a later choice, even if
   // the user switched away and back or cleared that later choice again.
   const clearChoice = useCallback((messageId?: string) => {
@@ -100,10 +106,12 @@ export function useTools({ session, beginDirect, loadChats, modelMode }: Options
    * is its own call: one unreadable file does not cost the others their result.
    */
   async function convertDocuments(params: { files: UploadableFilePart[]; document: ToolDocumentSelection | null; format: ExportFormat; text: string; invocation: MessageInvocation }) {
+    const targetLocale = params.invocation.targetLocale;
+    const options = { format: params.format, ...(targetLocale ? { targetLocale } : {}) };
     const sources = params.files.length
-      ? params.files.map(file => ({ label: file.filename || t("mediaGen.untitledFile"), input: { attachmentId: assetIdFromUrl(file.url) ?? "", format: params.format } }))
-      : params.document ? [{ label: params.document.filename, input: { documentId: params.document.id, format: params.format } }] : [];
-    const text = params.text || tf("chat.convert.request", { format: formatLabels[params.format] });
+      ? params.files.map(file => ({ label: file.filename || t("mediaGen.untitledFile"), input: { attachmentId: assetIdFromUrl(file.url) ?? "", ...options } }))
+      : params.document ? [{ label: params.document.filename, input: { documentId: params.document.id, ...options } }] : [];
+    const text = params.text || tf("chat.convert.request", { format: formatLabel(params.format) });
     const { target, finish } = await beginDirect("conversion", sources[0]?.label ?? text);
     const { id: chatId, chat } = target;
     const userMessageId = crypto.randomUUID(), assistantMessageId = crypto.randomUUID();
@@ -150,5 +158,5 @@ export function useTools({ session, beginDirect, loadChats, modelMode }: Options
     return (await chatApi.runTool(COMPACT_CONTEXT_TOOL, focus ? { focus } : {}, session.id)).data as { status: "compacted" | "nothing"; freedTokens: number };
   }
 
-  return { compactContext, tools, skills, toolCatalogError, loadToolCatalog, choice, setChoice, chooseTool, toggleSkill, removeLastChoice, removeTool, setToolDocument, setToolFormat, clearChoice, convertDocuments };
+  return { compactContext, tools, skills, toolCatalogError, loadToolCatalog, choice, setChoice, chooseTool, toggleSkill, removeLastChoice, removeTool, setToolDocument, setToolFormat, setToolTargetLocale, clearChoice, convertDocuments };
 }

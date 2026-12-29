@@ -1,5 +1,5 @@
 import { db } from "@/db";
-import { parseDocument } from "@/lib/documents/parser";
+import { parseDocumentForImport } from "@/lib/documents/parser";
 import { hashDocumentContent } from "@/lib/documents/chunks";
 import { documentPagesSchema, type DocumentFormat, type DocumentPage } from "@/lib/documents/types";
 import { DOCUMENT_ATTACHMENT_TYPES, isDocumentAttachment } from "@/lib/media/limits";
@@ -9,15 +9,15 @@ import { htmlDocument, parseContent, plainText, exportCsp } from "./ast";
 import { wordDocument } from "./docx";
 import { conversionNotes, contentTypes, exportFilename, exportRequestSchema, processorTextSchema, type ProcessedDocument } from "./schema";
 
-import { t } from "@/lib/locale";
+import { t, type Locale } from "@/lib/locale";
 function processed(filename: string, format: string, pages: DocumentPage[], forEditing = false): ProcessedDocument {
   const text = pages.map(page => page.text).join("\n\n");
   const content = forEditing ? text : processorTextSchema.parse(text);
   return { filename, format, pages, content, syntax: ["md", "docx"].includes(format) ? "markdown" : "plain", characterCount: content.length, contentHash: hashDocumentContent(JSON.stringify(pages)), notes: conversionNotes() };
 }
-export async function processUpload(input: { filename: string; format: DocumentFormat; file: File }, signal?: AbortSignal) {
-  const pages = await parseDocument(new Uint8Array(await input.file.arrayBuffer()), input.format, signal, { escapeMarkdown: true });
-  signal?.throwIfAborted(); return processed(input.filename, input.format, pages);
+export async function processUpload(input: { filename: string; format: DocumentFormat; file: File; targetLocale?: Locale }, signal?: AbortSignal) {
+  const { pages, targetLocale } = await parseDocumentForImport(new Uint8Array(await input.file.arrayBuffer()), input.format, signal, { escapeMarkdown: true, targetLocale: input.targetLocale });
+  signal?.throwIfAborted(); return { ...processed(input.filename, input.format, pages), ...(targetLocale ? { targetLocale } : {}) };
 }
 export async function loadProcessorDocument(id: string, options: { collections?: string[]; version?: string; forEditing?: boolean } = {}) {
   const row = await db.knowledgeDocument.findUnique({ where: { id }, select: { id: true, filename: true, format: true, pages: true, contentHash: true, collection: true } });
@@ -26,18 +26,18 @@ export async function loadProcessorDocument(id: string, options: { collections?:
   return { ...processed(row.filename, row.format, documentPagesSchema.parse(row.pages), options.forEditing), source: { id: row.id, contentHash: row.contentHash } };
 }
 /** A document attached to a conversation, read the way an uploaded document is. */
-export async function loadAttachmentDocument(id: string, signal?: AbortSignal) {
+export async function loadAttachmentDocument(id: string, signal?: AbortSignal, targetLocale?: Locale) {
   const asset = await getMediaAsset(id);
   if (asset.kind !== "attachment" || !isDocumentAttachment(asset.mediaType)) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.documentProcessor.pdfOrWordOnly") });
   const format: DocumentFormat = asset.mediaType === DOCUMENT_ATTACHMENT_TYPES[0] ? "pdf" : "docx";
-  const pages = await parseDocument(new Uint8Array(await readMediaAsset(asset)), format, signal, { escapeMarkdown: true });
+  const parsed = await parseDocumentForImport(new Uint8Array(await readMediaAsset(asset)), format, signal, { escapeMarkdown: true, targetLocale });
   signal?.throwIfAborted();
-  return processed(asset.description || `document.${format}`, format, pages);
+  return { ...processed(asset.description || `document.${format}`, format, parsed.pages), ...(parsed.targetLocale ? { targetLocale: parsed.targetLocale } : {}) };
 }
 export async function exportDocument(raw: unknown, signal?: AbortSignal) {
   const input = exportRequestSchema.parse(raw);
   signal?.throwIfAborted();
-  const tree = parseContent(input.content, input.syntax);
+  const tree = parseContent(input.content, input.syntax, input.targetLocale);
   const text = input.format === "md" ? input.syntax === "markdown" ? input.content : input.content.replace(/([\\`*_{}\[\]<>()#+\-.!|~])/g, "\\$1")
     : input.format === "txt" ? input.syntax === "plain" ? input.content : plainText(tree.root, tree).trimEnd()
     : input.format === "html" ? htmlDocument(tree, input.filename, input.syntax) : null;

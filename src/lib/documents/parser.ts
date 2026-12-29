@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { DOCUMENT_LIMITS, documentPagesSchema, type DocumentFormat, type DocumentPage } from "@/lib/documents/types";
 import { DOCUMENT_PARSER_WORKER, documentParserMessages } from "@/lib/documents/parser-worker";
-import { t } from "@/lib/locale";
+import { t, type Locale } from "@/lib/locale";
 import { ApiError, failComponentLoad } from "@/lib/server/api-error";
 
 // Workers run outside Turbopack; resolve with native Node, not bundled module IDs.
@@ -18,6 +18,7 @@ function readerPaths(format: DocumentFormat) {
     };
     if (format === "docx") return {
       mammothPath: runtimeRequire.resolve("mammoth"),
+      xmlPath: runtimeRequire.resolve("@xmldom/xmldom"),
       zipPath: runtimeRequire.resolve("jszip"),
     };
     return {};
@@ -38,7 +39,10 @@ export function validateDocumentFile(file: File): { filename: string; format: Do
   return { filename, format: format as DocumentFormat };
 }
 
-export async function parseDocument(bytes: Uint8Array, format: DocumentFormat, signal?: AbortSignal, options?: { escapeMarkdown?: boolean }): Promise<DocumentPage[]> {
+type ParseOptions = { escapeMarkdown?: boolean; targetLocale?: Locale };
+type ParsedDocument = { pages: DocumentPage[]; ocrPages: number[]; targetLocale?: Locale };
+
+export async function parseDocument(bytes: Uint8Array, format: DocumentFormat, signal?: AbortSignal, options?: ParseOptions): Promise<DocumentPage[]> {
   return (await parseDocumentForImport(bytes, format, signal, options)).pages;
 }
 
@@ -48,7 +52,7 @@ export async function parseDocument(bytes: Uint8Array, format: DocumentFormat, s
  * `allowTextless`, a PDF with no text at all imports with no text yet instead of
  * being refused.
  */
-export async function parseDocumentForImport(bytes: Uint8Array, format: DocumentFormat, signal?: AbortSignal, options?: { escapeMarkdown?: boolean; allowTextless?: boolean }): Promise<{ pages: DocumentPage[]; ocrPages: number[] }> {
+export async function parseDocumentForImport(bytes: Uint8Array, format: DocumentFormat, signal?: AbortSignal, options?: ParseOptions & { allowTextless?: boolean }): Promise<ParsedDocument> {
   if (!bytes.length || bytes.length > DOCUMENT_LIMITS.fileBytes) throw new ApiError({ code: "PAYLOAD_TOO_LARGE", message: t("lib.documents.invalidSize") });
   if ((format === "pdf" && Buffer.from(bytes.subarray(0, 5)).toString() !== "%PDF-") || (format === "docx" && (bytes[0] !== 0x50 || bytes[1] !== 0x4b))) {
     throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.documents.magicMismatch") });
@@ -65,14 +69,14 @@ export async function parseDocumentForImport(bytes: Uint8Array, format: Document
       // runs at module load, before useSystemFonts: false can take effect.
       eval: true, execArgv: [], env: { DISABLE_SYSTEM_FONTS_LOAD: "1" }, stdout: true, stderr: true,
       resourceLimits: { maxOldGenerationSizeMb: 256, maxYoungGenerationSizeMb: 32 },
-      workerData: { bytes, format, escapeMarkdown: options?.escapeMarkdown ?? false, allowTextless: options?.allowTextless ?? false, limits: DOCUMENT_LIMITS, messages: documentParserMessages(),
+      workerData: { bytes, format, targetLocale: options?.targetLocale, escapeMarkdown: options?.escapeMarkdown ?? false, allowTextless: options?.allowTextless ?? false, limits: DOCUMENT_LIMITS, messages: documentParserMessages(),
         ...readerPaths(format),
       },
     });
     worker.stdout?.resume();
     worker.stderr?.resume();
     const activeWorker = worker;
-    return await new Promise<{ pages: DocumentPage[]; ocrPages: number[] }>((resolve, reject) => {
+    return await new Promise<ParsedDocument>((resolve, reject) => {
       const timeout = setTimeout(() => {
         // Fixed phase names locate a stalled worker without retaining document
         // names, contents or dependency error strings in diagnostics.
@@ -80,7 +84,7 @@ export async function parseDocumentForImport(bytes: Uint8Array, format: Document
         finish(new ApiError({ code: "TIMEOUT", message: t("lib.documents.parseTimeout") }));
       }, DOCUMENT_LIMITS.parseTimeoutMs);
       const abort = () => finish(new ApiError({ code: "VALIDATION_ERROR", message: t("lib.documents.importCancelled") }));
-      function finish(error?: Error, result?: { pages: DocumentPage[]; ocrPages: number[] }) {
+      function finish(error?: Error, result?: ParsedDocument) {
         clearTimeout(timeout);
         signal?.removeEventListener("abort", abort);
         if (error) reject(error); else resolve(result!);
@@ -94,7 +98,8 @@ export async function parseDocumentForImport(bytes: Uint8Array, format: Document
         else {
           const parsed = documentPagesSchema.safeParse(result.pages);
           const ocrPages = Array.isArray(result.ocrPages) && result.ocrPages.every((page: unknown) => Number.isInteger(page) && (page as number) >= 1 && (page as number) <= DOCUMENT_LIMITS.pages) ? result.ocrPages as number[] : null;
-          if (parsed.success && ocrPages) finish(undefined, { pages: parsed.data, ocrPages });
+          const locale = result.targetLocale;
+          if (parsed.success && ocrPages && (!locale || locale === "en-US" || locale === "zh-CN")) finish(undefined, { pages: parsed.data, ocrPages, ...(locale ? { targetLocale: locale } : {}) });
           else finish(new ApiError({ code: "VALIDATION_ERROR", message: t("lib.documents.invalidText") }));
         }
       });
