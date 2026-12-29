@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, linkSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
 import { asSchema } from "ai";
+import type { TerminalSources } from "@/lib/terminal/environment";
 import { createTestDatabase } from "../helpers/database";
 import { createTempDirectory } from "../helpers/temp-directory";
 
@@ -35,7 +36,16 @@ function environment(t: TestContext, values: Record<string, string>) {
   }
 }
 
+function inspectionRoot(t: TestContext, prefix: string) {
+  const { root, remove } = createTempDirectory(prefix);
+  t.after(remove);
+  // Match the real path a directory grant supplies even if TEMP uses DOS names.
+  return realpathSync.native(root);
+}
+
 async function workspace(t: TestContext) {
+  // Keep the inherited spelling for PATH. A grant canonicalizes the project
+  // independently, and PowerShell can expand a short name for a .ps1 script.
   const { root, remove } = createTempDirectory("ria-inspection-");
   t.after(remove);
   const project = join(root, "project");
@@ -139,7 +149,8 @@ test("an ordinary command skips version reads while a requested script lookup re
   assert.equal(getTerminalSession(pending.binding!.sessionId).toolResolution, undefined);
   const result = await inspect("pnpm.ps1");
   assert.equal(result.toolResolution?.selected?.kind, "ExternalScript");
-  assert.equal(result.toolResolution?.selected?.target, join(bin, "pnpm.ps1"));
+  assert.equal(result.toolResolution?.selected?.target, realpathSync.native(join(bin, "pnpm.ps1")));
+  assert.equal(result.toolResolution?.selected?.pathSource, "launch");
   assert.deepEqual(result.toolResolution?.requirements, [
     { file: ".nvmrc", fields: { version: "lts/*" } },
     { file: "package.json", fields: {
@@ -261,8 +272,7 @@ test("a proposed inspection retains the reviewed command, shell and directory un
 });
 
 test("requirement discovery stops at the workspace and never follows a linked or malformed manifest", async t => {
-  const { root, remove } = createTempDirectory("ria-inspection-declarations-");
-  t.after(remove);
+  const root = inspectionRoot(t, "ria-inspection-declarations-");
   const project = join(root, "app");
   mkdirSync(project);
   writeFileSync(join(root, ".nvmrc"), "22");
@@ -286,8 +296,7 @@ test("requirement discovery stops at the workspace and never follows a linked or
 });
 
 test("version files omit comments and bound every reported version independently of the manifest size", async t => {
-  const { root, remove } = createTempDirectory("ria-inspection-versions-");
-  t.after(remove);
+  const root = inspectionRoot(t, "ria-inspection-versions-");
   writeFileSync(join(root, ".nvmrc"), "# staging notes\nv22.6.1  # internal-only\n");
   writeFileSync(join(root, ".python-version"), "3.11.9\n# internal-only\n");
   writeFileSync(join(root, "package.json"), JSON.stringify({ packageManager: "pnpm@" + "8".repeat(4096) }));
@@ -301,8 +310,7 @@ test("version files omit comments and bound every reported version independently
 });
 
 test("cancellation during the last manifest read discards its result", async t => {
-  const { root, remove } = createTempDirectory("ria-inspection-cancel-");
-  t.after(remove);
+  const root = inspectionRoot(t, "ria-inspection-cancel-");
   const file = join(root, "package.json");
   writeFileSync(file, JSON.stringify({ engines: { node: "20" } }));
   const controller = new AbortController();
@@ -320,6 +328,44 @@ test("cancellation during the last manifest read discards its result", async t =
   await assert.rejects(projectRequirements(root, root, "node", controller.signal), { name: "AbortError" });
 });
 
+test("expanded script paths keep the first PATH source and environment location without rewriting the launch environment", async t => {
+  const alias = "C:\\Users\\EXAMPL~1";
+  const home = "C:\\Users\\Example User";
+  const first = alias + "\\venv\\Scripts", duplicate = home + "\\venv\\Scripts";
+  const launch = { PATH: first, VIRTUAL_ENV: '"' + alias + '\\venv"', PYTHONPATH: alias + "\\other" };
+  const sources = mergeConfiguredTerminalEnvironment(launch, {
+    PATH: { machine: { value: duplicate, expandable: false }, user: null },
+  });
+  const lookup = t.mock.method(fs, "realpath", async () => home);
+  syncBuiltinESMExports();
+  t.after(() => { lookup.mock.restore(); syncBuiltinESMExports(); });
+  const target = duplicate + "\\python.ps1";
+  const env = { ...sources.env, PATH: sources.search.join(";") };
+  const result = await toolResolution("python.ps1", "ExternalScript|python.ps1|" + target, env,
+    { ...sources, configuration: "read" }, []);
+  assert.equal(result.selected?.target, target);
+  assert.equal(result.selected?.pathSource, "launch");
+  assert.deepEqual(result.selected?.locations, ["VIRTUAL_ENV"]);
+  assert.deepEqual(env, { ...launch, PATH: first + ";" + duplicate });
+  assert.deepEqual(lookup.mock.calls.map(call => String(call.arguments[0]).toLowerCase()), [alias.toLowerCase()]);
+});
+
+test("a failed DOS name lookup keeps literal matches and respects cancellation without resolving network shares", async t => {
+  const controller = new AbortController();
+  const entry = "C:\\TOOLCH~1\\bin";
+  const launch = { PATH: "\\\\files\\SERVER~1;" + entry };
+  const sources = mergeConfiguredTerminalEnvironment(launch, {});
+  const lookup = t.mock.method(fs, "realpath", async () => { throw new Error("offline"); });
+  syncBuiltinESMExports();
+  t.after(() => { lookup.mock.restore(); syncBuiltinESMExports(); });
+  const inspect = () => toolResolution("node", "Application|node.exe|" + entry + "\\node.exe", sources.env,
+    { ...sources, configuration: "read" }, [], controller.signal);
+  assert.equal((await inspect()).selected?.pathSource, "launch");
+  assert.equal(lookup.mock.callCount(), 1);
+  lookup.mock.mockImplementation(async () => { controller.abort(); throw new Error("cancelled"); });
+  await assert.rejects(inspect(), { name: "AbortError" });
+});
+
 test("launch, configured and unavailable environment sources remain distinguishable without values", async t => {
   const setting = (value: string) => ({ value, expandable: false });
   const sources = mergeConfiguredTerminalEnvironment({ Path: "C:\\bin", VIRTUAL_ENV: "" }, {
@@ -335,17 +381,14 @@ test("launch, configured and unavailable environment sources remain distinguisha
   assert.equal(sources.variable("NVM_HOME").effective, "user");
   assert.equal(sources.variable("VOLTA_HOME").effective, "machine");
   assert.equal(sources.variable("PYENV_HOME").effective, "absent");
-  const { root, remove } = createTempDirectory("ria-inspection-environment-");
-  t.after(remove);
-  let observed = false;
-  await resolveTerminalEnvironment(join(root, "missing-shell.exe"), sources.env, undefined, unavailable => {
-    const info = toolResolution("node", "Application|node.exe|C:\\WindowsApps\\node.exe", sources.env, unavailable, []);
-    observed = true;
-    assert.equal(info.configuration, "unavailable");
-    assert.equal(info.variables.NVM_HOME.user, null);
-    assert.equal(info.variables.NVM_HOME.machine, null);
-    assert.equal(info.selected?.possibleAppAlias, true);
-    assert.doesNotMatch(JSON.stringify(info), /override|default|shared|unused/);
-  });
-  assert.equal(observed, true);
+  const root = inspectionRoot(t, "ria-inspection-environment-");
+  let unavailable: TerminalSources | undefined;
+  const env = await resolveTerminalEnvironment(join(root, "missing-shell.exe"), sources.env, undefined, value => { unavailable = value; });
+  assert.ok(unavailable);
+  const info = await toolResolution("node", "Application|node.exe|C:\\WindowsApps\\node.exe", env, unavailable, []);
+  assert.equal(info.configuration, "unavailable");
+  assert.equal(info.variables.NVM_HOME.user, null);
+  assert.equal(info.variables.NVM_HOME.machine, null);
+  assert.equal(info.selected?.possibleAppAlias, true);
+  assert.doesNotMatch(JSON.stringify(info), /override|default|shared|unused/);
 });

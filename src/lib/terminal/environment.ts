@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { stat } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -58,6 +58,29 @@ const pathKey = (entry: string) => {
   const normalized = path.win32.normalize(unquotePath(entry)).toLowerCase();
   return normalized === path.win32.parse(normalized).root ? normalized : normalized.replace(/\\+$/, "");
 };
+
+// PowerShell can expand DOS names for scripts while keeping them for native
+// tools. Resolve only the short prefixes needed for this inspection. Never
+// replace the actual PATH entries, reorder them or follow the tool itself.
+export async function inspectionPathKey(entries: string[], signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const prefix = (key: string) => /^[a-z]:\\.*~\d+(?:\.[^\\.]{1,3})?(?=\\|$)/.exec(key)?.[0];
+  const expanded = new Map<string, string>();
+  for (const entry of entries) {
+    const short = prefix(pathKey(entry));
+    if (!short || expanded.has(short)) continue;
+    signal?.throwIfAborted();
+    const full = await realpath(short).catch(() => short);
+    signal?.throwIfAborted();
+    expanded.set(short, pathKey(full));
+  }
+  return (entry: string) => {
+    const key = pathKey(entry);
+    const short = prefix(key);
+    return short ? (expanded.get(short) ?? short) + key.slice(short.length) : key;
+  };
+}
+
 export function mergeConfiguredTerminalEnvironment(launch: Readonly<Record<string, string | undefined>>, configured: Configured) {
   const inherited = Object.fromEntries(Object.entries(launch).map(([key, value]) => [key.toUpperCase(), value])) as NodeJS.ProcessEnv;
   const env = { ...inherited };
@@ -113,9 +136,9 @@ export function mergeConfiguredTerminalEnvironment(launch: Readonly<Record<strin
     if (scope === "machine") machineEnd = search.length;
   }
   // Query the same merge used for the child, without returning a snapshot.
-  function pathSource(directory: string) {
-    const key = pathKey(directory);
-    const index = search.findIndex(entry => pathKey(entry) === key);
+  function pathSource(directory: string, keyOf = pathKey) {
+    const key = keyOf(directory);
+    const index = search.findIndex(entry => keyOf(entry) === key);
     return index < 0 ? "unknown" : index < launchCount ? "launch" : index < machineEnd ? "machine" : "user";
   }
   function variable(name: string, available = true) {

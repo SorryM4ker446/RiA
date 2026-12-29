@@ -507,10 +507,11 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
       await resolveCommandDirectory(input, signal);
       await options.verifyWorkspaceTarget?.();
       const requirements = await projectRequirements(grant.realPath, binding.cwd, inspection, signal);
+      const resolution = await toolResolution(inspection, view.stdout, env, sources, requirements, signal);
       await resolveCommandDirectory(input, signal);
       await options.verifyWorkspaceTarget?.();
       signal?.throwIfAborted();
-      if (!stopping) view.toolResolution = toolResolution(inspection, view.stdout, env, sources, requirements);
+      if (!stopping) view.toolResolution = resolution;
     }
   } catch (error) {
     if (!child && (signal?.aborted || stopping)) return await finishBeforeLaunch();

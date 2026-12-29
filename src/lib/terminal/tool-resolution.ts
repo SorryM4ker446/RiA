@@ -3,7 +3,7 @@ import { LOCAL_FILE_LIMITS, LocalFileRefused } from "@/lib/local-files/limits";
 import { isSameOrInside, resolveProjectFile } from "@/lib/local-files/safe-path";
 import { readBoundVersion } from "@/lib/project-files/service";
 import { decodeProjectText } from "@/lib/project-files/text";
-import type { TerminalSources } from "./environment";
+import { inspectionPathKey, type TerminalSources } from "./environment";
 
 function family(name: string) {
   const base = name.toLowerCase().replace(/\.(?:exe|cmd|bat|ps1)$/, "");
@@ -98,27 +98,35 @@ export async function projectRequirements(root: string, cwd: string, tool: strin
   return results;
 }
 
-export function toolResolution(name: string, stdout: string, env: NodeJS.ProcessEnv, sources: TerminalSources,
-  requirements: Awaited<ReturnType<typeof projectRequirements>>) {
+export async function toolResolution(name: string, stdout: string, env: NodeJS.ProcessEnv, sources: TerminalSources,
+  requirements: Awaited<ReturnType<typeof projectRequirements>>, signal?: AbortSignal) {
   const group = family(name);
   const names = group ? variables[group] : [];
-  const matches = stdout.trimEnd().split(/\r?\n/).flatMap(line => {
+  const roots = names.filter(key => !["PYTHONPATH", "NODE_PATH", "PYENV_VERSION"].includes(key) && env[key]);
+  const entries = stdout.trimEnd().split(/\r?\n/).flatMap(line => {
     const [kind, command, target] = line.split("|");
     if (!command) return [];
     const directory = target && path.win32.isAbsolute(target) ? path.win32.dirname(target) : undefined;
+    return [{ kind, command, target, directory }];
+  });
+  const directories = entries.flatMap(entry => entry.directory ? [entry.directory] : []);
+  const keyOf = await inspectionPathKey(directories.length
+    ? [...directories, ...(env.PATH ?? "").split(";"), ...roots.map(key => env[key]!)] : [], signal);
+  const matches = entries.map(({ kind, command, target, directory }) => {
+    const location = directory && keyOf(directory);
     const under = (key: string) => {
-      const base = env[key];
-      if (!base || !directory || !path.win32.isAbsolute(base)) return false;
-      const relative = path.win32.relative(base, directory);
+      const base = keyOf(env[key]!);
+      if (!location || !path.win32.isAbsolute(base)) return false;
+      const relative = path.win32.relative(base, location);
       return relative !== ".." && !relative.startsWith("..\\") && !path.win32.isAbsolute(relative);
     };
-    const locations = names.filter(key => !["PYTHONPATH", "NODE_PATH", "PYENV_VERSION"].includes(key) && under(key));
-    return [{ kind, command, ...(target ? { target } : {}), ...(directory ? {
-      pathSource: sources.pathSource(directory), locations,
-      ...(/\\WindowsApps$/i.test(directory) ? { possibleAppAlias: true } : {}),
-      ...(/\\(?:shims|volta\\bin)$/i.test(directory) || locations.some(key => /^(NVM_|VOLTA_|PYENV_)/.test(key))
+    const locations = roots.filter(under);
+    return { kind, command, ...(target ? { target } : {}), ...(directory && location ? {
+      pathSource: sources.pathSource(directory, keyOf), locations,
+      ...(/\\WindowsApps$/i.test(location) ? { possibleAppAlias: true } : {}),
+      ...(/\\(?:shims|volta\\bin)$/i.test(location) || locations.some(key => /^(NVM_|VOLTA_|PYENV_)/.test(key))
         ? { possibleManagerEntry: true } : {}),
-    } : {}) }];
+    } : {}) };
   });
   return {
     name, scope: "current shell, loaded commands and PATH", runtimeVersion: "not probed",
@@ -127,4 +135,4 @@ export function toolResolution(name: string, stdout: string, env: NodeJS.Process
     variables: Object.fromEntries(names.map(key => [key, sources.variable(key)])), requirements,
   };
 }
-export type ToolResolution = ReturnType<typeof toolResolution>;
+export type ToolResolution = Awaited<ReturnType<typeof toolResolution>>;
