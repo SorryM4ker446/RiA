@@ -2,6 +2,15 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs
 import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+const QUOTE_TOLERANCE_USD = 1e-12;
+
+// Decimal charges can leave a positive rounding residue at the cap. An
+// unpriced request could otherwise reserve that residue and still dispatch.
+export function remainingBudgetUsd(limit: number, spent: number) {
+  const left = limit - spent;
+  return left > QUOTE_TOLERANCE_USD ? left : 0;
+}
+
 export function requestLog(database: string) {
   return resolve("test-results", process.env.RIA_E2E_RUN_ID ?? "local", basename(dirname(database)) + ".requests.jsonl");
 }
@@ -93,7 +102,7 @@ function halt(receipt: Receipt, reserved: number) {
   if (receipt.costUsd === null) return "unknown-cost";
   if (receipt.failure === "unreadable") return "unreadable-receipt";
   if (receipt.failure === "cancelled" || receipt.failure === "interrupted") return "incomplete-receipt";
-  if (receipt.costUsd > reserved + 1e-12) return "quote-exceeded";
+  if (receipt.costUsd > reserved + QUOTE_TOLERANCE_USD) return "quote-exceeded";
 }
 
 export function charges(file: string) {
@@ -124,26 +133,32 @@ export function charges(file: string) {
   return { requests, refused, usd, unknown, stopped };
 }
 
-// A Playwright test may contain several rounds. Leave the next one unstarted
-// in the evaluation log if the previous round already stopped dispatch.
+// A pending charge blocks dispatch in a new round or after a restart. Check
+// a fresh snapshot so the active round can still admit concurrent calls.
+function priorCharges(file: string) {
+  const state = charges(file);
+  if (state.unknown) state.stopped ??= "unsettled-request";
+  return state;
+}
+
+// Check before recording the next round as started.
 export function checkEvaluationBudget(file: string, maxUsd: number) {
-  const { stopped, usd } = charges(file);
-  if (stopped || usd >= maxUsd) throw new Error("Evaluation stopped before the next round: " + (stopped ?? "budget"));
+  const { stopped, usd } = priorCharges(file);
+  if (stopped || !remainingBudgetUsd(maxUsd, usd)) throw new Error("Evaluation stopped before the next round: " + (stopped ?? "budget"));
 }
 
 export function requestBudget(file: string, maxUsd: number) {
   if (!Number.isFinite(maxUsd) || maxUsd <= 0) throw new Error("Invalid request budget");
-  const state = charges(file);
-  if (state.unknown) state.stopped ??= "unsettled-request";
+  const state = priorCharges(file);
   const append = (entry: Entry) => appendFileSync(file, JSON.stringify(entry) + "\n");
   return (requestId: string | null, estimate: number | null, configuration: Record<string, unknown>) => {
     const open = [...state.requests.values()].filter(r => !r.receipt);
-    const left = maxUsd - state.usd - open.reduce((sum, r) => sum + r.reservedUsd, 0);
+    const left = remainingBudgetUsd(maxUsd, state.usd + open.reduce((sum, r) => sum + r.reservedUsd, 0));
     // Unpriced calls get exclusive use of the remainder. Missing receipts
     // halt dispatch, including retries and fallbacks inside the same test.
     const reservedUsd = estimate ?? left;
     const reason = state.stopped ?? (left <= 0 || !Number.isFinite(reservedUsd) || reservedUsd < 0 ||
-      reservedUsd > left + 1e-12 || (estimate === null && open.length) ? "budget" : null);
+      reservedUsd > left + QUOTE_TOLERANCE_USD || (estimate === null && open.length) ? "budget" : null);
     if (reason) {
       append({ event: "refused", requestId, reason, estimateUsd: estimate, availableUsd: Math.max(0, left) });
       state.stopped = reason;

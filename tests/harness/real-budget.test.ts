@@ -8,7 +8,7 @@ import { test, type TestContext } from "node:test";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { retryDelay } from "../../src/lib/models/model-retry";
 import { canFallback } from "../../src/lib/models/usage";
-import { charges, checkEvaluationBudget, realBudget, reconcile, requestBudget, settledUsage } from "../helpers/real-budget";
+import { charges, checkEvaluationBudget, realBudget, reconcile, remainingBudgetUsd, requestBudget, settledUsage } from "../helpers/real-budget";
 import { meteredFetch, requestDetails } from "../helpers/real-transport";
 import { attemptId, remainingEvaluations } from "../helpers/eval-records";
 
@@ -80,6 +80,56 @@ test("a refusal or a fully spent limit leaves subsequent rounds available for re
   const second = ledger(t).file;
   requestBudget(second, 1)("limited", 0.1, {})({ status: 429, costUsd: 0, response: {} });
   assert.throws(() => checkEvaluationBudget(second, 1), /before the next round: rate-limited/);
+});
+
+test("open reservations block the next round without refusing concurrent calls in this round", t => {
+  const { file } = ledger(t);
+  const reserve = requestBudget(file, 1);
+  const first = reserve("first", 0.25, {});
+  assert.throws(() => checkEvaluationBudget(file, 1), /before the next round: unsettled-request/);
+  const second = reserve("parallel", 0.75, {});
+  second({ status: 200, costUsd: 0.5, response: {} });
+  assert.throws(() => checkEvaluationBudget(file, 1), /before the next round: unsettled-request/);
+  first({ status: 200, costUsd: 0.25, response: {} });
+  checkEvaluationBudget(file, 1);
+  const unpriced = reserve("next", null, {});
+  assert.throws(() => checkEvaluationBudget(file, 1), /before the next round: unsettled-request/);
+  unpriced({ status: 200, costUsd: null, response: {} });
+  assert.throws(() => checkEvaluationBudget(file, 1), /before the next round: unknown-cost/);
+});
+
+test("decimal reservations that fill the cap leave no room for a concurrent call", t => {
+  const { file } = ledger(t);
+  const reserve = requestBudget(file, 0.05);
+  reserve("first", 0.005, {});
+  reserve("second", 0.045, {});
+  assert.throws(() => reserve("extra", 0, {}), /budget/);
+  assert.equal(charges(file).requests.size, 2);
+});
+
+test("replacement workers and delayed billing see a fully spent decimal cap", t => {
+  const { root } = ledger(t);
+  for (const costUsd of [0.005, 0.045]) {
+    const worker = realBudget(root, 1);
+    worker.begin();
+    worker.settle({ costUsd, unknownCostRequests: 0 });
+  }
+  const spent = realBudget(root, 1).usd;
+  assert.equal(remainingBudgetUsd(0.05, spent), 0);
+  assert.equal(remainingBudgetUsd(Infinity, spent), Infinity);
+  assert.ok(remainingBudgetUsd(0.050000001, spent) > 0);
+});
+
+test("a small real balance released by concurrent calls remains available", t => {
+  const { file } = ledger(t);
+  const reserve = requestBudget(file, 0.05);
+  const first = reserve("first", 0.005, {});
+  const second = reserve("second", 0.045, {});
+  second({ status: 200, costUsd: 0.044999999, response: {} });
+  first({ status: 200, costUsd: 0.005, response: {} });
+  checkEvaluationBudget(file, 0.05);
+  reserve("last", 1e-9, {})({ status: 200, costUsd: 1e-9, response: {} });
+  assert.throws(() => checkEvaluationBudget(file, 0.05), /before the next round: budget/);
 });
 
 test("concurrent admissions count open reservations and settle once even out of order", t => {
@@ -180,6 +230,18 @@ function transport(t: TestContext, fetch: typeof globalThis.fetch, limit = 1) {
   }
   return { file, update, send: meteredFetch(fetch, database, file, limit) };
 }
+
+test("decimal receipts that exhaust a cap stop the next round and unpriced image dispatch", async t => {
+  let sent = 0;
+  const { send, file } = transport(t, async () => Response.json({ usage: { cost: ++sent === 1 ? 0.005 : 0.045 } }), 0.05);
+  const image = post({ modalities: ["text", "image"] });
+  await (await send(endpoint, post({ max_tokens: 1 }))).json();
+  await (await send(endpoint, image)).json();
+  assert.throws(() => checkEvaluationBudget(file, 0.05), /before the next round: budget/);
+  await assert.rejects(send(endpoint, image), /budget/);
+  assert.equal(sent, 2);
+  assert.equal(charges(file).requests.size, 2);
+});
 
 test("a standalone DeepSeek search reserves unpriced usage against its tool request without storing the query", async t => {
   const { send, file, update } = transport(t, async () => Response.json({ results: [], usage: { cost: 0.03 } }));

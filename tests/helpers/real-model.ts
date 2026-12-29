@@ -8,7 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { TEST_ACCESS_TOKEN, openWorkspace } from "./workspace-entry";
 import { browserApi, browserData } from "./browser-api";
 import { browserWorkspaceEnvironment, getE2ERun } from "./e2e-run";
-import { charges, checkEvaluationBudget, realBudget, reconcile, requestLog, settledUsage } from "./real-budget";
+import { charges, checkEvaluationBudget, realBudget, reconcile, remainingBudgetUsd, requestLog, settledUsage } from "./real-budget";
 import { EVAL_PLAN, remainingEvaluations } from "./eval-records";
 
 /*
@@ -145,13 +145,14 @@ export const test = base.extend<{ real: RealModel }>({
       }), "No unstarted evaluations for this test");
     }
     const budget = realBudget((await getE2ERun()).directory, info.config.workers);
-    test.skip(budget.usd >= maxUsd, `The run has spent $${budget.usd.toFixed(4)}, at or over its $${maxUsd} cap.`);
+    const allowance = remainingBudgetUsd(maxUsd, budget.usd);
+    test.skip(!allowance, `The run has spent $${budget.usd.toFixed(4)}, at or over its $${maxUsd} cap.`);
     test.skip(Boolean(budget.stopped || budget.unknown), "Check the previous request ledger before sending more calls.");
     const initial = provider === "openrouter" ? await quota(key) : undefined;
     const opening = budget.opening ?? initial?.usage;
     const lag = initial ? budget.usd - (initial.usage - opening!) : 0;
     if (lag < -1e-8 || lag > budget.usd + 1e-8) throw new Error("Check unexpected changes to the provider's usage counter");
-    const limit = Math.min(maxUsd - budget.usd, (initial?.left ?? Infinity) - Math.max(0, lag));
+    const limit = Math.min(allowance, remainingBudgetUsd(initial?.left ?? Infinity, Math.max(0, lag)));
     expect(limit, "Provider and run have remaining quota").toBeGreaterThan(0);
     budget.begin();
     const service = await startService(provider, key, limit);
