@@ -5,6 +5,8 @@ type ModelConfig = {
   supportsImageInput: boolean;
 };
 
+// This catalog is used for offline checks and test fixtures. Live model names
+// and descriptions come from the provider or the user.
 // Revision of this curated list, not a claim that provider availability was checked.
 export const MODEL_CATALOG_REVISION = "2026-08-30";
 
@@ -12,7 +14,7 @@ export const OPENROUTER_MODELS = [
   {
     id: "anthropic/claude-opus-4.6",
     label: "Claude Opus 4.6",
-    description: "高质量复杂任务",
+    description: "High-quality reasoning for complex tasks",
     supportsImageInput: true,
   },
   {
@@ -24,7 +26,7 @@ export const OPENROUTER_MODELS = [
   {
     id: "google/gemini-3-flash-preview",
     label: "Gemini 3 Flash Preview",
-    description: "高速推理",
+    description: "Fast reasoning",
     supportsImageInput: true,
   },
   {
@@ -36,37 +38,37 @@ export const OPENROUTER_MODELS = [
   {
     id: "minimax/minimax-m2.7",
     label: "MiniMax M2.7",
-    description: "Agent/代码任务",
+    description: "Agent and coding tasks",
     supportsImageInput: false,
   },
   {
     id: "minimax/minimax-m2.5",
     label: "MiniMax M2.5",
-    description: "高效多任务",
+    description: "Efficient multitasking",
     supportsImageInput: false,
   },
   {
     id: "xiaomi/mimo-v2-pro",
     label: "MiMo V2 Pro",
-    description: "大上下文 Agent",
+    description: "Long-context agent tasks",
     supportsImageInput: false,
   },
   {
     id: "nvidia/nemotron-3-super-120b-a12b:free",
     label: "Nemotron 3 Super 120B (free)",
-    description: "免费可用",
+    description: "Free to use",
     supportsImageInput: false,
   },
   {
     id: "google/gemini-2.5-flash",
     label: "Gemini 2.5 Flash",
-    description: "稳定工作",
+    description: "Reliable everyday use",
     supportsImageInput: true,
   },
   {
     id: "google/gemini-2.5-flash-lite",
     label: "Gemini 2.5 Flash Lite",
-    description: "低延迟低成本",
+    description: "Low latency and cost",
     supportsImageInput: true,
   },
 ] as const satisfies readonly ModelConfig[];
@@ -79,37 +81,37 @@ export const OPENROUTER_IMAGE_MODELS = [
   {
     id: "google/gemini-2.5-flash-image",
     label: "Nano Banana (Gemini 2.5 Flash Image)",
-    description: "性价比高",
+    description: "Good value",
     supportsImageInput: true,
   },
   {
     id: "google/gemini-3.1-flash-image-preview",
     label: "Nano Banana 2 (Gemini 3.1 Flash Image Preview)",
-    description: "速度与质量平衡",
+    description: "Balanced speed and quality",
     supportsImageInput: true,
   },
   {
     id: "google/gemini-3-pro-image-preview",
     label: "Nano Banana Pro (Gemini 3 Pro Image Preview)",
-    description: "高保真复杂生成",
+    description: "High-fidelity generation for complex images",
     supportsImageInput: true,
   },
   {
     id: "bytedance-seed/seedream-4.5",
     label: "Seedream 4.5",
-    description: "写实与编辑一致性",
+    description: "Realistic images and consistent edits",
     supportsImageInput: true,
   },
   {
     id: "openai/gpt-5-image-mini",
     label: "GPT-5 Image Mini",
-    description: "低延迟",
+    description: "Low latency",
     supportsImageInput: true,
   },
   {
     id: "openai/gpt-5-image",
     label: "GPT-5 Image",
-    description: "高质量图文一体",
+    description: "High-quality text and image generation",
     supportsImageInput: true,
   },
 ] as const satisfies readonly ModelConfig[];
@@ -122,19 +124,19 @@ export const OPENROUTER_VIDEO_MODELS = [
   {
     id: "bytedance/seedance-2.0",
     label: "Seedance 2.0",
-    description: "高质量视频生成",
+    description: "High-quality video generation",
     supportsImageInput: true,
   },
   {
     id: "bytedance/seedance-2.0-fast",
     label: "Seedance 2.0 Fast",
-    description: "快速视频生成",
+    description: "Fast video generation",
     supportsImageInput: true,
   },
   {
     id: "openai/sora-2-pro",
     label: "Sora 2 Pro",
-    description: "高保真视频生成",
+    description: "High-fidelity video generation",
     supportsImageInput: true,
   },
 ] as const satisfies readonly ModelConfig[];

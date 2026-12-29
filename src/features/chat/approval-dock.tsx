@@ -3,6 +3,7 @@ import { z } from "zod";
 import { Reveal } from "@/components/ui/reveal";
 import { useLocale } from "@/lib/locale/client";
 
+import { toolText } from "@/tools/display";
 import { t, tf, localizeMessage } from "@/lib/locale";
 
 import { useId, useRef, useState } from "react";
@@ -52,6 +53,7 @@ function ApprovalRequest({ chatId, part, count, disabled: busyElsewhere, modelCa
   // Either answer continues the turn, which a model that cannot call tools cannot do. It can
   // still be given up without the model, or the model changed so the request can be answered.
   const disabled = busyElsewhere;
+  const toolId = part.type.replace(/^tool-/, "");
   const terminal = part.type === "tool-runTerminalCommand";
   const externalRead = part.type === "tool-readExternalProjectFile";
   const externalEdit = part.type === "tool-editExternalProjectFile";
@@ -79,8 +81,8 @@ function ApprovalRequest({ chatId, part, count, disabled: busyElsewhere, modelCa
   const externalPath = input?.binding?.absolutePath ?? input?.path;
   const contentKind = externalRead ? input?.binding?.contentKind : undefined;
   const standalone = input?.binding?.workspaceId === null;
-  const externalTitle = externalRead ? t(contentKind || standalone ? "ui.chat.externalFile.readLocal" : "ui.chat.externalFile.read")
-    : externalEdit ? t(standalone ? "ui.chat.externalFile.editLocal" : "ui.chat.externalFile.edit") : undefined;
+  const externalTitle = externalRead ? t(contentKind || standalone ? "tools.readExternalProjectFile.displayName" : "ui.chat.externalFile.read")
+    : externalEdit ? t(standalone ? "tools.editExternalProjectFile.displayName" : "ui.chat.externalFile.edit") : undefined;
   const readNotice = contentKind === "png" || contentKind === "jpeg" || contentKind === "webp" || contentKind === "gif" ? t("ui.chat.externalFile.sendImage")
     : contentKind === "pdf" || contentKind === "docx" ? t("ui.chat.externalFile.sendDocument")
     : !externalRead || !input?.startLine || !input.lineCount ? null
@@ -110,7 +112,7 @@ function ApprovalRequest({ chatId, part, count, disabled: busyElsewhere, modelCa
   return <Card id="chat-approval-card" role="region" aria-label={t("ui.chat.approval-dock.actionApproval")} tabIndex={-1} className="approval-card mx-auto w-full max-w-[42rem] shrink-0">
     <CardHeader className={cn("gap-2 px-3 py-2", externalOrganize || organize ? "flex-col items-stretch sm:flex-row sm:items-center" : "flex-row items-center")}>
       <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <div className="flex min-w-0 items-center gap-2"><Badge variant="warning">{t("ui.chat.approval-dock.pendingApproval")}</Badge><CardTitle className="min-w-0 truncate text-sm">{externalTitle ?? localizeMessage(part.title ?? (terminal ? t("ui.chat.approval-dock.runTerminalCommand") : part.type.replace(/^tool-/, "")))}</CardTitle></div>
+        <div className="flex min-w-0 items-center gap-2"><Badge variant="warning">{t("ui.chat.approval-dock.pendingApproval")}</Badge><CardTitle className="min-w-0 truncate text-sm">{externalTitle ?? toolText(toolId, "displayName", part.title ?? toolId)}</CardTitle></div>
         <CardDescription role="status" className="sr-only">{t("chat.messages.approvalPending")}</CardDescription>
         {externalTitle && typeof externalPath === "string" ? <p className="select-text break-all font-mono text-xs">{externalPath}</p> : null}
         {(externalTitle || externalOrganize) && typeof input?.reason === "string" ? <p className="break-words text-xs text-muted-foreground">{input.reason}</p> : null}

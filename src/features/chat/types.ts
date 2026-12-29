@@ -20,7 +20,7 @@ export type ToolCatalogItem = {
   requiresApproval: boolean;
 };
 
-export type SkillCatalogItem = { packageId: string; skillId: string; name: string; description: string; plugin: string };
+export type SkillCatalogItem = { packageId: string; skillId: string; name: string; description: string; plugin: string; bundled?: true };
 
 export type ChatScopedPreferences = ChatModelPreferences;
 

@@ -2,7 +2,8 @@
 import { useMemo, useState } from "react";
 import { Check, ChevronRight, Search } from "lucide-react";
 import { useLocale } from "@/lib/locale/client";
-import { localizeMessage, t, tf } from "@/lib/locale";
+import { toolText } from "@/tools/display";
+import { t, tf } from "@/lib/locale";
 import { toolLabel } from "@/features/chat/use-tools";
 import type { ToolCatalogItem } from "@/features/chat/types";
 
@@ -23,7 +24,7 @@ type Group = { key: string; label: string; rows: Row[] };
  * model uses are not offered: they come along with what they serve.
  */
 export function TemplateTools({ tools, value, onChange }: { tools: ToolCatalogItem[]; value: string[]; onChange: (next: string[]) => void }) {
-  useLocale();
+  const locale = useLocale();
   const [query, setQuery] = useState("");
   const [toggled, setToggled] = useState<string[]>([]);
   const [hovered, setHovered] = useState<string | null>(null);
@@ -34,12 +35,12 @@ export function TemplateTools({ tools, value, onChange }: { tools: ToolCatalogIt
     for (const tool of tools) {
       if (tool.surface.template !== "selectable") continue;
       if (tool.extensionId) add(`extension:${tool.extensionId}`, tool.extensionName ?? tool.displayName, { id: tool.id, label: toolLabel(tool), description: tool.description });
-      else add(tool.surface.category, "", { id: tool.id, label: localizeMessage(tool.displayName), description: localizeMessage(tool.description) });
+      else add(tool.surface.category, "", { id: tool.id, label: toolText(tool.id, "displayName", tool.displayName, locale), description: toolText(tool.id, "description", tool.description, locale) });
     }
     // Chosen once and since removed: still listed, so the choice can be undone.
     for (const id of value) if (!tools.some(tool => tool.id === id)) add("removed", t("ui.assistants.tools.removed"), { id, label: tf("ui.assistants.template-editor.removedTool", { v0: id.slice(-8) }), description: "" });
     return [...byKey.values()].filter(group => group.rows.length);
-  }, [tools, value]);
+  }, [tools, value, locale]);
   const wanted = query.trim().toLowerCase();
   const shown = wanted ? groups.flatMap(group => {
     const rows = group.label.toLowerCase().includes(wanted) ? group.rows : group.rows.filter(row => `${row.label} ${row.description}`.toLowerCase().includes(wanted));

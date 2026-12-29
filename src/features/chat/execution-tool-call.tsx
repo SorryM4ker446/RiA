@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { readToolError } from "@/lib/ai/ui-message";
 import { ChevronRight } from "lucide-react";
+import { toolText } from "@/tools/display";
 import { t, tf, localizeMessage } from "@/lib/locale";
 import { useLocale } from "@/lib/locale/client";
 import { Button } from "@/components/ui/button";
@@ -108,9 +109,8 @@ export function ExecutionToolCall({ runId, call, isLatest, waiting, onReviewAppr
   const autoReview = reviewed && (reviewed.decision === "allow" || reviewed.decision === "ask") ? { decision: reviewed.decision, reason: typeof reviewed.reason === "string" ? reviewed.reason.trim() : "" } : null;
   const subagentTitle = subagent && part?.input && typeof part.input === "object" && typeof (part.input as { title?: unknown }).title === "string" ? (part.input as { title: string }).title : "";
   // A step recorded without its message part (a sub-agent's own call) still reads by the tool's name.
-  const builtinName = t(`tools.${toolName}.displayName` as Parameters<typeof t>[0]) ?? t(`tools.${toolName}.name` as Parameters<typeof t>[0]) ?? toolName;
   const name = view?.title || subagentTitle ? tf("ui.chat.subagent.name", { title: view?.title || subagentTitle })
-    : localizeMessage(part?.title ?? (toolName === "runTerminalCommand" ? t("ui.chat.approval-dock.runTerminalCommand") : part ? toolName : builtinName));
+    : toolText(toolName, "displayName", part?.title ?? toolName);
 
   return <details className="execution-disclosure text-xs" data-call-id={part?.toolCallId ?? step?.toolCallId ?? step?.id}
     open={expanded ?? defaultExpanded}>
