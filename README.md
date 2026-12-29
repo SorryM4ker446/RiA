@@ -180,6 +180,6 @@ For an older account-based database, start with the read-only `npm run workspace
 
 ## License
 
-RiA is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`). Copies previously distributed under MIT, including `v0.1.29`, retain their original terms. See [NOTICE.txt](NOTICE.txt) for the original notice and third-party license information.
+RiA is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`). The project also offers earlier versions under the same license to the extent it holds the necessary rights. Existing MIT permissions remain valid. See [NOTICE.txt](NOTICE.txt) for the scope of this grant and third-party notices.
 
 For an official Windows build distributed under GPL-3.0-only, follow the source code link in the [release](https://github.com/SorryM4ker446/RiA/releases) matching your version. The archive includes the build scripts. After installation, look for `LICENSE` and `NOTICE.txt` in `app-<version>/resources/` under the installation directory.

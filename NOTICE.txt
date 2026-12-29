@@ -15,11 +15,17 @@ link for the matching version. Build instructions are in README.md.
 Third-party components and fonts retain their own licenses. RiA uses
 the MiSans font by Xiaomi.
 
-Earlier MIT releases
---------------------
-Copies previously distributed under the MIT License, including v0.1.29,
-retain their original terms. The MIT notice below applies to that
-previously distributed code only.
+Earlier versions of RiA
+-----------------------
+SorryM4ker446 also licenses the RiA source code in all earlier versions,
+including v0.1.16 through v0.1.29, under the GNU General Public License
+version 3 only (GPL-3.0-only), as set out in LICENSE. This grant covers
+only code that SorryM4ker446 has the right to license on these terms.
+Other copyright holders' notices and license terms remain in effect.
+
+This additional grant leaves existing permissions intact. Copies already
+distributed under the MIT License retain those terms. The following
+notice accompanies the MIT-licensed code from v0.1.18 through v0.1.29.
 
 MIT License
 
