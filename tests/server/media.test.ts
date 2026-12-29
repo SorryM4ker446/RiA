@@ -337,6 +337,24 @@ test("missing legacy media stays intact and legacy video paths cannot traverse d
   assert.equal(await db.mediaAsset.count({ where: {} }), 0);
 });
 
+test("opening a video with a library URL reuses and indexes its bytes without accepting an image as video", async () => {
+  const chat = await newChat();
+  const video = await storage.createMediaAsset({ bytes: testVideo, mediaType: "video/mp4", kind: "generated-video" });
+  const image = await createImage();
+  const old = (id: string) => encodeMediaMessage({ type: "video-result", videoUrl: `/api/media/${id}`, modelId: "old", text: "Video" });
+  const source = await db.message.create({ data: { chatId: chat.id, role: "assistant", content: old(video.id) } });
+  const mismatch = await db.message.create({ data: { chatId: chat.id, role: "assistant", content: old(image.id) } });
+  for (let read = 0; read < 2; read++) {
+    const rows = await listChatMessages(chat.id);
+    const clip = rows.find(row => row.id === source.id);
+    const invalid = rows.find(row => row.id === mismatch.id);
+    assert.equal(decodeMediaMessage(clip.content)?.assetId, video.id);
+    assert.equal(invalid.content, old(image.id));
+    assert.deepEqual(await db.messageMedia.findMany({ where: { message: { chatId: chat.id } } }), [{ messageId: clip.id, assetId: video.id }]);
+    assert.equal(await db.mediaAsset.count(), 2);
+  }
+});
+
 test("existing legacy videos import into protected storage and raw public URLs are blocked", async () => {
   mkdirSync(process.env.LEGACY_VIDEO_DIRECTORY, { recursive: true });
   const filename = `123-${randomUUID()}.mp4`;

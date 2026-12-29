@@ -134,6 +134,91 @@ test("image regeneration reuses owned inputs, creates a distinct file and leaves
   assert.deepEqual((await detail(result.asset.assetId)).generation, (await detail(original.asset.assetId)).generation);
 });
 
+async function unopenedVideo() {
+  const video = await storage.createMediaAsset({ bytes: testVideo, kind: "generated-video", mediaType: "video/mp4" });
+  const source = await chat();
+  const content = encodeMediaMessage({ type: "video-result", videoUrl: "/api/media/" + video.id, modelId: "retired", text: "Saved" });
+  const message = await db.message.create({ data: { chatId: source.id, role: "assistant", content } });
+  await db.mediaAsset.update({ where: { id: video.id }, data: { lastUsedAt: new Date(0) } });
+  return { video, source, content, message };
+}
+
+test("unopened video links count before filtering and do not turn nearby text or images into references", async () => {
+  const { video, source, message, content } = await unopenedVideo();
+  const picture = await image();
+  const unused = await storage.createMediaAsset({ bytes: testVideo, kind: "generated-video", mediaType: "video/mp4" });
+  const invalid = content.replace(video.id, unused.id);
+  await db.message.createMany({ data: [
+    { chatId: source.id, role: "user", content: invalid },
+    ...[content, content.replace(video.id, picture.id), invalid.replace("video-result", "image-result"),
+      invalid.replace(unused.id, unused.id + "?download=1"), invalid.slice(0, -2), "Quoted " + invalid,
+      "x".repeat(2_000_000) + invalid].map(value => ({ chatId: source.id, role: "assistant" as const, content: value })),
+  ] });
+  await db.messageMedia.create({ data: { messageId: message.id, assetId: video.id } });
+  const list = async (usage: string) => (await payload(await routes.library.GET(req("/api/media/library?usage=" + usage)))).data;
+  assert.deepEqual((await list("referenced")).map(item => [item.id, item.referenceCount]), [[video.id, 2]]);
+  assert.deepEqual((await list("unused")).map(item => item.id).sort(), [picture.id, unused.id].sort());
+  assert.equal((await detail(video.id)).messageReferenceCount, 2);
+  assert.equal(await db.message.count({ where: { content } }), 2);
+  assert.equal(await db.messageMedia.count(), 2);
+  assert.equal((await storage.getMediaStats()).referencedCount, 1);
+});
+
+test("direct removal and cleanup each protect unopened video links before the library loads", async () => {
+  const first = await unopenedVideo();
+  const remove = (id: string) => routes.media.DELETE(req(`/api/media/${id}`, "DELETE"), context(id));
+  assert.equal((await remove(first.video.id)).status, 409);
+  const second = await unopenedVideo();
+  const unused = await storage.createMediaAsset({ bytes: testVideo, kind: "generated-video", mediaType: "video/mp4" });
+  await db.mediaAsset.update({ where: { id: unused.id }, data: { lastUsedAt: new Date(0) } });
+  assert.deepEqual(await storage.cleanupMedia(), { removedCount: 1, failedCount: 0, freedBytes: unused.byteSize });
+  for (const { video } of [first, second]) {
+    assert.deepEqual(await storage.readMediaAsset(video), testVideo);
+    assert.equal((await detail(video.id)).messageReferenceCount, 1);
+  }
+  await db.message.delete({ where: { id: first.message.id } });
+  assert.equal((await remove(first.video.id)).status, 200);
+});
+
+test("a video link is indexed once across concurrent history, details, stats and removal", async () => {
+  const { migrateMessageMedia } = await import("@/lib/media/messages");
+  const { video, message } = await unopenedVideo();
+  const [response, stats, removed, migrated] = await Promise.all([
+    routes.details.GET(req(`/api/media/${video.id}/details`), context(video.id)),
+    storage.getMediaStats(), routes.media.DELETE(req(`/api/media/${video.id}`, "DELETE"), context(video.id)),
+    migrateMessageMedia(message),
+  ]);
+  assert.equal(removed.status, 409);
+  assert.equal((await payload(response)).data.messageReferenceCount, 1);
+  assert.equal(stats.referencedCount, 1);
+  assert.equal(stats.reclaimableCount, 0);
+  assert.equal(await db.messageMedia.count({ where: { assetId: video.id } }), 1);
+  assert.match(migrated.content, /"assetId"/);
+  assert.deepEqual(await storage.readMediaAsset(video), testVideo);
+});
+
+test("unopened video links survive rollback, rowid reuse and a restore with the same message IDs", async () => {
+  const { withVideoReferences } = await import("@/lib/media/video-references");
+  const { recordWorkspaceVersion } = await import("@/lib/server/workspace-version");
+  const first = await unopenedVideo();
+  await assert.rejects(withVideoReferences(async tx => {
+    assert.equal(await tx.messageMedia.count(), 1);
+    throw new Error("rollback");
+  }), /rollback/);
+  assert.equal(await db.messageMedia.count(), 0);
+  assert.equal((await storage.getMediaStats()).referencedCount, 1);
+  await db.message.delete({ where: { id: first.message.id } });
+  const second = await unopenedVideo();
+  assert.equal((await detail(second.video.id)).messageReferenceCount, 1);
+  await db.$transaction(async tx => {
+    await tx.message.delete({ where: { id: second.message.id } });
+    await tx.message.create({ data: second.message });
+    await recordWorkspaceVersion(tx, randomUUID());
+  });
+  assert.equal(await db.messageMedia.count(), 0);
+  assert.equal((await detail(second.video.id)).messageReferenceCount, 1);
+});
+
 test("video regeneration retains prompt, reference image, aspect ratio, duration and fps", async () => {
   const input = await image();
   const original = await generate("video", { model: { providerId: "openrouter", modelId: DEFAULT_VIDEO_MODEL }, prompt: "A video", aspectRatio: "9:16", duration: 5, fps: 24, inputImage: { url: `/api/media/${input.id}`, mediaType: "image/png" } });

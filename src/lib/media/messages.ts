@@ -84,7 +84,9 @@ export async function prepareMessageMedia(content: string, legacy = false): Prom
       const decoded = decodeImageDataUrl(media.dataUrl, MEDIA_LIMITS.generatedImageBytes);
       id = (await createMediaAsset({ ...decoded, kind: "generated-image", modelId: media.modelId, description: media.text })).id;
     }
-    if (!id && legacy && media.type === "video-result" && media.videoUrl) id = (await importLegacyVideo(media.videoUrl, media.modelId, media.text)).id;
+    if (!id && legacy && media.type === "video-result" && media.videoUrl) {
+      id = assetIdFromUrl(media.videoUrl) ?? (await importLegacyVideo(media.videoUrl, media.modelId, media.text)).id;
+    }
     if (!id) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.media.generatedNeedsAsset") });
     const asset = await getMediaAsset(id);
     if (!asset.mediaType.startsWith(media.type === "image-result" ? "image/" : "video/")) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.media.typeMismatch") });

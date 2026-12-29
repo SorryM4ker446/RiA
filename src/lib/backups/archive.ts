@@ -8,7 +8,7 @@ import { ApiError } from "@/lib/server/api-error";
 import { getModelPreferences, readPreferences } from "@/lib/models/preferences";
 import { upgradeModelPreferences } from "@/lib/models/preferences-schema";
 import { openMediaAsset } from "@/lib/media/storage";
-import { decodeMediaMessage } from "@/lib/media/message-codec";
+import { assetIdFromUrl, decodeMediaMessage, encodeMediaMessage } from "@/lib/media/message-codec";
 import { BACKUP_FORMAT, BACKUP_LIMITS, backupManifestSchema, hasDocumentContent, type BackupManifest } from "@/lib/backups/schema";
 import { contentDigest, matchesDocumentIndex, packDocumentContent } from "@/lib/backups/documents";
 import { DOCUMENT_LIMITS } from "@/lib/documents/types";
@@ -133,7 +133,21 @@ async function readManifestRows(db: Prisma.TransactionClient) {
 export async function createAccountBackup(prune = true) {
   const { chats, memories, documents, assets, preferences, usage, events, activityState, reviews, assistantTemplates, memoryDocument } =
     await db.$transaction(readManifestRows, { timeout: 30_000 });
-  if (chats.some(chat => chat.messages.some(message => { const media = decodeMediaMessage(message.content); return media?.type === "video-result" && !media.assetId; }))) throw new ApiError({ code: "CONFLICT", message: t("lib.backups.legacyVideos") });
+  // An unopened conversation can still name a stored video by its library
+  // URL. Normalize only the snapshot, with the links captured in this read.
+  const videos = new Map(assets.filter(asset => asset.mediaType.startsWith("video/")).map(asset =>
+    [asset.id, { asset, linked: new Set(asset.references.map(ref => ref.messageId)) }]));
+  for (const chat of chats) for (const message of chat.messages) {
+    const media = decodeMediaMessage(message.content);
+    if (media?.type !== "video-result" || media.assetId) continue;
+    const id = media.videoUrl && assetIdFromUrl(media.videoUrl);
+    const stored = id && videos.get(id);
+    if (!stored) throw new ApiError({ code: "CONFLICT", message: t("lib.backups.legacyVideos") });
+    const { asset: video, linked } = stored;
+    message.content = encodeMediaMessage({ type: media.type, text: media.text, assetId: video.id,
+      mediaType: video.mediaType, modelId: video.modelId ?? media.modelId });
+    if (!linked.has(message.id)) video.references.push({ messageId: message.id, assetId: video.id });
+  }
   if (assets.reduce((sum, asset) => sum + asset.byteSize, 0) > BACKUP_LIMITS.bytes) throw new ApiError({ code: "PAYLOAD_TOO_LARGE", message: t("lib.backups.overSizeLimit") });
   const media = [];
   for (const asset of assets) {

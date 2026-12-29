@@ -8,7 +8,7 @@ import { join, dirname } from "node:path";
 import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
-import { testPng } from "../helpers/model-provider";
+import { testPng, testVideo } from "../helpers/model-provider";
 const cleanup = createTestDatabase();
 const { db } = await import("@/db");
 
@@ -21,7 +21,7 @@ const { defaultModelPreferences } = await import("@/lib/models/preferences-schem
 const { exclusiveDataOperation, protectDataOperation } = await import("@/lib/server/data-operations");
 const { indexDocument } = await import("@/lib/documents/store");
 const { saveChatMessage } = await import("@/lib/chat/store");
-const { encodeMediaMessage } = await import("@/lib/media/message-codec");
+const { decodeMediaMessage, encodeMediaMessage } = await import("@/lib/media/message-codec");
 const { encodePersistedUserMessage, decodePersistedUserMessage } = await import("@/lib/ai/ui-message");
 import { textPdf, wordDocument } from "../helpers/document-fixtures";
 const routes = { root: await import("@/app/api/backups/route"), item: await import("@/app/api/backups/[id]/route"), begin: await import("@/app/api/backups/import/route"), upload: await import("@/app/api/backups/import/[id]/route") };
@@ -364,6 +364,30 @@ test("corrupt, incomplete and unconfirmed backups never replace live data",async
   const {data}=await payload(await routes.begin.POST(req("/api/backups/import","POST",{bytes:100})),201);
   assert.equal((await routes.upload.POST(req(`/api/backups/import/${data.id}`,"POST"),context(data.id))).status,409);
   await payload(await routes.upload.DELETE(req(`/api/backups/import/${data.id}`,"DELETE"),context(data.id)));
+});
+
+test("a backup links unopened historical video URLs to their own library assets, including the safety backup", async () => {
+  const video = await storage.createMediaAsset({ bytes: testVideo, mediaType: "video/mp4", kind: "generated-video" });
+  const content = encodeMediaMessage({ type: "video-result", videoUrl: `/api/media/${video.id}`, modelId: "old", text: "Scene" });
+  const chat = await db.chat.create({ data: { title: "Historical", messages: { create: [
+    { role: "assistant", content }, { role: "assistant", content },
+  ] } }, include: { messages: true } });
+  await db.messageMedia.create({ data: { assetId: video.id, messageId: chat.messages[0].id } });
+  const backup = await exclusiveDataOperation(() => archive.createAccountBackup(false));
+  assert.equal(await db.message.count({ where: { content } }), 2, "export leaves the original messages intact");
+  assert.equal(await db.messageMedia.count(), 1);
+  await exclusiveDataOperation(() => restoreAccountBackup(backup.id));
+  const restored = await db.mediaAsset.findFirstOrThrow({ include: { references: true } });
+  assert.notEqual(restored.id, video.id);
+  assert.deepEqual(await storage.readMediaAsset(restored), testVideo);
+  assert.equal(restored.references.length, 2);
+  const messages = await db.message.findMany();
+  assert.equal(messages.length, 2);
+  for (const message of messages) {
+    assert.equal(decodeMediaMessage(message.content)?.assetId, restored.id);
+    assert.ok(!message.content.includes(video.id));
+    assert.ok(restored.references.some(ref => ref.messageId === message.id));
+  }
 });
 
 test("portable backups refuse unresolved legacy videos instead of silently omitting their files",async()=>{

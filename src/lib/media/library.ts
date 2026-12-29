@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { db } from "@/db";
+import { withVideoReferences } from "./video-references";
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { pageResult, readPageOptions } from "@/lib/server/pagination";
@@ -18,7 +19,7 @@ export async function listMediaLibrary(params: URLSearchParams) {
   const scope = `media:${createHash("sha256").update(JSON.stringify([query])).digest("hex")}`;
   const options = readPageOptions(pagination, scope, 24);
   const cursor = options.cursor;
-  const rows = await db.mediaAsset.findMany({ where: {
+  const rows = await withVideoReferences(tx => tx.mediaAsset.findMany({ where: {
     deletedAt: null,
     ...(query.type === "all" ? { OR: [{ mediaType: { startsWith: "image/" } }, { mediaType: { startsWith: "video/" } }] } : { mediaType: { startsWith: `${query.type}/` } }),
     ...(query.kind === "all" ? {} : { kind: query.kind }),
@@ -27,7 +28,7 @@ export async function listMediaLibrary(params: URLSearchParams) {
       ...(cursor ? [{ OR: [{ createdAt: { lt: cursor.date } }, { createdAt: cursor.date, id: { lt: cursor.id } }] }] : []),
     ],
   }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: options.limit + 1,
-  select: { id: true, mediaType: true, byteSize: true, kind: true, modelId: true, description: true, createdAt: true, _count: { select: { references: true, usedByGenerations: true } } } });
+  select: { id: true, mediaType: true, byteSize: true, kind: true, modelId: true, description: true, createdAt: true, _count: { select: { references: true, usedByGenerations: true } } } }));
   const page = pageResult(rows, options, scope, row => row.createdAt);
   return { ...page, data: page.data.map(({ _count, ...asset }) => ({ ...asset, url: mediaUrl(asset.id), referenceCount: _count.references + _count.usedByGenerations })) };
 }
@@ -35,12 +36,12 @@ export async function listMediaLibrary(params: URLSearchParams) {
 export async function getMediaDetail(id: string) {
   const asset = await getMediaAsset(id);
   const recipe = readGenerationRecipe(asset.generation);
-  const [source, references, consumers, count] = await Promise.all([
-    asset.sourceChatId ? db.chat.findFirst({ where: { id: asset.sourceChatId }, select: { id: true, title: true, archived: true } }) : null,
-    db.messageMedia.findMany({ where: { assetId: id }, take: 10, orderBy: { messageId: "asc" }, select: { message: { select: { id: true, chat: { select: { id: true, title: true, archived: true } } } } } }),
-    db.mediaGenerationInput.findMany({ where: { inputAssetId: id }, take: 10, orderBy: { assetId: "asc" }, select: { assetId: true } }),
-    db.mediaAsset.findUniqueOrThrow({ where: { id }, select: { _count: { select: { references: true, usedByGenerations: true } } } }),
-  ]);
+  const [source, references, consumers, count] = await withVideoReferences(tx => Promise.all([
+    asset.sourceChatId ? tx.chat.findFirst({ where: { id: asset.sourceChatId }, select: { id: true, title: true, archived: true } }) : null,
+    tx.messageMedia.findMany({ where: { assetId: id }, take: 10, orderBy: { messageId: "asc" }, select: { message: { select: { id: true, chat: { select: { id: true, title: true, archived: true } } } } } }),
+    tx.mediaGenerationInput.findMany({ where: { inputAssetId: id }, take: 10, orderBy: { assetId: "asc" }, select: { assetId: true } }),
+    tx.mediaAsset.findUniqueOrThrow({ where: { id }, select: { _count: { select: { references: true, usedByGenerations: true } } } }),
+  ]));
   let regenerationUnavailable: string | null = null;
   if (!recipe || asset.kind !== `generated-${recipe.type}`) regenerationUnavailable = t("lib.media.regenerateNoRecipe");
   else {
