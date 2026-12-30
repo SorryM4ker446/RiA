@@ -195,6 +195,32 @@ test("a file that cannot be read is reported, keeps the last good version, is no
   assert.equal(await db.knowledgeDocument.count({ where: { id: row.documentId! } }), 0);
 });
 
+test("a scan finishing during a folder list read cannot mark the old snapshot as final", async t => {
+  const path = folder({ "guide.txt": "First guide." });
+  const { id } = await folders.addKnowledgeFolder({ path });
+  await folders.knowledgeFolderSyncSettled();
+  await db.knowledgeFolder.update({ where: { id }, data: { lastSyncedAt: new Date(0) } });
+  writeFileSync(join(path, "extra.txt"), "New guide.");
+  // Hold the counts until the scan has finished, after the folder rows were read.
+  const { groupBy } = db.knowledgeFolderFile;
+  t.after(() => { db.knowledgeFolderFile.groupBy = groupBy; });
+  db.knowledgeFolderFile.groupBy = new Proxy<typeof groupBy>(groupBy, {
+    async apply(target: object, receiver, args) {
+      await folders.knowledgeFolderSyncSettled();
+      assert.ok(typeof target === "function");
+      return Reflect.apply(target, receiver, args);
+    },
+  });
+  folders.scheduleFolderSync(id, { force: true });
+  const during = await view(id);
+  assert.equal(during.lastSyncedAt, new Date(0).toISOString());
+  assert.equal(during.syncing, true);
+  const after = await view(id);
+  assert.equal(after.syncing, false);
+  assert.notEqual(after.lastSyncedAt, during.lastSyncedAt);
+  assert.equal(after.documents, 2);
+});
+
 test("a delayed Sync now still retries unchanged failures after a normal scan is queued", async t => {
   const { id } = await folders.addKnowledgeFolder({ path: folder({ "note.txt": "Ready to read." }) });
   await folders.knowledgeFolderSyncSettled();
@@ -206,11 +232,13 @@ test("a delayed Sync now still retries unchanged failures after a normal scan is
     await synced(id, true);
     await synced(id);
     assert.equal((await view(id)).failed, 1);
+    assert.equal((await view(id)).syncing, true, "the delayed retry is still pending");
   });
   t.mock.timers.tick(30_000);
   t.mock.timers.reset();
   await folders.knowledgeFolderSyncSettled();
   assert.equal((await view(id)).failed, 0);
+  assert.equal((await view(id)).syncing, false);
 });
 
 test("removing a folder keeps its documents or deletes them, as asked", async () => {

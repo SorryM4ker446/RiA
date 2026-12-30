@@ -5,7 +5,8 @@ import { useLocale } from "@/lib/locale/client";
 import { t, localizeMessage } from "@/lib/locale";
 import { workspaceFetch } from "@/lib/workspace-client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { createListRefresh } from "@/lib/ui/list-refresh";
 import {
   AlertCircle,
   CheckCircle2,
@@ -58,11 +59,7 @@ export function RunRecords({ activeChatId, refreshKey, messages, open, onOpenCha
   const [error, setError] = useState<string | null>(null);
   const [isStopping, setIsStopping] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
-  // A runs request outlives the conversation it was asked for, so every load
-  // takes a number and only the newest one is allowed to write. Without it,
-  // switching conversations mid-request showed the previous conversation's runs
-  // under the new one, and a failure left its message on screen for good.
-  const runsRequestRef = useRef(0);
+  const list = useRef<ReturnType<typeof createListRefresh> | null>(null);
   const latestRunId = (messages.at(-1)?.metadata as { runId?: string } | undefined)?.runId;
 
   /**
@@ -79,40 +76,32 @@ export function RunRecords({ activeChatId, refreshKey, messages, open, onOpenCha
   // A turn waiting for an approval or an answer: the one in-progress state the user has to act on.
   const waitingRun = runs.some(run => run.status === "waiting_approval");
 
-  const load = useCallback(async () => {
-    const requestId = ++runsRequestRef.current;
+  useEffect(() => {
     if (!activeChatId) {
       setRuns([]);
       setError(null);
       return;
     }
-    try {
+    const requests = createListRefresh(async signal => {
       const response = await fetch(
         `/api/conversations/${activeChatId}/runs?limit=10`,
-        { cache: "no-store" },
+        { cache: "no-store", signal },
       );
       const payload = await response.json();
       if (!response.ok)
         throw new Error(getApiErrorMessage(payload, t("runs.error.load")));
-      if (requestId !== runsRequestRef.current) return;
-      setRuns(Array.isArray(payload.data) ? payload.data : []);
-      // The list is what this panel reports, so a message from an earlier
-      // request has nothing left to say once a newer one has answered.
+      return Array.isArray(payload.data) ? payload.data : [];
+    }, rows => {
+      setRuns(rows);
       setError(null);
-    } catch (loadError) {
-      if (requestId !== runsRequestRef.current) return;
-      setError(
-        loadError instanceof Error ? loadError.message : t("runs.error.load"),
-      );
-    }
-  }, [activeChatId]);
-
-  useEffect(() => {
-    void load();
+    }, cause => setError(cause instanceof Error ? cause.message : t("runs.error.load")));
+    list.current = requests;
+    void requests.refresh();
     return () => {
-      runsRequestRef.current += 1;
+      list.current = null;
+      requests.cancel();
     };
-  }, [load, refreshKey, latestRunId]);
+  }, [activeChatId, refreshKey, latestRunId]);
 
   /**
    * A turn closes its run on the server after the response stream ends, so the
@@ -129,12 +118,12 @@ export function RunRecords({ activeChatId, refreshKey, messages, open, onOpenCha
   useEffect(() => {
     if (!hasActiveRun) return;
     const timer = setInterval(() => {
-      void load();
+      void list.current?.refresh("poll");
     }, ACTIVE_RUN_POLL_MS);
     return () => {
       clearInterval(timer);
     };
-  }, [hasActiveRun, load]);
+  }, [hasActiveRun]);
 
   async function stop() {
     if (!activeChatId || !activeRun || isStopping) return;
@@ -152,7 +141,7 @@ export function RunRecords({ activeChatId, refreshKey, messages, open, onOpenCha
       if (payload.data?.id !== activeRun.id || payload.data.status !== "cancelled")
         throw new Error(t("runs.error.stop"));
       if (selectedRunId === activeRun.id) setExpanded(current => current === expanded ? null : current);
-      await load();
+      await list.current?.refresh();
     } catch (stopError) {
       setError(
         stopError instanceof Error ? stopError.message : t("runs.error.stop"),
@@ -228,7 +217,9 @@ export function RunRecords({ activeChatId, refreshKey, messages, open, onOpenCha
               </Button>
             </div>
           ) : null}
-          {error ? <p role="alert" className="px-2 py-2 text-xs text-destructive">{localizeMessage(error)}</p> : null}
+          {error ? <p role="alert" className="px-2 py-2 text-xs text-destructive">{localizeMessage(error)}
+            {!hasActiveRun ? <Button size="sm" variant="ghost" onClick={() => void list.current?.refresh("poll")}>{t("ui.chat.terminal-result.retryLoading")}</Button> : null}
+          </p> : null}
           {entries.length === 0 ? (
             <Empty>
               <EmptyHeader><EmptyMedia><History aria-hidden="true" /></EmptyMedia><EmptyDescription>{t("chat.run.empty")}</EmptyDescription></EmptyHeader>

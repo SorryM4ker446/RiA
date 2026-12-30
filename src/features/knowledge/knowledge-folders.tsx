@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { ChevronRight, Folder, FolderPlus, FolderSync, MoreHorizontal, RotateCw, Trash2, Unlink } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm-dialog";
@@ -13,13 +13,9 @@ import { useToast } from "@/components/ui/toast";
 import { formatRelativeTime, localizeMessage, t, tf } from "@/lib/locale";
 import { useLocale } from "@/lib/locale/client";
 import { animateRemoval, removalKey } from "@/lib/ui/removal";
+import { createListRefresh } from "@/lib/ui/list-refresh";
 import { documentRequest } from "./document-client";
-
-export type KnowledgeFolder = {
-  id: string; label: string; path: string; collection: string | null; status: "pending" | "synced" | "missing" | "failed"; error: string | null;
-  lastSyncedAt: string | null; syncing: boolean; documents: number; failed: number; skipped: number;
-  problems: Array<{ relativePath: string; status: string; error: string | null }>;
-};
+import { folderDocumentsChanged, scanPending, type KnowledgeFolder } from "./folder-state";
 
 const listFolders = (signal?: AbortSignal) => documentRequest<KnowledgeFolder[]>("/api/knowledge-folders", { signal });
 
@@ -42,43 +38,53 @@ export function KnowledgeFolders({ collections, onChanged }: { collections: stri
   useLocale();
   const confirm = useConfirm();
   const toast = useToast();
-  const [folders, setFolders] = useState<KnowledgeFolder[]>([]);
+  const [snapshot, setList] = useState<KnowledgeFolder[] | null>(null);
+  const folders = snapshot ?? [];
   const [chosen, setChosen] = useState<string | null>(null);
   const [collection, setCollection] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [actionError, setError] = useState("");
+  const [listError, setListError] = useState("");
+  const error = actionError || listError;
   const [canChoose, setCanChoose] = useState(false);
-  const changed = useRef(onChanged);
-  changed.current = onChanged;
+  const list = useRef<ReturnType<typeof createListRefresh> | null>(null);
+  const previous = useRef<KnowledgeFolder[] | null>(null);
+  const changed = useEffectEvent(onChanged);
 
-  async function refresh(signal?: AbortSignal) {
-    const next = await listFolders(signal);
-    if (signal?.aborted) return;
-    setFolders(previous => {
-      // A scan that has finished since the last look may have added, changed or removed documents,
-      // also one so quick it was never seen running.
-      if (previous.some(folder => { const now = next.find(item => item.id === folder.id); return now && ((folder.syncing && !now.syncing) || folder.lastSyncedAt !== now.lastSyncedAt); })) changed.current();
-      return next;
-    });
-  }
+  useEffect(() => {
+    const prior = previous.current;
+    previous.current = snapshot;
+    if (prior && snapshot && folderDocumentsChanged(prior, snapshot)) changed();
+  }, [snapshot]);
   useEffect(() => {
     setCanChoose(Boolean(window.riaDesktop?.chooseFolder));
-    const controller = new AbortController();
-    refresh(controller.signal).catch(() => {});
-    return () => controller.abort();
+    const requests = createListRefresh(listFolders, folders => {
+      setList(folders);
+      setListError("");
+    }, cause => setListError(cause instanceof Error ? cause.message : t("knowledgeFolders.failed")));
+    list.current = requests;
+    void requests.refresh();
+    return () => {
+      list.current = null;
+      requests.cancel();
+    };
   }, []);
-  const syncing = folders.some(folder => folder.syncing);
+  const syncing = folders.some(scanPending);
   useEffect(() => {
-    if (!syncing) return;
-    const timer = setInterval(() => { void refresh().catch(() => {}); }, 2_000);
+    if (!syncing || busy) return;
+    const timer = setInterval(() => { void list.current?.refresh("poll"); }, 2_000);
     return () => clearInterval(timer);
-  }, [syncing]);
+  }, [busy, syncing]);
 
   async function act(action: () => Promise<void>) {
-    if (busy) return;
+    if (busy || !snapshot) return;
+    list.current?.cancel();
     setBusy(true); setError("");
     try { await action(); }
-    catch (failure) { setError(failure instanceof Error ? failure.message : t("knowledgeFolders.failed")); }
+    catch (failure) {
+      setError(failure instanceof Error ? failure.message : t("knowledgeFolders.failed"));
+      await list.current?.refresh();
+    }
     finally { setBusy(false); }
   }
   // Only a folder the person pointed at in the dialog is synced, never a typed path.
@@ -91,14 +97,21 @@ export function KnowledgeFolders({ collections, onChanged }: { collections: stri
   function add() {
     if (!chosen) return;
     void act(async () => {
-      await documentRequest("/api/knowledge-folders", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path: chosen, collection: collection.trim() || null }) });
+      const added = await documentRequest<KnowledgeFolder>("/api/knowledge-folders", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path: chosen, collection: collection.trim() || null }) });
+      if (!list.current) return;
+      setList(current => [...(current ?? []), added]);
       setChosen(null);
       toast(t("knowledgeFolders.added"));
-      await refresh();
+      await list.current.refresh();
     });
   }
   function sync(folder: KnowledgeFolder) {
-    void act(async () => { await documentRequest(`/api/knowledge-folders/${folder.id}/sync`, { method: "POST" }); await refresh(); });
+    void act(async () => {
+      await documentRequest(`/api/knowledge-folders/${folder.id}/sync`, { method: "POST" });
+      // The server accepted a scan. Keep polling if its first read fails.
+      setList(current => current?.map(item => item.id === folder.id ? { ...item, syncing: true } : item) ?? null);
+      await list.current?.refresh();
+    });
   }
   async function remove(folder: KnowledgeFolder, documents: "keep" | "delete") {
     const approved = await confirm(documents === "delete"
@@ -107,9 +120,13 @@ export function KnowledgeFolders({ collections, onChanged }: { collections: stri
     if (!approved) return;
     void act(async () => {
       await documentRequest(`/api/knowledge-folders/${folder.id}?documents=${documents}`, { method: "DELETE" });
-      await animateRemoval(folder.id, refresh);
+      if (!list.current) return;
+      await animateRemoval(folder.id, async () => {
+        if (!list.current) return;
+        setList(current => current?.filter(item => item.id !== folder.id) ?? null);
+        await list.current.refresh();
+      });
       toast(documents === "delete" ? t("knowledgeFolders.deleted") : t("knowledgeFolders.stopped"));
-      changed.current();
     });
   }
 
@@ -117,7 +134,7 @@ export function KnowledgeFolders({ collections, onChanged }: { collections: stri
   return <section aria-label={t("knowledgeFolders.title")} className="flex min-w-0 flex-col gap-2">
     <header className="flex items-start justify-between gap-2">
       <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5"><h3 className="whitespace-nowrap text-sm font-medium">{t("knowledgeFolders.title")}</h3><span className="min-w-0 text-xs text-muted-foreground">{t("knowledgeFolders.subtitle")}</span></div>
-      {canChoose ? <Button size="sm" variant="ghost" disabled={busy} title={t("knowledgeFolders.addHint")} onClick={() => void choose()}><FolderPlus data-icon="inline-start" />{t("knowledgeFolders.add")}</Button> : null}
+      {canChoose ? <Button size="sm" variant="ghost" disabled={busy || !snapshot} title={t("knowledgeFolders.addHint")} onClick={() => void choose()}><FolderPlus data-icon="inline-start" />{t("knowledgeFolders.add")}</Button> : null}
     </header>
     <Reveal className="-mt-2">{chosen ? <form className="knowledge-import-card mt-2" aria-label={t("knowledgeFolders.addTitle")} onSubmit={event => { event.preventDefault(); add(); }}>
       <FieldGroup className="grid items-end gap-3 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_auto]">
@@ -130,7 +147,9 @@ export function KnowledgeFolders({ collections, onChanged }: { collections: stri
       </FieldGroup>
       <p className="text-xs leading-6 text-muted-foreground">{t("knowledgeFolders.explain")}</p>
     </form> : null}</Reveal>
-    {error ? <p role="alert" className="text-xs text-destructive">{localizeMessage(error)}</p> : null}
+    {error ? <p role="alert" className="text-xs text-destructive">{localizeMessage(error)}
+      {listError ? <Button size="sm" variant="ghost" disabled={busy} onClick={() => void list.current?.refresh("poll")}>{t("ui.chat.chat-toolbar.retry")}</Button> : null}
+    </p> : null}
     {folders.length ? <ul aria-label={t("knowledgeFolders.title")} className="item-list" style={{ "--cols": "20px minmax(0, 1fr) 9rem 4rem auto", "--cols-narrow": "minmax(0, 1fr) 9rem auto" } as React.CSSProperties}>
       {folders.map(folder => {
         const status = folderStatus(folder);
@@ -158,6 +177,6 @@ export function KnowledgeFolders({ collections, onChanged }: { collections: stri
           </div>
         </li>;
       })}
-    </ul> : <p className="text-xs leading-6 text-muted-foreground">{t("knowledgeFolders.empty")}</p>}
+    </ul> : snapshot ? <p className="text-xs leading-6 text-muted-foreground">{t("knowledgeFolders.empty")}</p> : null}
   </section>;
 }

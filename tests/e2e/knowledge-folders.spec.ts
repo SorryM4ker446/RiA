@@ -35,6 +35,81 @@ async function desktop(page: Page, app: App) {
   await page.goto(`${app.origin}/knowledge?view=documents`);
 }
 
+test("a first folder scan already finished at the next read refreshes documents and clears old results once", { tag: "@integration" }, async ({ page, app }) => {
+  const synced = { id: "handbook", label: "Handbook", path: app.folder, collection: null, status: "synced", error: null,
+    lastSyncedAt: new Date().toISOString(), syncing: false, documents: 1, failed: 0, skipped: 0, problems: [] };
+  const existing = { ...synced, id: "existing", label: "Existing", path: "Existing", documents: 0 };
+  let added = false, reads = 0;
+  await page.route("**/api/knowledge-folders", route => {
+    if (route.request().method() === "POST") {
+      added = true;
+      return route.fulfill({ status: 201, json: { data: { ...synced, syncing: true, status: "pending", lastSyncedAt: null, documents: 0 } } });
+    }
+    return route.fulfill({ json: { data: added ? [existing, synced] : [existing] } });
+  });
+  await page.route("**/api/documents", route => {
+    if (route.request().headers().referer?.includes("/knowledge")) reads++;
+    return route.fulfill({ json: { data: added ? [{ id: "travel", filename: "Handbook/travel.md", contentHash: "hash", characterCount: 12,
+      indexedAt: synced.lastSyncedAt, _count: { chunks: 1 }, folder: { id: synced.id, label: synced.label } }] : [] } });
+  });
+  await page.route("**/api/documents/search", route => route.fulfill({ json: { data: [] } }));
+  await desktop(page, app);
+  const folders = page.getByRole("region", { name: "同步的文件夹" });
+  await expect(folders.getByText("Existing", { exact: true })).toBeVisible();
+  await searchDocumentContent(page, "travel");
+  const previous = page.getByText(/当前没有找到支持这个问题的资料/);
+  await expect(previous).toBeVisible();
+  expect(reads).toBe(1);
+  await folders.getByRole("button", { name: "同步文件夹" }).click();
+  await page.getByRole("button", { name: "开始同步" }).click();
+  await expect(folders.getByRole("listitem").filter({ hasText: "Handbook" })).toContainText("已同步");
+  await expect(page.getByRole("link", { name: "Handbook/travel.md", exact: true })).toBeVisible();
+  await expect(previous).toHaveCount(0);
+  expect(reads).toBe(2);
+});
+
+test("a manual folder sync keeps polling after a failed status read without repeating the scan", { tag: "@integration" }, async ({ page, app }) => {
+  const folder = { id: "handbook", label: "Handbook", path: app.folder, collection: null, status: "synced", error: null,
+    syncing: false, documents: 0, failed: 0, skipped: 0, problems: [] };
+  let offline = true, submissions = 0, reads = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/knowledge-folders/handbook/sync", route => {
+    submissions++;
+    return route.fulfill({ status: 202, json: { data: { id: folder.id } } });
+  });
+  await page.route("**/api/knowledge-folders", async route => {
+    if (offline || (submissions && ++reads === 1)) {
+      return route.fulfill({ status: 503, json: { error: { message: "Folder status unavailable" } } });
+    }
+    if (submissions) await gate;
+    return route.fulfill({ json: { data: [{ ...folder, lastSyncedAt: new Date(submissions * 1000).toISOString() }] } });
+  });
+  await page.route("**/api/documents/search", route => route.fulfill({ json: { data: [] } }));
+  await desktop(page, app);
+  const folders = page.getByRole("region", { name: "同步的文件夹" });
+  const add = folders.getByRole("button", { name: "同步文件夹" });
+  await expect(folders.getByRole("alert")).toContainText("Folder status unavailable");
+  await expect(add).toBeDisabled();
+  offline = false;
+  await folders.getByRole("button", { name: "重试", exact: true }).click();
+  await expect(add).toBeEnabled();
+  await searchDocumentContent(page, "travel");
+  const previous = page.getByText(/当前没有找到支持这个问题的资料/);
+  await expect(previous).toBeVisible();
+  try {
+    await folders.getByRole("button", { name: "更多操作 Handbook" }).click();
+    await page.getByRole("menuitem", { name: "立即同步 Handbook" }).click();
+    await expect(folders.getByRole("alert")).toContainText("Folder status unavailable");
+    await expect(folders.getByText("正在同步", { exact: true })).toBeVisible();
+    await expect(previous).toBeVisible();
+  } finally { release(); }
+  await expect(folders.getByText("已同步", { exact: true })).toBeVisible();
+  await expect(folders.getByRole("alert")).toHaveCount(0);
+  await expect(previous).toHaveCount(0);
+  expect(submissions).toBe(1);
+});
+
 test("a synced folder fills the library, follows changes on Sync now, reports a file it cannot read, and stops syncing on request", { tag: "@integration" }, async ({ page, app }) => {
   await desktop(page, app);
   const folders = page.getByRole("region", { name: "同步的文件夹" });

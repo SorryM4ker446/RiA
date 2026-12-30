@@ -76,16 +76,26 @@ export type KnowledgeFolderView = {
   problems: Array<{ relativePath: string; status: string; error: string | null }>;
 };
 
+function pendingScans() {
+  const ids = new Set([...work.queue.keys(), ...work.retry.folders.keys()]);
+  if (work.current) ids.add(work.current.folderId);
+  return ids;
+}
+
 export async function listKnowledgeFolders(): Promise<KnowledgeFolderView[]> {
+  // A scan may finish between the folder and file queries. Only a later
+  // snapshot can present those rows as final.
+  const started = pendingScans();
   const folders = await db.knowledgeFolder.findMany({ orderBy: { createdAt: "asc" } });
   const counts = await db.knowledgeFolderFile.groupBy({ by: ["folderId", "status"], _count: { _all: true } });
   const count = (folderId: string, status: string) => counts.find(row => row.folderId === folderId && row.status === status)?._count._all ?? 0;
   const problems = new Map(await Promise.all(folders.filter(folder => count(folder.id, "failed") + count(folder.id, "skipped")).map(async folder => [folder.id,
     await db.knowledgeFolderFile.findMany({ where: { folderId: folder.id, status: { in: ["failed", "skipped"] } }, orderBy: { relativePath: "asc" }, take: FOLDER_LIMITS.problemsListed, select: { relativePath: true, status: true, error: true } }),
   ] as const)));
+  const pending = pendingScans();
   return folders.map(folder => ({
     id: folder.id, label: folder.label, path: folder.path, collection: folder.collection, status: folder.status, error: folder.error,
-    lastSyncedAt: folder.lastSyncedAt?.toISOString() ?? null, syncing: work.current?.folderId === folder.id || work.queue.has(folder.id),
+    lastSyncedAt: folder.lastSyncedAt?.toISOString() ?? null, syncing: started.has(folder.id) || pending.has(folder.id),
     documents: count(folder.id, "synced"), failed: count(folder.id, "failed"), skipped: count(folder.id, "skipped"),
     problems: problems.get(folder.id) ?? [],
   }));

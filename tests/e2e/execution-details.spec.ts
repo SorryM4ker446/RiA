@@ -47,6 +47,47 @@ test("execution records stop the displayed run and reject a receipt for another 
   expect(requested).toEqual([{ action: "stop", runId: "active" }, { action: "stop", runId: "active" }]);
 });
 
+test("a slow run poll reaches approval, recovers from failure and stops after completion", async ({ page }) => {
+  await workspace(page);
+  await page.clock.install();
+  let offline = true, poll = false, reads = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/conversations/details-chat/runs?limit=10", async route => {
+    const current = poll ? ++reads : 0;
+    if (current === 1) await gate;
+    if (offline || current === 2) return route.fulfill({ status: 503, json: { error: { message: "Runs temporarily unavailable" } } });
+    await route.fulfill({ json: { data: [{ id: "slow", goal: "Review", startedAt: now, steps: [], budget,
+      status: !current ? "running" : current === 1 ? "waiting_approval" : "succeeded",
+    }] } });
+  });
+  await page.goto("/chat?conversationId=details-chat");
+  await page.getByRole("button", { name: "执行记录", exact: true }).click();
+  const drawer = page.getByRole("dialog", { name: "执行记录" });
+  const row = drawer.locator(".run-record-trigger");
+  await expect(drawer.getByRole("alert")).toContainText("Runs temporarily unavailable");
+  offline = false;
+  await drawer.getByRole("button", { name: "重试读取" }).click();
+  await expect(row).toContainText("进行中");
+  await page.clock.pauseAt(Date.now() + 1000);
+  poll = true;
+  try {
+    await page.clock.runFor(1500);
+    await expect.poll(() => reads).toBe(1);
+    await page.clock.runFor(6000);
+    expect(reads).toBe(1);
+  } finally { release(); }
+  await expect(row).toContainText("等待批准");
+  await page.clock.runFor(1500);
+  await expect(drawer.getByRole("alert")).toContainText("Runs temporarily unavailable");
+  await page.clock.runFor(1500);
+  await expect(row).toContainText("已完成");
+  await expect(drawer.getByRole("alert")).toHaveCount(0);
+  await expect(drawer.getByRole("button", { name: "停止后续步骤" })).toHaveCount(0);
+  await page.clock.runFor(6000);
+  expect(reads).toBe(3);
+});
+
 test("turn usage combines approval stages and settles background calls after the run ends", async ({ page }) => {
   await workspace(page);
   await page.clock.install();
