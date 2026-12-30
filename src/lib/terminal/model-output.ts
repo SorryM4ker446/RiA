@@ -1,3 +1,4 @@
+import { fileListPreview } from "@/lib/project-files/inputs/file";
 import { TERMINAL_LIMITS } from "./schema";
 
 /*
@@ -56,8 +57,13 @@ export function stripLegacyTerminalFields(output: unknown) {
 
 /** The command result as the model reads it. */
 export function terminalResultForModel(output: unknown) {
-  const captured = stripLegacyTerminalFields(output);
-  if (!captured || typeof captured !== "object" || Array.isArray(captured)) return captured;
+  const raw = stripLegacyTerminalFields(output);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  let captured = raw;
+  if ("deliverables" in captured && Array.isArray(captured.deliverables) && captured.deliverables.every(path => typeof path === "string")) {
+    const { paths, omitted } = fileListPreview(captured.deliverables);
+    if (omitted) captured = { ...captured, deliverables: paths, omittedDeliverables: omitted };
+  }
   const changes = (captured as { fileChanges?: { complete?: unknown; files?: unknown } }).fileChanges;
   const binary = changes?.complete === true && Array.isArray(changes.files) && changes.files.some(file =>
     file?.after?.lines === undefined && file?.after?.bytes > 0 && typeof file.after.hash === "string");

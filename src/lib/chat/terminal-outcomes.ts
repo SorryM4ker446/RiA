@@ -3,23 +3,47 @@ import { failedOperation, operationKey, toolStepState } from "./tool-outcome";
 // Missing timestamps occur in older records. A malformed timestamp, unlike
 // an absent one, cannot establish that two executions were sequential.
 const timestamp = (value: unknown) => value === undefined ? undefined : typeof value === "string" ? Date.parse(value) : NaN;
+type Probe = { id: string; grantId: string; revision: string };
+type Failure = { tool: string; order: number; finishedAt?: number; probe?: Probe; answered?: true };
+
+// Alternative observations can support the answer without making the failed
+// command successful. Only consider settled, bound foreground observations.
+function probe(input: unknown, output: Record<string, unknown>): Probe | undefined {
+  const request = input as { grantId?: unknown; binding?: { grantId?: unknown; sessionId?: unknown; revision?: unknown };
+    runInBackground?: boolean; interactive?: boolean; verifyFile?: unknown; deliverables?: unknown } | undefined;
+  const binding = request?.binding;
+  const changes = output.fileChanges as { complete?: unknown; files?: unknown } | undefined;
+  if (!binding || request?.runInBackground || request?.interactive || request?.verifyFile || request?.deliverables
+    || changes?.complete !== true || !Array.isArray(changes.files) || changes.files.length || output.fileCheck
+    || typeof output.id !== "string" || binding.sessionId !== output.id || typeof binding.revision !== "string"
+    || typeof binding.grantId !== "string" || binding.grantId !== request?.grantId || binding.grantId !== output.grantId
+    || (output.grantRevision !== undefined && output.grantRevision !== binding.revision)
+    || !Number.isInteger(output.exitCode)) return;
+  return { id: output.id, grantId: binding.grantId, revision: binding.revision };
+}
 
 /** Project one reply's receipts into process outcomes and unresolved calls.
  * A check can succeed while the command it observes has failed. A new launch
  * can resolve a failure only for the same command, options and authorization. */
 export class TerminalOutcomes {
   readonly pending = new Set<string>();
-  readonly failures = new Map<string, { tool: string; order: number; finishedAt?: number }>();
+  readonly failures = new Map<string, Failure>();
   private readonly launches = new Map<string, { key: string; order: number; startedAt?: number }>();
   private readonly finished = new Set<string>();
   private order = 0;
 
-  private fail(key: string, tool: string, order: number, finishedAt?: number) {
+  get unresolved() {
+    for (const failure of this.failures.values()) if (!failure.answered) return true;
+    return false;
+  }
+
+  private fail(key: string, tool: string, order: number, finishedAt?: number, observation?: Probe) {
     // Later checks can describe older exits. Retain the latest failed exit
     // even when an earlier exit or a failed tool call is observed last.
-    const previous = this.failures.get(key)?.finishedAt;
-    if (previous !== undefined) finishedAt = Math.max(previous, finishedAt ?? previous);
-    this.failures.set(key, { tool, order, finishedAt });
+    const previous = this.failures.get(key);
+    if (previous?.finishedAt !== undefined) finishedAt = Math.max(previous.finishedAt, finishedAt ?? previous.finishedAt);
+    // A new probe can have its own alternative, but cannot answer two outstanding failures.
+    this.failures.set(key, { tool, order, finishedAt, probe: previous && !previous.answered ? undefined : observation });
   }
 
   observe(tool: string, input: unknown, output: Record<string, unknown>, available: boolean) {
@@ -53,10 +77,21 @@ export class TerminalOutcomes {
     const inconsistent = Number.isNaN(startedAt) || Number.isNaN(finishedAt)
       || (observedStart !== undefined && startedAt !== observedStart)
       || (startedAt !== undefined && finishedAt !== undefined && startedAt > finishedAt);
+    const observation = launch && !inconsistent && startedAt !== undefined && finishedAt !== undefined
+      ? probe(input, output) : undefined;
     if (failedOperation(tool, output, undefined) || output.status === "interrupted"
       || (typeof output.exitCode === "number" && output.exitCode !== 0)) {
-      this.fail(operation.key, "runTerminalCommand", order, inconsistent ? NaN : finishedAt);
+      this.fail(operation.key, "runTerminalCommand", order, inconsistent ? NaN : finishedAt,
+        output.status === "failed" && output.exitCode !== 0 ? observation : undefined);
       return "failed";
+    }
+    const alternative = (input as { alternativeTo?: string } | undefined)?.alternativeTo;
+    if (observation && alternative && output.status === "completed" && output.exitCode === 0 && output.truncated === false) {
+      const prior = this.launches.get(alternative);
+      const failure = prior && this.failures.get(prior.key);
+      if (failure?.probe?.id === alternative && failure.probe.grantId === observation.grantId
+        && failure.probe.revision === observation.revision && failure.finishedAt !== undefined
+        && startedAt !== undefined && startedAt > failure.finishedAt) failure.answered = true;
     }
     // A check and a launch may run concurrently in the same model step.
     // Their position in the reply alone cannot establish a retry. Keep

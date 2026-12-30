@@ -1,5 +1,7 @@
 import type { ModelMessage } from "ai";
 import { z } from "zod";
+import { failedOperation, skippedToolCall, toolCallsIn } from "@/lib/chat/tool-outcome";
+import { fileListPreview, projectGrantId, requiredFiles } from "@/lib/project-files/inputs/file";
 
 /*
  * The model's checklist for a task of several steps. Each call states the
@@ -17,8 +19,11 @@ export const planItemSchema = z.strictObject({
 });
 export type PlanItem = z.infer<typeof planItemSchema>;
 
+export const planFiles = z.strictObject({ grantId: projectGrantId, paths: requiredFiles });
 export const updatePlanInput = z.strictObject({
   items: z.array(planItemSchema).min(1).max(PLAN_LIMITS.items).describe("The whole checklist, in order."),
+  deliverables: planFiles.nullish()
+    .describe("All workspace-relative files requested for writing. Omit to retain, null if no longer requested. A checklist cannot confirm writes."),
 }).refine(input => input.items.filter(item => item.status === "in_progress").length <= 1, "At most one step can be in_progress at a time.");
 export type UpdatePlanInput = z.infer<typeof updatePlanInput>;
 
@@ -37,20 +42,37 @@ export function planProgress(input: UpdatePlanInput) {
   return { completed, total: input.items.length, current: input.items.find(item => item.status === "in_progress")?.content ?? null };
 }
 
+export function planFilePreview({ grantId, paths }: z.infer<typeof planFiles>) {
+  return JSON.stringify({ grantId, ...fileListPreview(paths) });
+}
+
+/** Only the receipt for this checklist can confirm a progress update. */
+export function confirmedPlan(input: unknown, output: unknown, previous?: UpdatePlanInput["deliverables"]) {
+  const plan = updatePlanInput.safeParse(input).data;
+  const result = output as Record<string, unknown> | undefined;
+  if (!plan || !result || result.error || result.notRun || skippedToolCall({ state: "output-available", output }) ||
+    failedOperation("updatePlan", result, undefined)) return;
+  const expected = planProgress(plan);
+  if (result.total === expected.total && result.completed === expected.completed &&
+    (result.current === undefined || result.current === expected.current)) {
+    return plan.deliverables === undefined && previous ? { ...plan, deliverables: previous } : plan;
+  }
+}
+
 /** The latest checklist among a message's tool parts, if it has one. */
 export function latestPlan(parts: readonly unknown[]): PlanItem[] | null {
   for (let index = parts.length - 1; index >= 0; index--) {
-    const part = parts[index] as { type?: unknown; input?: unknown };
+    const part = parts[index] as { type?: unknown; input?: unknown; state?: string; output?: unknown };
     if (part?.type !== "tool-updatePlan") continue;
-    const parsed = z.object({ items: z.array(planItemSchema) }).safeParse(part.input);
-    if (parsed.success && parsed.data.items.length) return parsed.data.items;
+    const plan = part.state === undefined ? updatePlanInput.safeParse(part.input).data
+      : part.state === "output-available" ? confirmedPlan(part.input, part.output) : undefined;
+    if (plan) return plan.items;
   }
   return null;
 }
 
 /** How many tool calls in a turn before a reminder about the checklist, and between reminders. */
 export const PLAN_REMINDER = { firstAfterCalls: 5, everyCalls: 5 } as const;
-type Call = { toolName: string; input: unknown };
 
 /*
  * A short note for the next model step, the way a reminder reaches an agent
@@ -65,24 +87,28 @@ export function planReminder(messages: readonly ModelMessage[]): string | null {
   messages.forEach((message, index) => { if (message.role === "user") start = index + 1; });
   const turn = messages.slice(start);
   const lastAssistant = turn.map(message => message.role).lastIndexOf("assistant");
-  const callsIn = (list: readonly ModelMessage[]): Call[] => list.flatMap(message =>
-    message.role === "assistant" && typeof message.content !== "string" ? message.content.flatMap(part => part.type === "tool-call" ? [{ toolName: part.toolName, input: part.input }] : []) : []);
-  const calls = callsIn(turn), before = callsIn(lastAssistant >= 0 ? turn.slice(0, lastAssistant) : turn);
+  const calls = toolCallsIn(turn);
+  const before = calls.filter(call => call.batch < lastAssistant).length;
+  let lastPlan = -1, plan: UpdatePlanInput | undefined;
+  for (const [index, call] of calls.entries()) {
+    if (call.toolName !== "updatePlan") continue;
+    const confirmed = confirmedPlan(call.input, call.output, plan?.deliverables);
+    if (confirmed) { lastPlan = index; plan = confirmed; }
+  }
   // Which reminder a count has reached (-1: none yet); a note goes out when this step reached a new one.
   const reached = (count: number, first: number, every: number) => count < first ? -1 : Math.floor((count - first) / every);
   const crossed = (now: number, then: number, first: number, every: number) => reached(now, first, every) > reached(then, first, every);
-  const lastPlan = calls.map(call => call.toolName).lastIndexOf("updatePlan");
-  if (lastPlan < 0) {
-    if (!crossed(calls.length, before.length, PLAN_REMINDER.firstAfterCalls, PLAN_REMINDER.everyCalls)) return null;
+  if (!plan) {
+    if (!crossed(calls.length, before, PLAN_REMINDER.firstAfterCalls, PLAN_REMINDER.everyCalls)) return null;
     return `Note from RiA, not from the user: this turn has made ${calls.length} tool calls without a checklist. If the remaining work is substantial, show the user your plan with updatePlan; if it is nearly done, carry on.`;
   }
-  const parsed = updatePlanInput.safeParse(calls[lastPlan].input);
-  if (!parsed.success || parsed.data.items.every(item => item.status === "completed")) return null;
-  const since = calls.length - lastPlan - 1, sinceBefore = Math.max(0, before.length - lastPlan - 1);
+  if (plan.items.every(item => item.status === "completed")) return null;
+  const since = calls.length - lastPlan - 1, sinceBefore = Math.max(0, before - lastPlan - 1);
   if (!crossed(since, sinceBefore, PLAN_REMINDER.everyCalls, PLAN_REMINDER.everyCalls)) return null;
   const mark = { completed: "x", in_progress: ">", pending: " " } as const;
   return [
     `Note from RiA, not from the user: your checklist as last updated, ${since} tool calls ago. Mark finished steps completed and the current one in_progress with updatePlan.`,
-    ...parsed.data.items.map(item => `- [${mark[item.status]}] ${item.content}`),
+    ...(plan.deliverables ? ["Files requested for writing: " + planFilePreview(plan.deliverables)] : []),
+    ...plan.items.map(item => `- [${mark[item.status]}] ${item.content}`),
   ].join("\n");
 }

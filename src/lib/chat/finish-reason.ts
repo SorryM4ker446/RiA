@@ -4,6 +4,7 @@ import { TerminalOutcomes } from "./terminal-outcomes";
 import { reportWithHeldActions } from "@/lib/agents/report-status";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { TerminalArtifacts } from "./terminal-artifacts";
+import { confirmedPlan, type UpdatePlanInput } from "@/tools/definitions/update-plan";
 import type { Completion, TurnResult } from "./turn-result";
 
 export { toolStepState };
@@ -43,14 +44,6 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? value as Record<string, unknown> : {};
 }
 
-/** Only an explicit exact-answer check constrains wording. A null answer
- * means that the calculation could not establish a result. */
-export function reportAnswerExpectation(output: unknown) {
-  const value = record(output);
-  if (value.answer === null) return null;
-  if (typeof record(value.verification).matches === "boolean" && typeof value.answer === "string") return value.answer;
-}
-
 // A read receipt can show that content was inspected, never that it met the user's requirements.
 function observedContent(value: Record<string, unknown>) {
   if (value.status === "ok") return !!value.notebook || (Array.isArray(value.lines)
@@ -65,17 +58,37 @@ function observedContent(value: Record<string, unknown>) {
 
 /** Project searches issue single-use cursors. Walk back from a clean end so
  * an abandoned page, a gap or another search in the same folder stays open. */
-function completedSearchPages(operations: Operation[]) {
+function supportedSearchPages(operations: Operation[]) {
   const completed = new Set<Operation>();
   const continuations = new Map<string, "available" | "closed">();
+  const reads = new Map<string, number>();
+  const source = (grant: unknown, revision: unknown, path: unknown, hash?: unknown, line?: unknown) =>
+    JSON.stringify([grant, revision, path, hash, line]);
+  const sampling = operations.some(op => op.toolName === "searchProjectFiles" && record(op.output).exampleOnly === true);
   for (let i = operations.length - 1; i >= 0; i--) {
     const operation = operations[i];
+    if (sampling && operation.toolName === "readProjectFile" && operation.state === "output-available") {
+      const read = record(operation.output);
+      if (typeof read.grantRevision !== "string" || typeof read.path !== "string" || read.grantId !== record(operation.input).grantId
+        || read.error || toolStepState(operation.toolName, read) !== "done" || failedOperation(operation.toolName, read, undefined)
+        || !observedContent(read)) continue;
+      // Filename searches have no line or digest. Structured reads identify
+      // the same resolved workspace entry without exposing raw text lines.
+      reads.set(source(read.grantId, read.grantRevision, read.relativePath ?? read.path), 1);
+      if (read.status !== "ok" || !Array.isArray(read.lines) || typeof read.hash !== "string") continue;
+      for (const raw of read.lines) {
+        const line = record(raw);
+        if (typeof line.line !== "number" || typeof line.text !== "string" || !line.text.trim() || line.truncated) continue;
+        const key = source(read.grantId, read.grantRevision, read.path, read.hash, line.line);
+        reads.set(key, Math.min(reads.get(key) ?? Infinity, Number(line.startColumn ?? 1)));
+      }
+    }
     if (operation.toolName !== "searchProjectFiles" || operation.state !== "output-available") continue;
     const { grantId, cursor } = record(operation.input);
     const page = record(operation.output);
     if (typeof grantId !== "string" || !grantId || page.grantId !== grantId || typeof page.directory !== "string"
       || page.unavailable !== 0 || page.skipped !== 0 || !Array.isArray(page.matches) || page.success === false || page.ok === false) continue;
-    const link = (token: string) => JSON.stringify([grantId, page.directory, token]);
+    const link = (token: string) => JSON.stringify([grantId, page.directory, page.grantRevision, page.exampleOnly, token]);
     const previous = typeof cursor === "string" && cursor ? link(cursor) : undefined;
     if (previous && continuations.has(previous)) {
       // Two stored results for a single-use cursor cannot prove which page followed.
@@ -85,7 +98,14 @@ function completedSearchPages(operations: Operation[]) {
     if (page.status === "truncated") {
       if (typeof page.nextCursor !== "string" || !page.nextCursor) continue;
       const next = link(page.nextCursor);
-      if (continuations.get(next) !== "available") continue;
+      // A positive example can end an explicitly limited search. Its receipt
+      // stays truncated and cannot close a different or exhaustive walk.
+      if (continuations.get(next) !== "available" && !(page.exampleOnly === true && typeof page.grantRevision === "string"
+        && (previous || record(operation.input).exampleOnly === true) && page.matches.some(raw => {
+          const hit = record(raw);
+          const start = reads.get(source(grantId, page.grantRevision, hit.path, hit.hash, hit.line));
+          return start !== undefined && (hit.line === undefined || (typeof hit.column === "number" && hit.column >= start));
+        }))) continue;
       continuations.set(next, "closed");
       completed.add(operation);
     } else if ((page.status !== "found" && page.status !== "not-found") || page.nextCursor !== null) continue;
@@ -98,7 +118,7 @@ function completedSearchPages(operations: Operation[]) {
  * Reported means a report exists. Its semantic correctness needs independent evidence. */
 export function deliveryEvidence(operations: Operation[], unverified = false, received: readonly string[] = []): Completion {
   const unresolved = new Set<string>();
-  const completedPages = completedSearchPages(operations);
+  const completedPages = supportedSearchPages(operations);
   const linkedPages = new Map<string, Set<number>>();
   const rejectedQueries = new Set<string>();
   const commands = new TerminalOutcomes();
@@ -108,8 +128,7 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
   // Include the launch in a resumed reply even if the corresponding check
   // was delivered out of order. Reading a prior report is a separate task.
   const launched = new Set(operations.filter(op => op.toolName === "runSubagent").map(op => record(op.output).id));
-  let plan: boolean | undefined;
-  let evidence = received.length > 0;
+  let plan: UpdatePlanInput | undefined;
   for (const operation of operations) {
     const { toolName, input, state, output, errorText } = operation;
     const value = record(output);
@@ -152,7 +171,6 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
       // A repeated check must not invalidate a later read. Failed and
       // stopped commands can leave files even if another attempt succeeds.
       if (outcome !== "completed" && outcome !== "failed") continue;
-      if (outcome === "completed") evidence = true;
       if (record(value.fileChanges).complete === false) unverified = true;
       artifacts.terminal(input, value, outcome === "completed");
       continue;
@@ -180,7 +198,7 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
       continue;
     }
     const receipt = completedPages.has(operation) ? undefined : reportedOutcome(toolName, value);
-    if (state !== "output-available" || toolStepState(toolName, output) !== "done"
+    if (state !== "output-available" || output === undefined || toolStepState(toolName, output) !== "done"
       || receipt === "partial" || receipt === "scheduled" || failedOperation(toolName, value, receipt)
       || (agent && ((value.error && !previousHold) || value.status === "interrupted"))) {
       unresolved.add(key);
@@ -188,15 +206,15 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
     }
     unresolved.delete(key);
     if (toolName === "updatePlan") {
-      plan = typeof value.total === "number" && value.completed === value.total;
+      const confirmed = confirmedPlan(input, value, plan?.deliverables);
+      if (confirmed) plan = confirmed;
+      else unresolved.add(key);
       continue;
     }
-    if (value.status === "running" || toolName === "findExtensionTools" || (toolName === "analyzeReport" && value.answer == null)
-      || (toolName === "checkSubagents" && (!value.id || (Array.isArray(value.matches) && !value.matches.length)))) continue;
     if (toolName === "readProjectFile" && observedContent(value)) artifacts.read(input, value);
-    evidence = true;
   }
-  if (unverified || commands.pending.size || commands.failures.size || unresolved.size || artifacts.pending || (plan !== undefined && (!plan || !evidence))
+  const unfinished = plan?.items.some(item => item.status !== "completed") || (plan?.deliverables && !artifacts.supports(plan.deliverables));
+  if (unverified || commands.pending.size || commands.unresolved || unresolved.size || artifacts.pending || unfinished
     || rejectedQueries.size) {
     return { delivery: "unverified", reason: "awaiting-verification" };
   }

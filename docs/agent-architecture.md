@@ -63,6 +63,14 @@ A delegated child has its own ID, cancellation signal and progress. Its tool wor
 - **How did execution end?** `outcome` can be `succeeded`, `failed`, `waiting_approval` or `stopped`.
 - **What does the evidence establish?** `completion.delivery` can still be `unverified` or `blocked` when execution succeeded. For example, a command can exit successfully while the requested output file remains unchecked. `reported` describes RiA's assessment of the available evidence. The contents of a deliverable can still require independent review.
 
+The model can describe the scope of the requested result. RiA checks that description against the receipts available in the reply.
+
+- A checklist tracks progress. A text reply can stand on its own. Workspace files named in `updatePlan.deliverables` need producer evidence. Omitting that field on a progress update keeps the previous list. A revised request can replace the list or clear it with `null`.
+- A search marked `exampleOnly` can stop after a matching source read. The search record still shows the open cursor. Exhaustive results and claims of absence require an uninterrupted walk with no skipped or unavailable files.
+- A successful foreground probe can reference a failed probe through `alternativeTo`. The two runs need the same workspace authorization, ordered timestamps and complete snapshots without file changes. The original failure remains visible. The alternative establishes neither a repair nor permission to retry.
+- A command can name its output files in `deliverables`. The activity view keeps all observed changes, including possible concurrent edits. Each declared output needs a matching change and a subsequent read or validation of its current version. Background exits retain the declared list for later checks, including after a restart. A snapshot alone cannot identify the writer or verify content quality.
+- `analyzeReport.verify` compares a candidate with a calculation. `exactReply` requests the stricter transcript check when the user asks for a single verbatim result. For other replies, a comparable value can appear alongside explanation or sources. The check cannot establish the meaning of prose or the correctness of a combined answer.
+
 For scheduled prompts, a [follow-up report](../src/lib/chat/unattended.ts) can resolve a wait for a child. Other gaps in earlier turns still require evidence. If the final turn succeeds with `blocked` or `unverified` delivery, the [scheduler](../src/lib/scheduler/runner.ts) records the task as `unverified`.
 
 For regression coverage, follow the behavior into [turn ownership](../tests/server/live-turns.test.ts), [step policy](../tests/server/step-harness.test.ts), [execution permissions](../tests/server/agent-budget.test.ts), [delivery evidence](../tests/server/turn-delivery.test.ts) or [restart recovery](../tests/server/restart-recovery.test.ts). [Testing](testing.md#where-things-are-covered) maps these checks to broader workflows.

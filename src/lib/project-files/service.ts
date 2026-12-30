@@ -182,7 +182,7 @@ export async function readProjectFileForChat(input: z.infer<typeof readProjectFi
       sourceHash, ...(instructions ? { instructions } : {}) };
   }
   const output = await readLocalFileContent(format!, source, input, images, signal);
-  return { ...output, grantId: grant.id, grantRevision: grant.updatedAt.toISOString(), sourceHash,
+  return { ...output, relativePath: relative.relativePath, grantId: grant.id, grantRevision: grant.updatedAt.toISOString(), sourceHash,
     ...(instructions ? { instructions } : {}) };
 }
 

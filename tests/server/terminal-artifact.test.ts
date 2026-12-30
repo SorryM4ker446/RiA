@@ -75,6 +75,112 @@ function run(id: string, start: number, verify: boolean, grantId = name, revisio
 }
 const build = run("build", 1, false), check = run("test", 4, true);
 const verified = (output: object) => ({ ...check, output: { ...check.output, ...output } });
+const plan = (paths?: string[]) => ({ toolName: "updatePlan", state: "output-available",
+  input: { items: [{ content: "Deliver", status: "completed" }], ...(paths && { deliverables: { grantId: name, paths } }) },
+  output: { total: 1, completed: 1, current: null } });
+
+test("declared outputs keep observational changes visible without making them all deliverables", () => {
+  const side = "other.bin";
+  const files = [...changes.files, { ...changes.files[0], path: side }];
+  const produce = (deliverables?: string[]) => ({
+    ...build, input: { ...build.input, deliverables }, output: { ...build.output, fileChanges: { complete: true, files } },
+  });
+  const scoped = produce(["./" + path]);
+  assert.deepEqual(collectEditedFiles([{ ...scoped, type: "tool-runTerminalCommand" }]).files.map(file => file.path).sort(),
+    [path, side].sort());
+  assert.equal(deliveryEvidence([scoped, check]).delivery, "reported");
+  for (const outputs of [undefined, [path, side], [path, "missing"], [side]]) {
+    assert.equal(deliveryEvidence([produce(outputs), check]).delivery, "unverified");
+  }
+  const sideRead = { toolName: "readProjectFile", state: "output-available",
+    output: { grantId: name, path: side, grantRevision: "v1", status: "ok", hash: digest.slice(0, 16), lines: [{ text: "content" }] } };
+  assert.equal(deliveryEvidence([produce([path, side]), check, sideRead]).delivery, "reported");
+  const incidental = [plan([side]), scoped, check];
+  assert.equal(deliveryEvidence([...incidental, sideRead]).delivery, "unverified");
+  const validateSide = run("validate-side", 7, true);
+  assert.equal(deliveryEvidence([...incidental, { ...validateSide, input: { ...validateSide.input, verifyFile: side },
+    output: { ...validateSide.output, fileCheck: { ...receipt, path: side } } }]).delivery, "unverified");
+  assert.equal(deliveryEvidence([plan([side]), produce([path, side]), check, sideRead]).delivery, "reported");
+  const replacement = run("other", 8, false);
+  assert.equal(deliveryEvidence([scoped, check, { ...replacement, input: { ...replacement.input, deliverables: [path] },
+    output: { ...replacement.output, fileChanges: { complete: true, files: [] } } }]).delivery, "unverified");
+  for (const after of [null, { bytes: 4, hash: "d".repeat(16) }]) {
+    const later = { ...replacement, output: { ...replacement.output, fileChanges: { complete: true, files: [{ path, after }] } } };
+    assert.equal(deliveryEvidence([scoped, check, later]).delivery, "unverified");
+  }
+  for (const output of [{ grantRevision: "v2" }, { fileChanges: { complete: false, files } }, { fileChanges: undefined }]) {
+    assert.equal(deliveryEvidence([{ ...scoped, output: { ...scoped.output, ...output } }, check]).delivery, "unverified");
+  }
+});
+
+test("missing outputs require a later write even when a background exit arrives out of order", () => {
+  const producer = (id: string, start: number, changed: boolean) => {
+    const call = run(id, start, false);
+    return { ...call, input: { ...call.input, deliverables: [path] },
+      output: { ...call.output, fileChanges: changed ? changes : ok.fileChanges } };
+  };
+  const missing = producer("missing", 7, false);
+  const finalCheck = run("confirmed", 14, true);
+  const fixed = producer("repair", 10, true);
+  assert.equal(deliveryEvidence([missing, fixed, finalCheck]).delivery, "reported");
+  const failed = { ...missing, output: { ...missing.output, status: "failed", exitCode: 1 } };
+  const retry = run("retry", 10, false);
+  const noWrite = { ...retry, output: { ...retry.output, fileChanges: ok.fileChanges } };
+  assert.equal(deliveryEvidence([build, check, failed, noWrite]).delivery, "unverified");
+  assert.equal(deliveryEvidence([build, check, failed, fixed, finalCheck]).delivery, "reported");
+  const started = { ...missing, input: { ...missing.input, runInBackground: true },
+    output: { ...missing.output, status: "running", finishedAt: null, exitCode: null, fileChanges: undefined } };
+  const end = { toolName: "checkTerminalCommand", state: "output-available",
+    input: { id: missing.output.id }, output: missing.output };
+  for (const start of [4, 8, 9, 10]) {
+    const repaired = producer("repair", start, true);
+    const expected = start > 9 ? "reported" : "unverified";
+    assert.equal(deliveryEvidence([started, repaired, finalCheck, end]).delivery, expected);
+    assert.equal(deliveryEvidence([started, end, repaired, finalCheck]).delivery, expected);
+  }
+  const changedGrant = run("renewed", 10, false, name, "v2");
+  assert.equal(deliveryEvidence([missing, changedGrant, run("renewed-check", 14, true, name, "v2")]).delivery, "unverified");
+});
+
+test("a later reply uses only the checked background session's declared outputs and authorization", () => {
+  const side = "other.bin";
+  const files = [...changes.files, { ...changes.files[0], path: side }];
+  const exit = (extra: object) => ({
+    toolName: "checkTerminalCommand", state: "output-available", input: { id: build.output.id },
+    output: { ...build.output, background: true, grantRevision: "v1", deliverables: [path],
+      fileChanges: { complete: true, files }, ...extra },
+  });
+  for (const historical of [false, true]) {
+    const finished = exit({ historical });
+    assert.equal(deliveryEvidence([finished]).delivery, "unverified");
+    assert.equal(deliveryEvidence([finished, check]).delivery, "reported");
+    assert.equal(deliveryEvidence([plan([side]), finished, check]).delivery, "unverified");
+    assert.equal(deliveryEvidence([finished, run("new", 4, true, name, "v2")]).delivery, "unverified");
+  }
+  for (const changed of [{ grantRevision: undefined }, { grantId: undefined }, { id: "another" },
+    { deliverables: [path, side] }, { deliverables: ["../other"] }, { fileChanges: ok.fileChanges }]) {
+    assert.equal(deliveryEvidence([exit(changed), check]).delivery, "unverified");
+  }
+  // A legacy check without a declaration still requires all observed changes.
+  assert.equal(deliveryEvidence([exit({ deliverables: undefined }), check]).delivery, "unverified");
+  assert.equal(deliveryEvidence([exit({ deliverables: undefined, fileChanges: changes }), check]).delivery, "reported");
+});
+
+test("a progress receipt cannot establish a required write or turn an unrelated read into a producer", () => {
+  const read = { toolName: "listProjectDirectory", state: "output-available", output: { status: "ok", entries: [] } };
+  assert.equal(deliveryEvidence([plan()]).delivery, "reported");
+  assert.equal(deliveryEvidence([plan(), read]).delivery, "reported");
+  assert.equal(deliveryEvidence([plan([path]), read]).delivery, "unverified");
+  assert.equal(deliveryEvidence([plan([path]), plan(), read]).delivery, "unverified");
+  assert.equal(deliveryEvidence([plan([path]), { ...plan(), input: { ...plan().input, deliverables: null } }]).delivery, "reported");
+  assert.equal(deliveryEvidence([plan([path]), check]).delivery, "unverified");
+  assert.equal(deliveryEvidence([plan([path]), build, check]).delivery, "reported");
+  assert.equal(deliveryEvidence([build, check, plan([path, "another"])]).delivery, "unverified");
+  assert.equal(deliveryEvidence([{ ...plan(), output: undefined }, read]).delivery, "unverified");
+  assert.equal(deliveryEvidence([{ ...plan(), state: "output-denied" }, read]).delivery, "blocked");
+  assert.equal(deliveryEvidence([{ ...plan(), input: { items: [{ content: "Deliver", status: "pending" }] },
+    output: { total: 1, completed: 0 } }, read]).delivery, "unverified");
+});
 
 test("a stale same-size text read cannot finish a mixed terminal delivery", () => {
   const after = snapshot();
@@ -200,6 +306,11 @@ test("a saved background exit before a workspace edit cannot replace the checked
   ];
   for (const write of variants) {
     assert.equal(delivered(write), "reported");
+    assert.equal(delivered(plan([path]), write), "reported");
+    assert.equal(delivered(write, read(previous.after!.hash)), "unverified");
+    assert.equal(delivered(plan([path]), write, read(previous.after!.hash)), "unverified");
+    assert.equal(delivered(plan([path]), write, read(previous.after!.hash), read()), "reported");
+    assert.equal(delivered(write, { ...read(), output: { ...read().output, grantRevision: "v2" } }), "unverified");
     assert.equal(delivered(write, late), "unverified");
     assert.equal(delivered(write, read(), late), "reported");
     assert.equal(delivered(write, late, read()), "reported");

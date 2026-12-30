@@ -105,6 +105,8 @@ export class ProjectSearch {
     this.matches = this.findMatches();
   }
 
+  get exampleOnly() { return this.query.exampleOnly; }
+
   private timeExpired() { return performance.now() >= this.window.deadline; }
 
   private async *walk(directory: Directory, depth = 0): AsyncGenerator<string | typeof pause> {

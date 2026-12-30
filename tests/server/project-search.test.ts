@@ -121,6 +121,22 @@ test("recursive regex searches do not follow junctions or expose protected files
   await assert.rejects(search({ ...query, directory: outside }), { reason: "outside-grant" });
 });
 
+test("a filename example can be inspected through a structured workspace read", async t => {
+  const { deliveryEvidence } = await import("@/lib/chat/finish-reason");
+  const { readProjectFileForChat, readProjectFileToolInput } = await import("@/lib/project-files/service");
+  const { grantId, write, search } = await workspace(t);
+  for (const name of ["sales", "orders"]) write(name + ".csv", "id,amount\n1,50\n");
+  const input = { grantId, namePattern: "*.csv", limit: 1, exampleOnly: true };
+  const page = { toolName: "searchProjectFiles", state: "output-available", input, output: await search(input) };
+  assert.equal(page.output.status, "truncated");
+  const table = readProjectFileToolInput.parse({ grantId, path: page.output.matches[0].path, table: {} });
+  const read = { toolName: "readProjectFile", state: "output-available", input: table, output: await readProjectFileForChat(table) };
+  assert.equal(deliveryEvidence([page, read]).delivery, "reported");
+  for (const output of [{ cells: [] }, { grantRevision: "changed" }, { path: "different.csv" }, { success: false }]) {
+    assert.equal(deliveryEvidence([page, { ...read, output: { ...read.output, ...output } }]).delivery, "unverified");
+  }
+});
+
 test("delivery requires a complete chain of pages from the same workspace search", async t => {
   const { deliveryEvidence } = await import("@/lib/chat/finish-reason");
   const { grantId, write, search } = await workspace(t);
@@ -131,6 +147,25 @@ test("delivery requires a complete chain of pages from the same workspace search
   };
   const first = await page({ directory: "notes", literal: "item" });
   assert.ok(first.output.nextCursor);
+  const example = await page({ directory: "notes", literal: "item", exampleOnly: true });
+  const [hit] = example.output.matches;
+  const input = { grantId, path: hit.path, startLine: hit.line!, lineCount: 1, expectedHash: hit.hash };
+  const read = { toolName: "readProjectFile", state: "output-available", input, output: await readProjectFile(input) };
+  assert.equal(deliveryEvidence([first, read]).delivery, "unverified");
+  assert.equal(deliveryEvidence([example, read]).delivery, "reported");
+  assert.equal(example.output.status, "truncated");
+  assert.equal(deliveryEvidence([read, example]).delivery, "unverified");
+  assert.equal(deliveryEvidence([example, first, read]).delivery, "unverified");
+  for (const output of [
+    { hash: "changed" }, { grantRevision: "changed" }, { grantId: "changed" }, { path: "other" },
+    { lines: [{ line: 3, text: "item three" }] }, { lines: [{ line: 1, startColumn: 6, text: "one" }] },
+  ]) assert.equal(deliveryEvidence([example, { ...read, output: { ...read.output, ...output } }]).delivery, "unverified");
+  for (const output of [{ matches: [] }, { skipped: 1 }, { unavailable: 1 }, { nextCursor: null }]) {
+    assert.equal(deliveryEvidence([{ ...example, output: { ...example.output, ...output } }, read]).delivery, "unverified");
+  }
+  const more = await page({ cursor: example.output.nextCursor });
+  const later = { ...input, startLine: more.output.matches[0].line! };
+  assert.equal(deliveryEvidence([example, more, { ...read, input: later, output: await readProjectFile(later) }]).delivery, "reported");
   const second = await page({ cursor: first.output.nextCursor });
   assert.ok(second.output.nextCursor);
   const end = await page({ cursor: second.output.nextCursor });

@@ -102,7 +102,7 @@ async function recordedExit(id: string, missing: ApiError, source: "card" | { ch
   if (grant.updatedAt.toISOString() !== record.grantRevision) throw refuse(t("server.terminal.bindingChanged"));
   await requireConversationWorkspace(record.run.chatId, grant.id);
   return { ...result, historical: true, exitCode: saved.exitCode, id, grantId: grant.id, cwd: saved.cwd ?? grant.realPath, command: record.command,
-    ...(saved.fileChanges?.files.length ? { grantRevision: record.grantRevision } : {}),
+    ...(saved.fileChanges?.files.length || saved.deliverables ? { grantRevision: record.grantRevision } : {}),
     ...(saved.cwd && saved.cwd !== grant.realPath ? { workspaceRoot: grant.realPath } : {}), ...(log ? { log } : {}),
     startedAt: record.startedAt.toISOString(), truncated: outputOmitted, background: true,
     shell: saved.shell ?? (process.platform === "win32" ? "Windows PowerShell" : "sh (test)") };
@@ -180,7 +180,7 @@ function takeUpdate(session: Session, outputEvidence?: TerminalOutputEvidence): 
   const { command: _command, stdout: _stdout, stderr: _stderr, ...view } = session.view;
   const log = session.logReference();
   return { ...view, ...(log ? { log } : {}), newStdout: stdout, newStderr: stderr, ...(omittedBytes ? { omittedBytes } : {}),
-    ...(view.fileChanges?.files.length ? { grantRevision: session.grantRevision } : {}),
+    ...(view.fileChanges?.files.length || view.deliverables ? { grantRevision: session.grantRevision } : {}),
     ...(session.modelOutputOmitted ? { modelOutputOmitted: true } : {}), ...(outputEvidence ? { outputEvidence } : {}) };
 }
 
@@ -523,6 +523,7 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     if (timer) clearTimeout(timer);
     signal?.removeEventListener("abort", abort);
     if (view.status === "running") view.status = stopping ?? "failed";
+    if (background && input.deliverables) view.deliverables = input.deliverables;
     // Until the result is saved, checks need the live session and pruning must keep it.
     const finishedAt = new Date().toISOString();
     if (backgroundRecorded) {

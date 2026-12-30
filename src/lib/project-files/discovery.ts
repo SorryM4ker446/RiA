@@ -80,6 +80,7 @@ export async function searchProjectFiles(input: SearchQuery, options: WorkspaceC
     await checkAccess();
     if (more && paginate) nextCursor = saveSearch(search);
     return { grantId: grant.id, directory: relativePath, matches, unavailable, skipped, nextCursor, ...(instructions ? { instructions } : {}),
+      ...(search.exampleOnly ? { exampleOnly: true, grantRevision: grant.updatedAt.toISOString() } : {}),
       status: more ? "truncated" : unavailable || skipped ? "incomplete" : found ? "found" : "not-found" };
   } finally { if (!nextCursor) await search.close(); }
 }

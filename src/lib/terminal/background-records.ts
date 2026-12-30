@@ -43,6 +43,7 @@ export async function recordBackgroundCommandResult(command: TerminalSessionView
     stdout, stderr, outputOmitted: command.truncated || stdout !== command.stdout || stderr !== command.stderr,
     ...(command.log ? { log: command.log } : {}),
     ...(changes ? { fileChanges: changes } : {}),
+    ...(command.deliverables ? { deliverables: command.deliverables } : {}),
   };
   await db.backgroundTerminalCommand.updateMany({ where: { id: command.id, result: { equals: Prisma.DbNull } }, data: { result } });
 }

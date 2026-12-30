@@ -397,6 +397,7 @@ for (const [scenario, status, reason, notice] of [
   ["length", "failed", "output-limit", "task-failed"],
   ["step-write", "unverified", "awaiting-verification", "task-unverified"],
   ["plan", "unverified", "awaiting-verification", "task-unverified"],
+  ["text-plan", "succeeded", null, "task-finished"],
   ["save", "failed", "persistence-error", "task-failed"],
   ["normal", "succeeded", null, "task-finished"],
 ] as const) {
@@ -412,13 +413,14 @@ for (const [scenario, status, reason, notice] of [
       await db.$executeRawUnsafe("CREATE TRIGGER refuse_receipt BEFORE UPDATE OF output ON agent_steps BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END");
       t.after(async () => { await db.$executeRawUnsafe("DROP TRIGGER refuse_receipt"); });
     }
-    const usesTool = scenario === "plan" || scenario === "step-write";
+    const usesTool = scenario === "plan" || scenario === "text-plan" || scenario === "step-write";
     let calls = 0;
     t.mock.method(languageModel, "doStream", async () => ({ stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
       const plan = ++calls === 1 && usesTool;
       controller.enqueue({ type: "stream-start", warnings: [] });
       if (plan) controller.enqueue({ type: "tool-call", toolCallId: "checklist", toolName: scenario === "step-write" ? "checkSubagents" : "updatePlan",
-        input: JSON.stringify(scenario === "step-write" ? {} : { items: [{ content: "Verify deliverable", status: "completed" }] }) });
+        input: JSON.stringify(scenario === "step-write" ? {} : { items: [{ content: "Verify deliverable", status: "completed" }],
+          ...(scenario === "plan" ? { deliverables: { grantId: "project", paths: ["report.md"] } } : {}) }) });
       else {
         controller.enqueue({ type: "text-start", id: "reply" });
         controller.enqueue({ type: "text-delta", id: "reply", delta: scenario === "blank" ? "  " : "Report" });
@@ -449,7 +451,7 @@ for (const [scenario, status, reason, notice] of [
     assert.equal(messages.length, 1);
     const saved = decodePersistedAssistantToolMessage(messages[0].content)!;
     assert.equal(saved.completion?.reason ?? null, reason);
-    assert.equal(saved.completion?.delivery, scenario === "length" ? "incomplete" : usesTool ? "unverified" : "reported");
+    assert.equal(saved.completion?.delivery, scenario === "length" ? "incomplete" : status === "unverified" ? "unverified" : "reported");
     assert.ok(saved.completion?.offeredTools?.includes("updatePlan"));
     assert.equal(saved.text, "Report");
     const message = mapStoredMessagesToUI(messages).uiMessages[0];

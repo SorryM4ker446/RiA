@@ -1,5 +1,30 @@
-import type { UIMessage } from "ai";
+import type { ModelMessage, UIMessage } from "ai";
 import { workspacePathKey } from "@/lib/project-files/relative-name";
+
+export type ToolCall = { toolCallId?: string; toolName: string; input?: unknown; output?: unknown; state?: string; shownReportMatches?: number };
+
+/** The tool calls in model messages, in order, each with its result when it has one. */
+export function toolCallsIn(messages: readonly ModelMessage[], shownReportMatches?: (id: string) => number | undefined) {
+  const calls: (ToolCall & { batch: number })[] = [];
+  const pending = new Map<string, ToolCall>();
+  for (const [batch, message] of messages.entries()) if (typeof message.content !== "string") for (const part of message.content) {
+    if (part.type === "tool-call") {
+      const call = { batch, toolCallId: part.toolCallId, toolName: part.toolName, input: part.input };
+      calls.push(call);
+      pending.set(part.toolCallId, call);
+    }
+    if (part.type !== "tool-result") continue;
+    const call = pending.get(part.toolCallId);
+    if (!call || call.toolName !== part.toolName) continue;
+    pending.delete(part.toolCallId);
+    if (part.toolName === "checkSubagents" && shownReportMatches) call.shownReportMatches = shownReportMatches(part.toolCallId);
+    if (part.output.type === "json" || part.output.type === "text" || part.output.type === "error-text") call.output = part.output.value;
+    // Projected image receipts become content parts even when the pixels
+    // cannot be sent. Retain their kind without carrying any image bytes.
+    if (part.toolName === "readProjectFile" && part.output.type === "content") call.output = { kind: "local-file-image" };
+  }
+  return calls;
+}
 
 const failures = new Set(["failed", "conflict", "partial", "incomplete", "cancelled", "stopped", "timed-out", "error", "unavailable"]);
 const record = (value: unknown): Record<string, unknown> =>
@@ -37,6 +62,7 @@ export function operationInput(tool: string, input: unknown) {
       const value = query[key];
       // The repair declaration links attempts without changing a scan.
       if (tool === "analyzeReport" && key === "retryExtract" && typeof value === "boolean" && query.extract) return [];
+      if (tool === "analyzeReport" && key === "exactReply") return [];
       if (tool === "checkSubagents" && value === 0 && query.id
         && (key === "offset" && query.search === undefined || key === "searchOffset" && query.search)) return [];
       // Each list is a conjunction (or a set of exclusions). Its position
@@ -54,7 +80,7 @@ export function operationInput(tool: string, input: unknown) {
   }
   if (tool !== "runTerminalCommand") return input;
   // Retries have their own session and approval verdict.
-  const { binding, autoReview: _review, ...request } = record(input);
+  const { binding, autoReview: _review, alternativeTo: _alternative, deliverables: _deliverables, ...request } = record(input);
   const { sessionId: _session, ...target } = record(binding);
   // Both flags default to false. Interactive commands always run in the background.
   if (request.interactive === false) delete request.interactive;

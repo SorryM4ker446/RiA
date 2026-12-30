@@ -19,6 +19,7 @@ const pathGlob = z.string().min(1).max(500).regex(/^[^:\x00-\x1f]+$/)
 
 export const searchProjectFilesInput = z.strictObject({
   ...scope,
+  exampleOnly: z.boolean().optional().describe("When one example suffices, read a matching source with readProjectFile. Never use for coverage or absence."),
   namePattern: z.string().min(1).max(200).regex(/^[^:/\\\x00-\x1f]+$/).optional().describe("File name filter. * matches any sequence and ? one character. Specify a directory separately."),
   extensions: z.array(z.string().regex(/^\.?[\w-]{1,24}$/)).min(1).max(10).optional().describe("File type filters such as ts or .md."),
   includeGlob: pathGlob.optional().describe("Relative to directory, e.g. src/**/*.ts. * and ? match within a segment, ** matches zero or more segments."),
@@ -29,7 +30,7 @@ export const searchProjectFilesInput = z.strictObject({
   cursor: z.uuid().optional().describe("To continue an earlier search, pass its nextCursor with the same grantId and no search filters.")
 }).refine(input => {
   const hasFilters = !!(input.namePattern || input.literal || input.extensions || input.includeGlob || input.excludeGlob);
-  return input.cursor ? !hasFilters && input.regex === undefined && workspacePathKey(input.directory) === "." : hasFilters && (!input.regex || !!input.literal);
+  return input.cursor ? !hasFilters && input.regex === undefined && input.exampleOnly === undefined && workspacePathKey(input.directory) === "." : hasFilters && (!input.regex || !!input.literal);
 }, "Supply file filters or text (required for regex), or continue with a cursor and no filters.");
 
 export type SearchQuery = z.infer<typeof searchProjectFilesInput>;

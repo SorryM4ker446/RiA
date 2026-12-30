@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { autoReviewSchema } from "@/lib/approvals/auto-review-schema";
 import { inspectionCommand, inspectionName } from "./inspect-command";
-import { workspacePathKey } from "@/lib/project-files/relative-name";
+import { artifactPath, requiredFiles } from "@/lib/project-files/inputs/file";
 
 // outputBytes bounds the in-memory capture; tailBytes of it keep each stream's latest output.
 // There is no cap on commands running at once: each conversation and task may
@@ -51,9 +51,9 @@ const terminalFields = z.strictObject({
   runInBackground: z.boolean().optional()
     .describe("Optional. Start the command and return at once with its id while it keeps running: for a server, a watcher, or a long build or test run you want to keep working beside. Read what it printed with checkTerminalCommand (it can wait for the command to end), stop it with stopTerminalCommand; the next turn is told when it ends. Leave it out for commands whose result you need before going on."),
   inspectTool: inspectionName.optional(),
-  verifyFile: z.string().trim().min(1).max(4000).refine(value =>
-    !/^[\\/]|[:\0\r\n]|(?:^|[\\/])\.\.(?:[\\/]|$)/.test(value) &&
-    workspacePathKey(value).split("/").every(segment => segment && segment !== "."))
+  alternativeTo: z.uuid().optional().describe("Failed session ID when another read-only probe can answer the same question. Explain the limitation. Never for repairs or uncertain effects."),
+  deliverables: requiredFiles.optional().describe("All workspace-relative files this command must produce. Check their contents. Report unexpected changes separately."),
+  verifyFile: artifactPath
     .optional().describe("For a separate foreground validation of an existing artifact, give its workspace-relative path. Check the contents and print the full SHA-256 of the bytes tested on its own stdout line on success. RiA matches it against the unchanged file. This proves version identity only."),
   binding: terminalBindingSchema.optional(),
   autoReview: autoReviewSchema.optional(),
@@ -94,6 +94,7 @@ export const backgroundTerminalResultSchema = z.object({
   cwd: z.string().optional(),
   log: terminalLogReferenceSchema.optional(),
   fileChanges: terminalFileChangesSchema.optional(),
+  deliverables: requiredFiles.optional(),
 });
 export type BackgroundTerminalOutcome = Pick<z.infer<typeof backgroundTerminalResultSchema>, "status" | "exitCode" | "log" | "cwd"> & { command: string };
 export type TerminalSessionView = {
@@ -109,6 +110,8 @@ export type TerminalSessionView = {
   stdout: string; stderr: string; exitCode: number | null; truncated: boolean;
   startedAt: string; finishedAt: string | null;
   fileChanges?: TerminalFileChanges;
+  /** Only a background exit can be checked without the original request. */
+  deliverables?: string[];
   /** The time limit the command ran under, when it had one. */
   timeoutSeconds?: number;
   /** Started in the background: the call returned while the command kept running. */

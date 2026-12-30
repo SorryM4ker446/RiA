@@ -28,6 +28,9 @@ test("a checklist states the whole list each time, with at most one step in prog
     { type: "tool-updatePlan", input: { items: [{ content: "half" }] } },
   ];
   assert.deepEqual(latestPlan(parts)?.map(item => item.status), ["completed", "in_progress", "pending"], "a call still streaming in does not replace the plan");
+  for (const state of ["output-error", "output-denied", "input-available", "output-available"]) {
+    assert.deepEqual(latestPlan([...parts, { ...parts[0], state }]), items);
+  }
 });
 
 test("a compaction keeps the latest checklist, recorded by the application", () => {
@@ -97,11 +100,20 @@ function turnWith(steps: { toolName: string; input?: unknown }[][], earlier: Mod
     const calls = step.map(call => ({ ...call, toolCallId: `c${id++}` }));
     return [
       { role: "assistant", content: calls.map(call => ({ type: "tool-call", toolCallId: call.toolCallId, toolName: call.toolName, input: call.input ?? {} })) },
-      { role: "tool", content: calls.map(call => ({ type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName, output: { type: "json", value: {} } })) },
+      { role: "tool", content: calls.map(call => ({ type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName,
+        output: { type: "json", value: call.toolName === "updatePlan" ? planProgress(updatePlanInput.parse(call.input)) : {} } })) },
     ] as ModelMessage[];
   })];
 }
 const run = (name = "runTerminalCommand") => [{ toolName: name }];
+
+test("checklist reminders bound the file list without cutting a path in half", () => {
+  const paths = ["first.txt", "b".repeat(3999), "last.txt"];
+  const plan = { items: [{ content: "Write files", status: "pending" }], deliverables: { grantId: "workspace", paths } };
+  const note = planModule.planReminder(turnWith([[{ toolName: "updatePlan", input: plan }], run(), run(), run(), run(), run()]))!;
+  assert.match(note, /workspace.*first\.txt.*"omitted":2/);
+  assert.doesNotMatch(note, /bbb|last\.txt/);
+});
 
 test("a long turn without a checklist gets one note when it reaches 5 calls and another at 10, not on every step", () => {
   const { planReminder } = planModule;
@@ -125,4 +137,8 @@ test("a checklist left behind by the work is shown back after 5 more calls; a fi
   assert.match(note, /- \[>\] Write code\n- \[ \] Run tests/);
   assert.equal(planReminder(turnWith([[open], run(), run(), run(), run(), run(), run()])), null, "said once");
   assert.equal(planReminder(turnWith([[done], run(), run(), run(), run(), run()])), null);
+  const failed = turnWith([[open], [done], run(), run(), run(), run()]);
+  failed[4] = { role: "tool", content: [{ type: "tool-result", toolName: "updatePlan", toolCallId: "c1",
+    output: { type: "error-text", value: "failed" } }] };
+  assert.match(planReminder(failed)!, /Write code/);
 });

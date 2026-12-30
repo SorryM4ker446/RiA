@@ -20,6 +20,42 @@ function exit(id: string, exitCode: number, finishedAt?: string, startedAt?: str
 }
 type Receipt = ReturnType<typeof launch | typeof exit>;
 
+test("an explicitly linked alternative can answer a probe while its failure stays visible", () => {
+  const probe = (id: string, start: number, code: number, alternativeTo?: string) => ({
+    toolName: "runTerminalCommand", state: "output-available" as const,
+    input: { command: id, grantId: "g", binding: { grantId: "g", sessionId: id, revision: "v1" }, alternativeTo },
+    output: { ...exit(id, code, at(start + 1), at(start)).output, grantId: "g", truncated: false,
+      fileChanges: { complete: true, files: [] } },
+  });
+  const failed = probe("default", 1, 1), other = probe("absolute", 3, 0, "default");
+  assert.equal(deliveryEvidence([failed, other]).delivery, "reported");
+  const repeat = probe("again", 5, 1);
+  repeat.input.command = failed.input.command;
+  const answer = probe("another", 7, 0, "again");
+  assert.equal(deliveryEvidence([failed, other, repeat]).delivery, "unverified");
+  assert.equal(deliveryEvidence([failed, other, repeat, answer]).delivery, "reported");
+  assert.equal(deliveryEvidence([failed, repeat, answer]).delivery, "unverified");
+  assert.equal(deliveryEvidence([failed, other, repeat, probe("old", 7, 0, "default")]).delivery, "unverified");
+  const parts = [failed, other].map(({ toolName, ...part }) => ({
+    ...part, type: "tool-runTerminalCommand" as const, toolCallId: toolName + part.output.id,
+  }));
+  assert.match(toolActivity(parts, tool => tool).warning ?? "", /runTerminalCommand/);
+  for (const attempt of [
+    probe("absolute", 3, 0), probe("absolute", 3, 0, "other"), probe("absolute", 2, 0, "default"),
+    { ...other, input: { ...other.input, binding: { ...other.input.binding, revision: "v2" } } },
+    { ...other, output: { ...other.output, finishedAt: null } },
+    { ...other, output: { ...other.output, truncated: true } },
+    { ...other, output: { ...other.output, fileChanges: undefined } },
+  ]) assert.equal(deliveryEvidence([failed, attempt]).delivery, "unverified");
+  for (const attempt of [
+    { ...failed, state: "output-error" }, { ...failed, output: { ...failed.output, fileChanges: undefined } },
+    { ...failed, output: { ...failed.output, fileChanges: { complete: true, files: [{ path: "log" }] } } },
+    { ...failed, input: { ...failed.input, runInBackground: true } },
+    { ...failed, output: { ...failed.output, status: "running", exitCode: null, finishedAt: null } },
+  ]) assert.equal(deliveryEvidence([attempt, other]).delivery, "unverified");
+  assert.equal(deliveryEvidence([failed, other, { toolName: "editProjectFile", state: "output-error" }]).delivery, "unverified");
+});
+
 function assertOutcome(calls: Receipt[], resolved: boolean) {
   const parts = calls.map<UIMessage["parts"][number]>(({ toolName, ...part }, index) =>
     ({ ...part, type: `tool-${toolName}`, toolCallId: String(index) }));

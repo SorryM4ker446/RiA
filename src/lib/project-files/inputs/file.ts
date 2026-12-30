@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { DOCUMENT_LIMITS } from "@/lib/documents/types";
 import { LOCAL_FILE_LIMITS } from "@/lib/local-files/limits";
+import { workspacePathKey } from "../relative-name";
 
 export const PROJECT_FILE_LIMITS = {
   readLines: 2000,
@@ -10,10 +11,29 @@ export const PROJECT_FILE_LIMITS = {
   edits: 50,
   editCharacters: 1_000_000,
   diffCharacters: 60_000,
+  fileListPreviewCharacters: 4000,
 } as const;
 
 const hashSchema = z.string().regex(/^[0-9a-f]{16}$/);
 export const projectGrantId = z.string().min(1).max(200).describe("ID of the conversation's granted workspace.");
+export const artifactPath = z.string().trim().min(1).max(4000).refine(value =>
+  !/^[\\/]|[:\0\r\n]|(?:^|[\\/])\.\.(?:[\\/]|$)/.test(value) &&
+  workspacePathKey(value).split("/").every(segment => segment && segment !== "."));
+export const requiredFiles = z.array(artifactPath).min(1).max(100);
+
+// Preserve whole paths in reminders and model-facing exit receipts. Evidence
+// checks always use the original declaration, even for very long lists.
+export function fileListPreview(paths: string[]) {
+  let remaining: number = PROJECT_FILE_LIMITS.fileListPreviewCharacters;
+  const shown: string[] = [];
+  for (const path of paths) {
+    remaining -= JSON.stringify(path).length + 1;
+    if (remaining < 0) break;
+    shown.push(path);
+  }
+  return { paths: shown, omitted: paths.length - shown.length || undefined };
+}
+
 export const projectPath = z.string().min(1).max(2000).describe("Workspace-relative path (an initial ./ or .\\ is optional), or an absolute path inside the workspace. Do not use .. or an interior . segment.");
 
 const encodingField = z.enum(["utf-8", "utf-16le", "utf-16be", "gbk", "windows-1252", "shift_jis"]).optional()
