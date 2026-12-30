@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import type { DesktopLogger } from "../../electron/logger";
 import { findAvailablePort, startNextServer, type NextServerExit } from "../../electron/next-server";
 
@@ -119,6 +121,50 @@ function serverOptions(
     onUnexpectedExit,
   };
 }
+
+test("service launches and restarts keep host proxy exceptions and bypass the local service", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ria-service-proxy-"));
+  // The same local fixture sees a path when contacted directly and an absolute URL when used as a proxy.
+  const endpoint = createServer((request, response) => response.end(request.url));
+  const saved = { NO_PROXY: process.env.NO_PROXY, no_proxy: process.env.no_proxy };
+  try {
+    await new Promise<void>((resolve, reject) => endpoint.once("error", reject).listen(0, "127.0.0.2", resolve));
+    const host = "127.0.0.2:" + (endpoint.address() as { port: number }).port;
+    const proxy = fileURLToPath(new URL("../../src/lib/server/proxy.ts", import.meta.url));
+    const worker = writeWorker(root, "proxy", `
+      const { setupServerProxy, outboundProxyOptions } = require(${JSON.stringify(proxy)});
+      setupServerProxy();
+      require("node:http").createServer(async (request, response) => {
+        if (request.url === "/api/health") return response.end('{"status":"ok"}');
+        const urls = ["http://${host}/private", "http://127.0.0.1:" + process.env.PORT + "/api/health"];
+        if (outboundProxyOptions()) urls.push("http://provider.invalid/public");
+        const paths = await Promise.all(urls.map(async url => (await fetch(url)).text()));
+        response.end(JSON.stringify(paths));
+      }).listen(Number(process.env.PORT), "127.0.0.1");
+    `);
+    const options = serverOptions(root, worker, await findAvailablePort(), recordingLogger().logger, () => {}, "0");
+    for (const key of ["NO_PROXY", "no_proxy", null]) {
+      delete process.env.NO_PROXY;
+      delete process.env.no_proxy;
+      if (key) process.env[key] = "unrelated.invalid, " + host;
+      const inherited = key ? "http://127.0.0.1:1" : "";
+      const service = await startNextServer({ ...options, environment: {
+        OUTBOUND_PROXY_URL: key ? "http://" + host : "", HTTP_PROXY: inherited, http_proxy: inherited,
+        HTTPS_PROXY: inherited, https_proxy: inherited, ALL_PROXY: inherited,
+      } });
+      try {
+        const paths = await (await fetch(service.origin + "/check")).json();
+        assert.deepEqual(paths, ["/private", '{"status":"ok"}', ...(key ? ["http://provider.invalid/public"] : [])]);
+      } finally { await service.stop(); }
+    }
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    await new Promise<void>(resolve => endpoint.close(() => resolve()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("a service that dies after becoming ready is reported and logged", { timeout: 90_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "ria-service-supervision-"));

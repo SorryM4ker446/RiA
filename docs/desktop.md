@@ -123,6 +123,8 @@ RiA has removed video generation and regeneration. Old video conversations and t
 
 New builds save version 4 model preferences. Before upgrading, quit RiA and copy the full data folder and any separate legacy video directory. Older builds may reject the new settings. Before a downgrade, save the newer data separately and use the pre-upgrade copy with the old build. Reinstalling alone does not roll back data.
 
+Desktop preferences have a separate version in `settings.json`. If the file is unreadable or uses a version the app cannot interpret, startup stops and shows the file path. RiA leaves that file in place. Close the app and check file access, open the data with the version of RiA that saved it, or restore a compatible backup. Only a missing file starts with default preferences.
+
 ## Security boundary
 
 - The local service binds only to `127.0.0.1` on a dynamically selected port.
@@ -272,7 +274,7 @@ The same log helps when the window freezes while the process keeps running. Star
 
 ## Offline use, proxies and resume
 
-Startup, persisted conversations, tasks, local document retrieval and backups do not require a model endpoint. Calling a model still requires its provider and credentials; lack of internet must not silently replace it. The explicit outbound proxy overrides inherited HTTP/HTTPS proxy values. Loopback service requests bypass it; changing desktop settings restarts the service to apply the proxy. Environment `NO_PROXY` rules remain effective.
+Startup, persisted conversations, tasks, local document retrieval and backups do not require a model endpoint. Calling a model still requires its provider and credentials; lack of internet must not silently replace it. The explicit outbound proxy overrides inherited HTTP/HTTPS proxy values. Changing the desktop proxy restarts the service. On every start the service keeps the host's `no_proxy` rules (`NO_PROXY` when the lowercase variable is absent) and adds `localhost`, `127.0.0.1` and `[::1]` for local requests.
 
 A resume event performs a bounded loopback health check. A healthy service gets its session cookie refreshed before reminder polling; an unhealthy captured service uses the existing serialized restart/recovery path and retains the local route. Duplicate events share one check, and delayed work cannot restart a newer service or continue after quit. An interrupted provider request is recorded as interrupted with unknown billing on startup and is never replayed automatically. A health timeout can interrupt an active call during recovery; inspect usage and original messages before retrying.
 

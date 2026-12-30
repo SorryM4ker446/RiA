@@ -54,6 +54,45 @@ app.whenReady().then(async () => {
     assert.equal(new DesktopSettingsStore(systemFile, ["zh-CN"]).getLocale(), "en-US");
     const preferred = app.getPreferredSystemLanguages().find(language => /^(zh|en)(-|$)/i.test(language));
     assert.equal(new DesktopSettingsStore(join(root, "native-system.json")).getLocale(), /^zh/i.test(preferred || "") ? "zh-CN" : "en-US");
+    // A downgrade can encounter the new file on startup or after a window has opened.
+    const protectedFile = join(root, "protected.json");
+    const protectedStore = new DesktopSettingsStore(protectedFile, ["en-US"]);
+    await protectedStore.save({ closeBehaviour: "tray" });
+    await protectedStore.saveWindowBounds(bounds);
+    assert.equal((await protectedStore.getView()).closeBehaviour, "tray");
+    const extended = { version: 1, future: { enabled: true }, taskNotifications: { future: "new-event" } };
+    writeFileSync(protectedFile, JSON.stringify(extended));
+    await protectedStore.saveWindowBounds(bounds);
+    await protectedStore.save({ taskNotifications: { "task-finished": false } });
+    const expected = { ...extended, windowBounds: bounds, taskNotifications: { future: "new-event", "task-finished": false } };
+    await assert.rejects(protectedStore.save({ windowBounds: { ...bounds, width: "wide" } }), /Invalid desktop settings/);
+    assert.deepEqual(JSON.parse(readFileSync(protectedFile, "utf8")), expected);
+    for (const [original, recovery] of [
+      ['{"version":2,"future":{"keep":true}}', /version 2.*compatible backup/],
+      ['{"version":1', /unreadable.*restore a backup/],
+      ['{"version":1,"globalHotkey":42}', /unreadable.*restore a backup/],
+      ['{"version":1,"encryptedExtensionKey":null}', /unreadable.*restore a backup/],
+      ['{"version":1,"autoCheckUpdates":"false"}', /unreadable.*restore a backup/],
+      ['{"version":1,"windowBounds":{"x":0,"y":2,"height":712}}', /unreadable.*restore a backup/],
+      ['{"version":1,"taskNotifications":[]}', /unreadable.*restore a backup/],
+      ['{"version":1,"taskNotifications":{"task-finished":1}}', /unreadable.*restore a backup/],
+      ['{"unversioned":true}', /unreadable.*restore a backup/],
+      ['null', /unreadable.*restore a backup/],
+    ]) {
+      writeFileSync(protectedFile, original);
+      assert.throws(() => protectedStore.getLocale(), recovery);
+      await assert.rejects(protectedStore.getServerEnvironment(), recovery);
+      await assert.rejects(protectedStore.saveWindowBounds(bounds), recovery);
+      await assert.rejects(protectedStore.save({ autoCheckUpdates: false }), recovery);
+      assert.equal(readFileSync(protectedFile, "utf8"), original);
+    }
+    writeFileSync(protectedFile, '{"version":1,"closeBehaviour":"tray"}');
+    const newer = '{"version":3,"other":true}';
+    await assert.rejects(protectedStore.saveConfiguration({ outboundProxyUrl: "http://proxy.invalid" }, {
+      acquire: async () => writeFileSync(protectedFile, newer), assertCurrent() {},
+    }), /version 3/);
+    assert.equal(readFileSync(protectedFile, "utf8"), newer);
+    assert.throws(() => new DesktopSettingsStore(protectedFile, ["zh-CN"]).getLocale(), /不支持.*备份/);
     const card = new DesktopSettingsStore(join(root, "card.json"), ["zh-CN"]);
     await card.save({
       outboundProxyUrl: "http://proxy.internal:8080",

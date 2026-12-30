@@ -204,7 +204,6 @@ export async function startNextServer(options: NextServerOptions): Promise<Runni
     DESKTOP_SERVER_HOST: host,
     HOSTNAME: "127.0.0.1",
     PORT: String(options.port),
-    NO_PROXY: "localhost,127.0.0.1,::1",
     ...(options.packagedRuntime ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
   };
 

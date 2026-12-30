@@ -22,9 +22,12 @@ export function outboundProxyOptions(): EnvHttpProxyAgent.Options | null {
   const proxyUrl = resolveProxyUrl();
   if (!proxyUrl) return null;
   const explicit = process.env.OUTBOUND_PROXY_URL?.trim();
+  // Keep Undici's lowercase precedence. The desktop passes these rules through
+  // untouched so every service start adds the loopback hosts in one place.
+  const exceptions = (process.env.no_proxy ?? process.env.NO_PROXY ?? "").split(/[,\s]+/).filter(Boolean);
   return {
     ...(explicit ? { httpProxy: explicit, httpsProxy: explicit } : { httpProxy: process.env.http_proxy || process.env.HTTP_PROXY || proxyUrl, httpsProxy: process.env.https_proxy || process.env.HTTPS_PROXY || proxyUrl }),
-    noProxy: [process.env.no_proxy ?? process.env.NO_PROXY ?? "", "localhost", "127.0.0.1", "[::1]"].filter(Boolean).join(","),
+    noProxy: [...new Set([...exceptions, "localhost", "127.0.0.1", "[::1]"])].join(","),
   };
 }
 

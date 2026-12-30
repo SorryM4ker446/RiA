@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { app, safeStorage } from "electron";
 import { isDeepStrictEqual } from "node:util";
@@ -91,6 +91,22 @@ type StoredDesktopSettings = {
   taskNotifications?: Partial<TaskNotificationPreferences>;
 };
 
+// Check the types consumed by this version. Keep additional fields and notice
+// events intact, and leave decryption failures to the credential reader.
+function hasValidFieldTypes(settings: StoredDesktopSettings) {
+  const strings = [
+    settings.locale, settings.closeBehaviour, settings.globalHotkey, settings.outboundProxyUrl,
+    settings.openrouterSiteName, settings.openrouterHttpReferer, settings.encryptedOpenrouterApiKey,
+    settings.encryptedDeepseekApiKey, settings.encryptedExtensionKey,
+  ];
+  if (strings.some(value => value !== undefined && typeof value !== "string")) return false;
+  if ([settings.autoCheckUpdates, settings.webFakeIpDoh].some(value => value !== undefined && typeof value !== "boolean")) return false;
+  const { windowBounds: bounds, taskNotifications: notices } = settings;
+  if (bounds !== undefined && (!bounds || ![bounds.x, bounds.y, bounds.width, bounds.height].every(Number.isFinite))) return false;
+  return notices === undefined || (notices !== null && typeof notices === "object" && !Array.isArray(notices)
+    && TASK_NOTICE_EVENTS.every(event => notices[event] === undefined || typeof notices[event] === "boolean"));
+}
+
 /**
  * A global shortcut, or nothing.
  *
@@ -168,22 +184,32 @@ export class DesktopSettingsStore {
   }
 
   private readStored(): StoredDesktopSettings {
-    if (!existsSync(this.settingsFile)) return { version: 1 };
+    let parsed: StoredDesktopSettings & { encryptedTavilyApiKey?: unknown };
     try {
-      const parsed = JSON.parse(readFileSync(this.settingsFile, "utf8")) as StoredDesktopSettings & { encryptedTavilyApiKey?: unknown };
-      if (parsed.version !== 1) return { version: 1 };
-      // Search runs through the model providers now. A key saved for the former
-      // separate search service is dropped, so the next write removes it.
-      const { encryptedTavilyApiKey: _retired, ...settings } = parsed;
-      return settings;
-    } catch {
+      parsed = JSON.parse(readFileSync(this.settingsFile, "utf8"));
+      if (!Number.isSafeInteger(parsed?.version) || parsed.version < 1) throw new Error("Invalid settings version");
+      if (parsed.version === 1 && !hasValidFieldTypes(parsed)) throw new Error("Invalid settings fields");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1 };
       throw new Error(systemDesktopLocale(this.systemLanguages) === "en-US"
-        ? `Desktop settings are unreadable: ${this.settingsFile}`
-        : `无法读取桌面设置文件：${this.settingsFile}`);
+        ? `Desktop settings are unreadable. Check file access or restore a backup after closing RiA.\n${this.settingsFile}`
+        : `无法读取桌面设置。请检查文件权限，或在退出 RiA 后从备份恢复。\n${this.settingsFile}`);
     }
+    if (parsed.version !== 1) {
+      throw new Error(systemDesktopLocale(this.systemLanguages) === "en-US"
+        ? `This RiA version cannot read desktop settings version ${parsed.version}. Use the version that saved them or restore a compatible backup after closing RiA.\n${this.settingsFile}`
+        : `当前 RiA 不支持第 ${parsed.version} 版桌面设置。请使用保存该文件的 RiA 版本，或在退出后恢复兼容的备份。\n${this.settingsFile}`);
+    }
+    // Search runs through the model providers now. A key saved for the former
+    // separate search service is dropped, so the next write removes it.
+    const { encryptedTavilyApiKey: _retired, ...settings } = parsed;
+    return settings;
   }
 
-  private writeStored(settings: StoredDesktopSettings) {
+  private writeStored(current: StoredDesktopSettings, settings: StoredDesktopSettings) {
+    // Encryption or a service handoff can yield while another version replaces the file.
+    if (!isDeepStrictEqual(current, this.readStored())) throw new Error("Desktop settings changed. Reopen settings before saving.");
+    if (!hasValidFieldTypes(settings)) throw new Error("Invalid desktop settings.");
     const temporaryFile = join(dirname(this.settingsFile), `.settings-${process.pid}.tmp`);
     writeFileSync(temporaryFile, `${JSON.stringify(settings, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
     renameSync(temporaryFile, this.settingsFile);
@@ -246,7 +272,7 @@ export class DesktopSettingsStore {
   async saveWindowBounds(bounds: DesktopWindowBounds): Promise<void> {
     return this.enqueue(async () => {
       const current = this.readStored();
-      this.writeStored({
+      this.writeStored(current, {
         ...current,
         windowBounds: {
           x: Math.round(bounds.x),
@@ -337,8 +363,7 @@ export class DesktopSettingsStore {
       || !isDeepStrictEqual(connectionSettings(current), connectionSettings(next));
     if (restarting) await change?.acquire();
     change?.assertCurrent();
-    if (!isDeepStrictEqual(current, this.readStored())) throw new Error("Desktop settings changed. Reopen settings before saving.");
-    this.writeStored(next);
+    this.writeStored(current, next);
     return { settings: await this.getView(), restarting };
   }
 
@@ -354,7 +379,7 @@ export class DesktopSettingsStore {
       // not replace it silently or prevent the rest of the workspace opening.
       if (current.encryptedExtensionKey) return this.decrypt(current.encryptedExtensionKey).catch(() => "");
       const key = randomBytes(32).toString("base64");
-      this.writeStored({ ...current, encryptedExtensionKey: await this.encrypt(key) });
+      this.writeStored(current, { ...current, encryptedExtensionKey: await this.encrypt(key) });
       return key;
     }) : "";
     return {
