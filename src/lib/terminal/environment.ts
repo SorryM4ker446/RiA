@@ -2,11 +2,11 @@ import { execFile } from "node:child_process";
 import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import { credentialName, reservedName } from "./environment-policy";
+import type { TerminalPathSource, TerminalVariableSource } from "./schema";
 
 const exec = promisify(execFile);
 const standardNames = "PATH PATHEXT JAVA_HOME JDK_HOME DOTNET_ROOT GOROOT GOPATH GOBIN CARGO_HOME RUSTUP_HOME RUSTUP_TOOLCHAIN NVM_HOME NVM_SYMLINK VOLTA_HOME PYENV_ROOT PYENV_HOME VIRTUAL_ENV CONDA_PREFIX INCLUDE LIB LIBPATH VCINSTALLDIR VCTOOLSINSTALLDIR WINDOWSSDKDIR WINDOWSSDKVERSION".split(" ");
-const credentialName = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|(?:^|_)PWD(?:$|_)|CREDENTIAL|AUTHORIZATION|COOKIE|DATABASE|CONNECTION_STRING|PRIVATE|SESSION/i;
-const reservedName = /^(?:RIA_|APP_RUNTIME$|APP_ORIGIN$|OUTBOUND_PROXY_URL$|DESKTOP_|ELECTRON_|NEXT_|OPENROUTER_|OPENAI_|DEEPSEEK_|NODE_|NPM_CONFIG_|GIT_CONFIG|GIT_SSH|RUSTC_WRAPPER$|BASH_ENV$|PYTHONSTARTUP$|PSMODULEPATH$|COMSPEC$|SYSTEMROOT$|SYSTEMDRIVE$|WINDIR$|HOME$|USERPROFILE$|APPDATA$|LOCALAPPDATA$|TEMP$|TMP$|PYTHONPATH$|PYTHONHOME$)/i;
 type RegistryValue = { value: string; expandable: boolean };
 type Configured = Record<string, { user: RegistryValue | null; machine: RegistryValue | null }>;
 
@@ -62,12 +62,19 @@ const pathKey = (entry: string) => {
 // PowerShell can expand DOS names for scripts while keeping them for native
 // tools. Resolve only the short prefixes needed for this inspection. Never
 // replace the actual PATH entries, reorder them or follow the tool itself.
-export async function inspectionPathKey(entries: string[], signal?: AbortSignal) {
+export async function inspectionPathKey(entries: string[], cwd: string, signal?: AbortSignal) {
   signal?.throwIfAborted();
+  // Compare relative entries in the approved shell's directory. The server
+  // can have a different cwd. An empty PATH segment is not an explicit ".".
+  const localKey = (entry: string) => {
+    if (!entry.trim()) return "";
+    const key = pathKey(entry);
+    return path.win32.parse(key).root ? key : pathKey(path.win32.join(cwd, key));
+  };
   const prefix = (key: string) => /^[a-z]:\\.*~\d+(?:\.[^\\.]{1,3})?(?=\\|$)/.exec(key)?.[0];
   const expanded = new Map<string, string>();
   for (const entry of entries) {
-    const short = prefix(pathKey(entry));
+    const short = prefix(localKey(entry));
     if (!short || expanded.has(short)) continue;
     signal?.throwIfAborted();
     const full = await realpath(short).catch(() => short);
@@ -75,7 +82,7 @@ export async function inspectionPathKey(entries: string[], signal?: AbortSignal)
     expanded.set(short, pathKey(full));
   }
   return (entry: string) => {
-    const key = pathKey(entry);
+    const key = localKey(entry);
     const short = prefix(key);
     return short ? (expanded.get(short) ?? short) + key.slice(short.length) : key;
   };
@@ -123,7 +130,10 @@ export function mergeConfiguredTerminalEnvironment(launch: Readonly<Record<strin
     if (value !== undefined) env[name] = value;
   }
   const search = inherited.PATH ? inherited.PATH.split(";") : [];
-  const seen = new Set(search.map(pathKey));
+  // PowerShell ignores quoted entries. Preserve the inherited PATH verbatim
+  // but let an unquoted Windows setting for that directory take effect.
+  const searchable = (entry: string) => !!entry.trim() && !entry.includes('"');
+  const seen = new Set(search.filter(searchable).map(pathKey));
   const launchCount = search.length;
   let machineEnd = launchCount;
   for (const scope of ["machine", "user"] as const) {
@@ -136,12 +146,12 @@ export function mergeConfiguredTerminalEnvironment(launch: Readonly<Record<strin
     if (scope === "machine") machineEnd = search.length;
   }
   // Query the same merge used for the child, without returning a snapshot.
-  function pathSource(directory: string, keyOf = pathKey) {
+  function pathSource(directory: string, keyOf = pathKey): TerminalPathSource {
     const key = keyOf(directory);
-    const index = search.findIndex(entry => keyOf(entry) === key);
+    const index = search.findIndex(entry => searchable(entry) && keyOf(entry) === key);
     return index < 0 ? "unknown" : index < launchCount ? "launch" : index < machineEnd ? "machine" : "user";
   }
-  function variable(name: string, available = true) {
+  function variable(name: string, available = true): TerminalVariableSource {
     const setting = configured[name];
     const inspected = available && !reservedName.test(name) && !credentialName.test(name);
     const effective = env[name] === undefined ? "absent" : !fromSettings(name, setting) || !selected(name)

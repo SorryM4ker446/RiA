@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, linkSync, mkdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
 import { asSchema } from "ai";
 import type { TerminalSources } from "@/lib/terminal/environment";
+import { priorNodeInspection } from "../fixtures/terminal-inspection";
 import { createTestDatabase } from "../helpers/database";
 import { createTempDirectory } from "../helpers/temp-directory";
 
@@ -13,11 +14,13 @@ const cleanup = createTestDatabase();
 const { db } = await import("@/db");
 const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
 const { mergeConfiguredTerminalEnvironment, resolveTerminalEnvironment } = await import("@/lib/terminal/environment");
-const { getTerminalSession, runTerminalCommand, verifyTerminalApproval } = await import("@/lib/terminal/runtime");
+const { getTerminalSession, runTerminalCommand, stopTerminalSession, verifyTerminalApproval } = await import("@/lib/terminal/runtime");
 const { projectTerminalInputs, sanitizeTerminalToolCall } = await import("@/lib/terminal/model-input");
 const { captureFileSnapshot } = await import("@/lib/terminal/file-changes");
-const { projectRequirements, toolResolution } = await import("@/lib/terminal/tool-resolution");
-const { terminalForTurn } = await import("@/tools/terminal");
+const { toolResolution } = await import("@/lib/terminal/tool-resolution");
+const { readProjectFile } = await import("@/lib/project-files/service");
+const { toolPart } = await import("@/lib/server/request-schemas");
+const { terminalForTurn, terminalTool } = await import("@/tools/terminal");
 const onWindows = { skip: process.platform !== "win32" };
 
 after(async () => {
@@ -52,7 +55,7 @@ async function workspace(t: TestContext) {
   mkdirSync(join(project, "service"), { recursive: true });
   const grant = await createGrant({ path: project });
   t.after(async () => { await revokeGrant(grant.id); });
-  const tool = await terminalForTurn();
+  const tool = process.platform === "win32" ? await terminalForTurn() : terminalTool;
   const schema = asSchema(tool.modelInputSchema!);
   const validate = (input: object) => schema.validate!({ grantId: grant.id, cwd: "service", ...input });
   async function bind(input: object) {
@@ -60,8 +63,8 @@ async function workspace(t: TestContext) {
     if (!result.success) assert.fail("An ordinary foreground inspection should validate");
     return result.value;
   }
-  async function inspect(inspectTool: string) {
-    const input = await bind({ inspectTool });
+  async function inspect(inspectTool: string, inspectVariables?: string[]) {
+    const input = await bind({ inspectTool, ...(inspectVariables && { inspectVariables }) });
     const result = await runTerminalCommand(input);
     assert.equal(result.status, "completed", result.stderr);
     assert.equal(result.cwd, join(grant.realPath, "service"));
@@ -74,7 +77,7 @@ async function workspace(t: TestContext) {
   return { root, grant, project: grant.realPath, bind, validate, inspect };
 }
 
-test("PowerShell resolves launch order, shadowed tools and local Python constraints without starting a candidate", onWindows, async t => {
+test("PowerShell reports shadowing and only requested variable origins without starting a candidate", onWindows, async t => {
   const { root, inspect, project } = await workspace(t);
   const active = join(root, "active tools"), first = join(active, "Scripts"), second = join(root, "shims");
   for (const directory of [first, second]) {
@@ -89,29 +92,26 @@ test("PowerShell resolves launch order, shadowed tools and local Python constrai
   writeFileSync(join(project, ".python-version"), "3.9\n");
   writeFileSync(join(project, "service", ".python-version"), "3.12.5\n");
   writeFileSync(join(project, "pyproject.toml"), `[project]\nrequires-python = ">=3.11,<3.13" # ${marker}\n`);
-  const result = await inspect("python.cmd");
+  const result = await inspect("python.cmd", ["virtual_env", "PYTHONPATH"]);
   const info = result.toolResolution!;
   assert.equal(info.selected?.kind, "Application");
   assert.equal(info.selected?.target, join(first, "python.cmd"));
   assert.equal(info.selected?.pathSource, "launch");
   assert.ok(info.selected?.locations?.includes("VIRTUAL_ENV"));
   assert.equal(info.shadowed[0]?.target, join(second, "python.cmd"));
-  assert.equal(info.shadowed[0]?.possibleManagerEntry, true);
+  assert.equal("possibleManagerEntry" in info.shadowed[0], false);
   assert.equal(info.variables.VIRTUAL_ENV.effective, "launch");
   assert.equal(info.variables.PYTHONPATH.launch, true);
   assert.equal(info.variables.PYTHONPATH.user, null);
   assert.equal(info.variables.PYTHONPATH.machine, null);
-  assert.equal("NVM_HOME" in info.variables, false);
-  assert.deepEqual(info.requirements, [
-    { file: "service/.python-version", fields: { version: "3.12.5" } },
-    { file: "pyproject.toml", fields: { "[project].requires-python": ">=3.11,<3.13" } },
-  ]);
+  assert.deepEqual(Object.keys(info.variables), ["VIRTUAL_ENV", "PYTHONPATH"]);
+  assert.equal("requirements" in info, false);
   assert.equal(existsSync(join(project, "service", "started.txt")), false);
   assert.deepEqual(result.fileChanges?.files, []);
   assert.equal(JSON.stringify(result).includes(marker), false);
 });
 
-test("an ordinary command skips version reads while a requested script lookup reads only Node declarations", onWindows, async t => {
+test("ordinary commands and script lookups perform no additional project declaration reads", onWindows, async t => {
   const { root, project, bind, inspect } = await workspace(t);
   const bin = join(root, "bin");
   mkdirSync(bin);
@@ -151,13 +151,9 @@ test("an ordinary command skips version reads while a requested script lookup re
   assert.equal(result.toolResolution?.selected?.kind, "ExternalScript");
   assert.equal(result.toolResolution?.selected?.target, realpathSync.native(join(bin, "pnpm.ps1")));
   assert.equal(result.toolResolution?.selected?.pathSource, "launch");
-  assert.deepEqual(result.toolResolution?.requirements, [
-    { file: ".nvmrc", fields: { version: "lts/*" } },
-    { file: "package.json", fields: {
-      "engines.node": ">=20 <23", "engines.npm": "^10.0", "engines.pnpm": "unsupported", packageManager: "pnpm@9.4.1",
-    } },
-  ]);
-  assert.deepEqual(new Set(reads), new Set([manifest, join(project, ".nvmrc")]));
+  assert.deepEqual(result.toolResolution?.variables, {});
+  assert.equal("requirements" in result.toolResolution!, false);
+  assert.deepEqual(reads, []);
   assert.equal(existsSync(join(project, "service", "started.txt")), false);
   assert.doesNotMatch(JSON.stringify(result), /private-text|script-body-must-stay-private|sha512\.fa10/);
 });
@@ -210,8 +206,8 @@ test("aliases and functions stay distinct from an unloaded module in the current
   assert.equal(existsSync(join(fixture, "imported.txt")), false);
 });
 
-test("the selected Python follows the launch PATH even when an active environment matches the project", onWindows, async t => {
-  const { root, inspect, bind, project } = await workspace(t);
+test("project requirements, command lookup and runtime version are independently checked", onWindows, async t => {
+  const { root, inspect, bind, project, grant } = await workspace(t);
   const outside = join(root, "shared tools"), active = join(root, "my venv"), scripts = join(active, "Scripts");
   const original = process.env.PATH;
   for (const [dir, version] of [[outside, "3.9.12"], [scripts, "3.12.2"]]) {
@@ -220,11 +216,14 @@ test("the selected Python follows the launch PATH even when an active environmen
   }
   writeFileSync(join(project, ".python-version"), "3.12.2\n");
   environment(t, { PATH: [outside, scripts, original].join(";"), VIRTUAL_ENV: active });
+  const read = (path: string) => readProjectFile({ grantId: grant.id, path, startLine: 1, lineCount: 1 });
+  await assert.rejects(read("service/.python-version"), { reason: "not-found" });
+  assert.equal((await read(".python-version")).lines[0].text, "3.12.2");
   const check = async (first: string, version: string) => {
-    const info = (await inspect("python.cmd")).toolResolution!;
+    const info = (await inspect("python.cmd", ["VIRTUAL_ENV"])).toolResolution!;
     assert.equal(info.selected?.target, join(first, "python.cmd"));
     assert.equal(info.variables.VIRTUAL_ENV.effective, "launch");
-    assert.equal(info.requirements[0].fields?.version, "3.12.2");
+    assert.equal("requirements" in info, false);
     const run = await runTerminalCommand(await bind({ command: "& python.cmd --version" }));
     assert.equal(run.stdout.trim(), "Python " + version);
     return info;
@@ -237,18 +236,40 @@ test("the selected Python follows the launch PATH even when an active environmen
   assert.ok(updated.selected?.locations?.includes("VIRTUAL_ENV"));
 });
 
-test("a proposed inspection retains the reviewed command, shell and directory until approval", onWindows, async t => {
-  const { bind, validate, grant, project } = await workspace(t);
+test("only bounded, distinct non-sensitive names may accompany an inspection", async t => {
+  const { bind, validate } = await workspace(t);
+  const preview = await bind({ inspectTool: "node" });
   for (const fields of [{}, { inspectTool: "Get-*" }, { inspectTool: "../python" }, { inspectTool: "node; exit" },
     { inspectTool: "node", command: "node --version" }, { inspectTool: "node", interactive: true },
+    { inspectTool: "node", command: preview.command }, { inspectTool: "node", deliverables: ["result.txt"] },
     { inspectTool: "node", runInBackground: true }]) {
     assert.equal((await validate(fields)).success, false);
   }
-  const input = await bind({ inspectTool: "node" });
+  for (const inspectVariables of [[], ["PATH"], ["HOME\nexit"], ["env:NAME"], ["JAVA_HOME", "java_home"],
+    ["JAVA_HOME", "ACCESS_TOKEN"], ["app_runtime"], ["RIA_CONFIG"], ["NODE_OPTIONS"], ["Database_Url"],
+    ["OPENAI_BASE_URL"], ["local_handshake_code"], ["MEDIA_DIRECTORY"], ["EMBEDDING_MODEL_ID"], ["LEGACY_VIDEO_DIRECTORY"],
+    ["custom_secret"], ["Z".repeat(81)], Array.from({ length: 9 }, (_, i) => "SDK_" + i)]) {
+    assert.equal((await validate({ inspectTool: "node", inspectVariables })).success, false);
+  }
+  assert.equal((await validate({ command: "Get-Command node", inspectVariables: ["JAVA_HOME"] })).success, false);
+  const valid = await validate({ inspectTool: "node", inspectVariables: Array.from({ length: 8 }, (_, i) => "SDK_" + i) });
+  assert.equal(valid.success, true);
+});
+
+test("a proposed inspection retains the reviewed command, shell and directory until approval", onWindows, async t => {
+  const { bind, validate, grant, project } = await workspace(t);
+  const input = await bind({ inspectTool: "node", inspectVariables: ["node_path", "STUDIO_ROOT"] });
+  assert.match(input.command, /^# .*NODE_PATH, STUDIO_ROOT\n/);
   assert.match(input.command, /Get-Command.*'node'/);
+  for (const inspectVariables of [undefined, ["NODE_PATH"], ["STUDIO_ROOT", "JAVA_HOME"]]) {
+    const changed = { ...input, inspectVariables };
+    assert.equal((await validate(changed)).success, false);
+    await assert.rejects(verifyTerminalApproval(changed));
+    await assert.rejects(runTerminalCommand(changed));
+  }
   assert.deepEqual(await bind(input), input);
   const name = "runTerminalCommand";
-  const exposed = { grantId: grant.id, cwd: "service", inspectTool: "node" };
+  const exposed = { grantId: grant.id, cwd: "service", inspectTool: "node", inspectVariables: ["NODE_PATH", "STUDIO_ROOT"] };
   const call = { toolName: name, input: JSON.stringify(input) };
   assert.deepEqual(JSON.parse(sanitizeTerminalToolCall(call).input), exposed);
   const messages = projectTerminalInputs([{ role: "assistant", content: [
@@ -271,61 +292,161 @@ test("a proposed inspection retains the reviewed command, shell and directory un
   await assert.rejects(runTerminalCommand(pending), { code: "FORBIDDEN" });
 });
 
-test("requirement discovery stops at the workspace and never follows a linked or malformed manifest", async t => {
-  const root = inspectionRoot(t, "ria-inspection-declarations-");
-  const project = join(root, "app");
-  mkdirSync(project);
-  writeFileSync(join(root, ".nvmrc"), "22");
-  writeFileSync(join(root, "package.json"), JSON.stringify({ engines: { node: ">=22" } }));
-  assert.deepEqual(await projectRequirements(project, project, "npm"), []);
-  await assert.rejects(projectRequirements(project, root, "npm"), { reason: "outside-grant" });
-  linkSync(join(root, "package.json"), join(project, "package.json"));
-  assert.deepEqual(await projectRequirements(project, project, "node"), [{ file: "package.json", unavailable: true }]);
-  const nested = join(project, "nested");
-  mkdirSync(nested);
-  writeFileSync(join(nested, "package.json"), "{broken");
-  assert.deepEqual(await projectRequirements(project, nested, "pnpm"), [{ file: "nested/package.json", unavailable: true }]);
-  const deep = join(project, ...Array(10).fill("sub"));
-  mkdirSync(deep, { recursive: true });
-  assert.deepEqual(await projectRequirements(project, deep, "node"), [
-    { file: ".nvmrc", searchIncomplete: true }, { file: "package.json", searchIncomplete: true },
-  ]);
-  writeFileSync(join(project, "pyproject.toml"), "[tool.poetry.dependencies]\npython = '^3.11'\npython-dateutil = '^2.9'\n");
-  assert.deepEqual(await projectRequirements(project, nested, "python"),
-    [{ file: "pyproject.toml", fields: { "[tool.poetry.dependencies].python": "^3.11" } }]);
+test("a fresh preview for different variables cannot reuse the original approval", async t => {
+  const { bind } = await workspace(t);
+  const { encodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+  const { claimToolApproval } = await import("@/lib/chat/store");
+  const input = await bind({ inspectTool: "build.cmd" });
+  const expanded = await bind({ inspectTool: "build.cmd", inspectVariables: ["SDK_HOME"] });
+  const chat = await db.chat.create({ data: { title: "Inspection scope" } });
+  const part = { type: "tool-runTerminalCommand" as const, toolCallId: "lookup", state: "approval-requested" as const,
+    input, approval: { id: "lookup-approval" } };
+  await db.message.create({ data: { chatId: chat.id, role: "assistant", clientMessageId: "pending",
+    content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "", tools: [{ ...part, toolName: "runTerminalCommand" }] }) } });
+  const approve = (request: typeof input) => claimToolApproval(chat.id, {
+    id: "pending", role: "assistant", parts: [{ ...part, input: request, state: "approval-responded", approval: { ...part.approval, approved: true } }],
+  });
+  await assert.rejects(approve({ ...expanded, binding: input.binding }), { code: "VALIDATION_ERROR" });
+  await approve(input);
 });
 
-test("version files omit comments and bound every reported version independently of the manifest size", async t => {
-  const root = inspectionRoot(t, "ria-inspection-versions-");
-  writeFileSync(join(root, ".nvmrc"), "# staging notes\nv22.6.1  # internal-only\n");
-  writeFileSync(join(root, ".python-version"), "3.11.9\n# internal-only\n");
-  writeFileSync(join(root, "package.json"), JSON.stringify({ packageManager: "pnpm@" + "8".repeat(4096) }));
-  assert.deepEqual(await projectRequirements(root, root, "npm"), [
-    { file: ".nvmrc", fields: { version: "v22.6.1" } },
-    { file: "package.json", fields: { packageManager: "unsupported" } },
-  ]);
-  assert.deepEqual(await projectRequirements(root, root, "python"), [
-    { file: ".python-version", fields: { version: "3.11.9" } },
-  ]);
+test("prior inspection previews survive as history without authorizing another lookup", async t => {
+  const { bind, grant } = await workspace(t);
+  const pending = await bind({ inspectTool: "node" });
+  const legacy = { ...pending, command: priorNodeInspection };
+  const partBeforeUpgrade = { type: "tool-runTerminalCommand", toolCallId: "prior", state: "approval-requested",
+    input: legacy, approval: { id: "requested" } };
+  assert.deepEqual(toolPart.parse(partBeforeUpgrade), partBeforeUpgrade);
+  assert.equal(toolPart.safeParse({ ...partBeforeUpgrade, input: { ...legacy, command: legacy.command + "\nexit" } }).success, false);
+  assert.equal(toolPart.safeParse({ ...partBeforeUpgrade, input: { ...legacy, inspectVariables: ["SDK_HOME"] } }).success, false);
+  assert.deepEqual(JSON.parse(sanitizeTerminalToolCall({ toolName: "runTerminalCommand", input: JSON.stringify(legacy) }).input),
+    { grantId: grant.id, cwd: "service", inspectTool: "node" });
+  await assert.rejects(verifyTerminalApproval(legacy));
+  await assert.rejects(runTerminalCommand(legacy));
 });
 
-test("cancellation during the last manifest read discards its result", async t => {
-  const root = inspectionRoot(t, "ria-inspection-cancel-");
-  const file = join(root, "package.json");
-  writeFileSync(file, JSON.stringify({ engines: { node: "20" } }));
-  const controller = new AbortController();
-  const open = fs.open;
-  fs.open = async (...args) => {
-    const handle = await open(...args);
-    if (String(args[0]) === file) {
-      const close = handle.close.bind(handle);
-      handle.close = async () => { await close(); controller.abort(); };
-    }
-    return handle;
-  };
+test("unfamiliar tools and settings use the same rules as established toolchains", async () => {
+  const home = "D:\\Tool Kits\\studio";
+  const bin = home + "\\bin";
+  const setting = (value: string) => ({ value, expandable: false });
+  const merged = mergeConfiguredTerminalEnvironment({ PATH: bin, JAVA_HOME: home }, {
+    STUDIO_ROOT: { machine: setting(home), user: null },
+    STUDIO_SEARCH: { machine: setting(home + ";D:\\private"), user: null },
+    LOCAL_ONLY: { user: setting("ignored"), machine: null },
+  });
+  const names = ["STUDIO_ROOT", "STUDIO_SEARCH", "LOCAL_ONLY", "JAVA_HOME"];
+  for (const name of ["java.exe", "my-studio+cli.cmd", "node.exe", "python.exe"]) {
+    const stdout = "Application|" + name + "|" + bin + "\\" + name;
+    const sources = { ...merged, configuration: "read" as const };
+    const query = { name, cwd: "D:\\project" };
+    const basic = await toolResolution(query, stdout, merged.env, sources);
+    assert.deepEqual(basic.variables, {});
+    assert.deepEqual(basic.selected?.locations, []);
+    const info = await toolResolution({ ...query, variables: names }, stdout, merged.env, sources);
+    assert.deepEqual(info.selected?.locations, ["STUDIO_ROOT", "JAVA_HOME"]);
+    assert.equal(info.variables.STUDIO_ROOT.effective, "machine");
+    assert.equal(info.variables.STUDIO_SEARCH.effective, "machine");
+    assert.deepEqual(info.variables.LOCAL_ONLY, { effective: "absent", empty: false, launch: false, user: true, machine: false });
+    assert.equal(info.variables.JAVA_HOME.effective, "launch");
+    assert.doesNotMatch(JSON.stringify(info), /private|ignored/);
+  }
+});
+
+test("directory metadata accepts UNC roots, ignores malformed settings and treats omission markers as separate lines", async t => {
+  const share = "\\\\server\\Tools~1";
+  const bin = share + "\\More matches omitted";
+  const env = { PATH: bin, SDK_ROOT: share, BROKEN: '"C:\\tools', SDK_LIST: "C:\\tools;C:\\other" };
+  const sources = { ...mergeConfiguredTerminalEnvironment(env, {}), configuration: "read" as const };
+  const lookup = t.mock.method(fs, "realpath", async () => assert.fail("No network lookup"));
   syncBuiltinESMExports();
-  t.after(() => { fs.open = open; syncBuiltinESMExports(); });
-  await assert.rejects(projectRequirements(root, root, "node", controller.signal), { name: "AbortError" });
+  t.after(() => { lookup.mock.restore(); syncBuiltinESMExports(); });
+  const line = "Application|pack.exe|" + bin + "\\pack.exe\r\nApplication|pack.exe|C:\\tools\\bin\\pack.exe";
+  const query = { name: "pack.exe", cwd: "C:\\project", variables: ["SDK_ROOT", "BROKEN", "SDK_LIST"] };
+  const inspect = (stdout: string) => toolResolution(query, stdout, sources.env, sources);
+  const info = await inspect(line);
+  assert.equal(info.moreMatches, false);
+  assert.deepEqual(info.selected?.locations, ["SDK_ROOT"]);
+  assert.deepEqual(info.shadowed[0].locations, []);
+  assert.equal(info.variables.BROKEN.effective, "launch");
+  assert.equal((await inspect(line + "\r\nMore matches omitted\r\n")).moreMatches, true);
+  assert.equal(lookup.mock.callCount(), 0);
+});
+
+test("relative launch entries precede an equivalent machine path for relative and absolute results", async () => {
+  const cwd = "D:\\project\\sub";
+  const bin = cwd + "\\tools";
+  const merged = mergeConfiguredTerminalEnvironment({ PATH: ";tools", SDK: bin }, {
+    PATH: { machine: { value: bin, expandable: false }, user: null },
+  });
+  const env = { ...merged.env, PATH: merged.search.join(";") };
+  for (const target of ["tools\\run.cmd", bin + "\\run.cmd"]) {
+    const info = await toolResolution({ name: "run.cmd", cwd, variables: ["SDK"] }, "Application|run.cmd|" + target, env,
+      { ...merged, configuration: "read" });
+    assert.equal(info.selected?.pathSource, "launch");
+    assert.deepEqual(info.selected?.locations, ["SDK"]);
+  }
+  assert.equal(env.PATH, ";tools;" + bin);
+});
+
+test("relative search entries use the approved cwd for both lookup and attribution", onWindows, async t => {
+  const { project, inspect } = await workspace(t);
+  const bin = join(project, "service", "local-tools");
+  mkdirSync(bin);
+  const name = "project-only-builder.cmd";
+  writeFileSync(join(bin, name), "@echo off\r\n");
+  environment(t, { PATH: ".\\local-tools;" + process.env.PATH, JAVA_HOME: bin });
+  const info = (await inspect(name, ["JAVA_HOME"])).toolResolution!;
+  assert.equal(info.selected?.pathSource, "launch");
+  assert.deepEqual(info.selected?.locations, ["JAVA_HOME"]);
+});
+
+test("an unfamiliar command can shadow a wrapper without executing either one", onWindows, async t => {
+  const { root, project, inspect } = await workspace(t);
+  const first = join(root, "自定义工具"), second = join(root, "fallback");
+  const name = "打包-check+local.cmd";
+  for (const dir of [first, second]) {
+    mkdirSync(dir);
+    writeFileSync(join(dir, name), "@echo off\r\necho started>started.txt\r\n");
+  }
+  environment(t, { PATH: [first, second, process.env.PATH].join(";"), JAVA_HOME: second });
+  const info = (await inspect(name, ["JAVA_HOME"])).toolResolution!;
+  assert.equal(info.selected?.target, join(first, name));
+  assert.equal(info.selected?.pathSource, "launch");
+  assert.deepEqual(info.selected?.locations, []);
+  assert.equal(info.shadowed[0]?.target, join(second, name));
+  assert.deepEqual(info.shadowed[0]?.locations, ["JAVA_HOME"]);
+  assert.equal(existsSync(join(project, "service", "started.txt")), false);
+});
+
+test("stopping a lookup after PowerShell exits discards pending inspection details", onWindows, async t => {
+  const { bind } = await workspace(t);
+  const input = await bind({ inspectTool: "gcm", inspectVariables: ["JAVA_HOME"] });
+  const id = input.binding!.sessionId;
+  const result = await runTerminalCommand(input, undefined, null, {
+    verifyWorkspaceTarget: async () => {
+      if (getTerminalSession(id).exitCode !== null) stopTerminalSession(id);
+    },
+  });
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.status, "stopped");
+  assert.equal(result.toolResolution, undefined);
+  assert.equal(getTerminalSession(id).toolResolution, undefined);
+});
+
+test("withdrawing a grant after PowerShell exits prevents returning the lookup output", onWindows, async t => {
+  const { bind, grant } = await workspace(t);
+  const input = await bind({ inspectTool: "gcm" });
+  const id = input.binding!.sessionId;
+  let revoked = false;
+  await assert.rejects(runTerminalCommand(input, undefined, null, {
+    verifyWorkspaceTarget: async () => {
+      if (getTerminalSession(id).exitCode === null || revoked) return;
+      revoked = true;
+      await revokeGrant(grant.id);
+    },
+  }), { code: "FORBIDDEN" });
+  assert.equal(revoked, true);
+  assert.equal(getTerminalSession(id).toolResolution, undefined);
 });
 
 test("expanded script paths keep the first PATH source and environment location without rewriting the launch environment", async t => {
@@ -341,8 +462,8 @@ test("expanded script paths keep the first PATH source and environment location 
   t.after(() => { lookup.mock.restore(); syncBuiltinESMExports(); });
   const target = duplicate + "\\python.ps1";
   const env = { ...sources.env, PATH: sources.search.join(";") };
-  const result = await toolResolution("python.ps1", "ExternalScript|python.ps1|" + target, env,
-    { ...sources, configuration: "read" }, []);
+  const result = await toolResolution({ name: "python.ps1", cwd: home, variables: ["VIRTUAL_ENV"] },
+    "ExternalScript|python.ps1|" + target, env, { ...sources, configuration: "read" });
   assert.equal(result.selected?.target, target);
   assert.equal(result.selected?.pathSource, "launch");
   assert.deepEqual(result.selected?.locations, ["VIRTUAL_ENV"]);
@@ -358,8 +479,8 @@ test("a failed DOS name lookup keeps literal matches and respects cancellation w
   const lookup = t.mock.method(fs, "realpath", async () => { throw new Error("offline"); });
   syncBuiltinESMExports();
   t.after(() => { lookup.mock.restore(); syncBuiltinESMExports(); });
-  const inspect = () => toolResolution("node", "Application|node.exe|" + entry + "\\node.exe", sources.env,
-    { ...sources, configuration: "read" }, [], controller.signal);
+  const inspect = () => toolResolution({ name: "node", cwd: "C:\\project" }, "Application|node.exe|" + entry + "\\node.exe", sources.env,
+    { ...sources, configuration: "read" }, controller.signal);
   assert.equal((await inspect()).selected?.pathSource, "launch");
   assert.equal(lookup.mock.callCount(), 1);
   lookup.mock.mockImplementation(async () => { controller.abort(); throw new Error("cancelled"); });
@@ -385,7 +506,8 @@ test("launch, configured and unavailable environment sources remain distinguisha
   let unavailable: TerminalSources | undefined;
   const env = await resolveTerminalEnvironment(join(root, "missing-shell.exe"), sources.env, undefined, value => { unavailable = value; });
   assert.ok(unavailable);
-  const info = await toolResolution("node", "Application|node.exe|C:\\WindowsApps\\node.exe", env, unavailable, []);
+  const info = await toolResolution({ name: "node", cwd: root, variables: ["NVM_HOME"] },
+    "Application|node.exe|C:\\WindowsApps\\node.exe", env, unavailable);
   assert.equal(info.configuration, "unavailable");
   assert.equal(info.variables.NVM_HOME.user, null);
   assert.equal(info.variables.NVM_HOME.machine, null);

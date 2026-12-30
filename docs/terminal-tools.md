@@ -226,8 +226,10 @@ workspace is what lets that conversation use it, and the conversation's approval
 rule decides what waits for you. Commands run as the current Windows user. The working directory is **not a filesystem or network sandbox**;
 a command can access files outside it or start programs. There is no file-extension or fixed-operation allowlist for PowerShell. Do not put credentials into commands.
 The terminal prepares an environment at each command launch. It keeps the
-inherited `PATH` order and appends Windows system and user paths that are missing
-from it. PowerShell resolves executables through its normal lookup rules. Use an
+inherited `PATH` order and appends missing Windows system and user paths.
+PowerShell ignores quoted entries, so a quoted launch entry leaves room for
+the corresponding unquoted Windows setting. PowerShell resolves executables
+through its normal lookup rules. Use an
 explicit executable path such as `& './.venv/Scripts/python.exe'`, or activate a
 project environment in the same command that uses it. Each call starts a fresh
 shell, and a running background command keeps the environment it started with.
@@ -236,16 +238,34 @@ shell, and a running background command keeps the environment it started with.
 
 Ask RiA which program a command such as `node` or `python` resolves to in the
 selected folder. The `inspectTool` option of `runTerminalCommand` takes a single
-name in place of a script. It uses the same approval rules and starts a fresh
-foreground PowerShell. The command preview shows the lookup it will run.
+name in place of a script, including names with non-English letters. It uses the
+same approval rules and starts a fresh foreground PowerShell. The command
+preview shows the lookup it will run. A lookup cannot declare output files.
 
 The result lists the first match and up to seven alternatives among loaded
-commands and executables on the search path. It reports where relevant settings
-came from and checks nearby Node or Python version declarations up to the
-workspace root. It omits variable values, the full search path and unrelated
-manifest fields. A shim or Windows app alias may point elsewhere. The lookup
-does not run the program, install anything or retry an earlier command.
-Checking a program's actual version requires a separate command.
+commands and executables on the search path. It identifies whether a matching
+directory came from the launch environment or Windows system or user settings
+when that source is known. Relative search paths use the approved working
+directory. A missing match is limited to this lookup. An unloaded module
+or a different shell can give a different result.
+
+To investigate a specific setting, include up to eight distinct non-sensitive
+names in `inspectVariables` alongside `inspectTool`. The preview lists the
+requested names. The result reports their sources without values or the full
+search path. A location match means the entry lies under the requested
+directory. It cannot establish which program a wrapper starts. Asking for a
+setting leaves the environment unchanged.
+
+RiA can read relevant project declarations separately with `readProjectFile`
+when permitted. The lookup skips that step and does not run the candidate or
+load its module. Checking an actual version requires a separate authorized
+command. A fresh check cannot establish what an earlier build ran on its own.
+RiA can suggest an explicit path or same-command activation without installing
+software, changing settings or retrying the failed command.
+
+Earlier lookups may include version declarations in saved results. Pending
+approvals for those lookups have expired. Reject one and ask RiA to prepare a
+new lookup to review its scope.
 
 ### Environment settings
 

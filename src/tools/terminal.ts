@@ -4,7 +4,7 @@ import { terminalGrant } from "@/lib/terminal/grant";
 import { resolveTerminalShell, type TerminalShell } from "@/lib/terminal/shell";
 import { terminalModelOutput } from "@/lib/terminal/model-output";
 import { terminalInputSchema, terminalModelInput as modelInput, type TerminalInput } from "@/lib/terminal/schema";
-import { inspectionCommand, inspectionName } from "@/lib/terminal/inspect-command";
+import { inspectionCommand } from "@/lib/terminal/inspect-command";
 import { readTerminalLog } from "@/lib/terminal/logs";
 import { jsonSchema, zodSchema } from "ai";
 import { implementBuiltin } from "./implement";
@@ -13,9 +13,12 @@ function terminalInputForTurn(signal?: AbortSignal, expected?: TerminalShell) {
   return jsonSchema<TerminalInput>(() => zodSchema(modelInput).jsonSchema, { validate: async value => {
     // The model boundary strips approval state from new calls. The SDK also
     // validates a resumed approval here, with its original server binding.
-    if (value && typeof value === "object" && "inspectTool" in value && !("command" in value) && !("binding" in value)) {
-      const name = inspectionName.safeParse(value.inspectTool);
-      if (name.success) value = { ...value, command: inspectionCommand(name.data) };
+    if (value && typeof value === "object" && "inspectTool" in value && !("binding" in value)) {
+      if ("command" in value || "deliverables" in value) {
+        return { success: false, error: new Error("Supply inspectTool without a command or deliverables.") };
+      }
+      const command = inspectionCommand(value.inspectTool, "inspectVariables" in value ? value.inspectVariables : undefined);
+      if (command) value = { ...value, command };
     }
     const parsed = terminalInputSchema.safeParse(value);
     // Bind before the SDK emits input-available, so the preview and saved

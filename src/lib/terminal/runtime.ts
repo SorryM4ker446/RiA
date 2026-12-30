@@ -19,7 +19,8 @@ import { captureFileSnapshot, checkArtifact, compareFileSnapshots } from "./file
 import { findTerminalOutput, openTerminalLog, retainedTerminalLog, type TerminalLogWriter } from "./logs";
 import { registerBackgroundCommand, recordBackgroundCommandResult, backgroundTerminalResultSchema } from "./background-records";
 import { resolveTerminalEnvironment, type TerminalSources } from "./environment";
-import { projectRequirements, toolResolution } from "./tool-resolution";
+import { inheritedName } from "./environment-policy";
+import { toolResolution } from "./tool-resolution";
 import { type TerminalWrite, TERMINAL_LIMITS, TERMINAL_UNATTENDED_TIMEOUT_SECONDS, terminalInputSchema, terminalRuntimeAllowed, type TerminalCommandUpdate, type TerminalInput, type TerminalOutputCondition, type TerminalOutputEvidence, type TerminalSessionView } from "./schema";
 
 export { terminalGrant } from "./grant";
@@ -158,6 +159,7 @@ function waitForProgress(session: Session, revision: number, signal: AbortSignal
 
 async function verifySessionGrant(session: Session) {
   const grant = await terminalGrant(session.view.grantId);
+  if (session.grantInvalidated) throw refuse(t("server.terminal.grantRevoked"));
   if (grant.updatedAt.toISOString() !== session.grantRevision) throw refuse(t("server.terminal.bindingChanged"));
 }
 
@@ -248,10 +250,9 @@ export async function stopTerminalCommand(id: string, chatId: string | null | un
 export function terminalEnvironment(environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   // Inherit executable discovery and development-tool locations, rather than
   // the service's credentials, Node preload options or production-only mode.
-  const allowed = /^(PATH|PATHEXT|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|TEMP|TMP|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMFILES|PROGRAMFILES\(X86\)|PROGRAMW6432|COMMONPROGRAMFILES|COMMONPROGRAMFILES\(X86\)|COMMONPROGRAMW6432|PROGRAMDATA|ALLUSERSPROFILE|PUBLIC|HOME|LANG|LC_ALL|PSMODULEPATH|INCLUDE|LIB|LIBPATH|VCINSTALLDIR|VCTOOLSINSTALLDIR|WINDOWSSDKDIR|WINDOWSSDKVERSION|GOROOT|GOPATH|GOBIN|GOCACHE|GOMODCACHE|GOENV|GOWORK|GOTOOLCHAIN|PYTHONHOME|PYTHONPATH|PYTHONIOENCODING|PYTHONUTF8|PYTHONNOUSERSITE|VIRTUAL_ENV|CONDA_PREFIX|CONDA_DEFAULT_ENV|CONDA_EXE|PYENV_ROOT|PYENV_HOME|PYENV_VERSION|NODE_PATH|NODE_EXTRA_CA_CERTS|NVM_HOME|NVM_SYMLINK|VOLTA_HOME|NPM_CONFIG_PREFIX|NPM_CONFIG_CACHE|COREPACK_HOME|JAVA_HOME|JDK_HOME|DOTNET_ROOT|DOTNET_ROOT_X64|CARGO_HOME|RUSTUP_HOME|RUSTUP_TOOLCHAIN)$/i;
   // Next augments ProcessEnv with a required NODE_ENV for its own service;
   // an ordinary child process can correctly omit it.
-  return Object.fromEntries(Object.entries(environment).filter(([key, value]) => allowed.test(key) && value !== undefined)) as NodeJS.ProcessEnv;
+  return Object.fromEntries(Object.entries(environment).filter(([key, value]) => inheritedName.test(key) && value !== undefined)) as NodeJS.ProcessEnv;
 }
 
 /**
@@ -298,7 +299,7 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     if (view.status !== "running" || stopping) return;
     stopping = reason;
     closeInput();
-    if (!child?.pid) return;
+    if (!child?.pid || view.exitCode !== null) return;
     if (stopPowerShell) stopPowerShell();
     else { try { process.kill(-child.pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; } }
   };
@@ -482,7 +483,11 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
     });
     append("stdout", stdout.end()); append("stderr", stderr.end());
     view.exitCode = exitCode;
-    view.status = stopping ?? (exitCode === 0 ? "completed" : "failed");
+    // The process has exited. A successful lookup stays cancellable until its
+    // evidence has been checked against the current workspace.
+    if (timer) clearTimeout(timer);
+    const resolutionSources = exitCode === 0 && !view.truncated && !stopping ? sources : undefined;
+    if (!resolutionSources) view.status = stopping ?? (exitCode === 0 ? "completed" : "failed");
     await closeLog(true);
     try {
       const currentGrant = await db.directoryGrant.findUnique({ where: { id: input.grantId } });
@@ -501,17 +506,25 @@ export async function runTerminalCommand(raw: TerminalInput, signal?: AbortSigna
       view.fileChanges = { files: [], complete: false };
     }
     if (input.verifyFile && !view.fileCheck) view.fileCheck = { path: input.verifyFile, status: "unavailable" };
-    // The final snapshot may take time. Only publish inspection details once
-    // the workspace is still current after both the snapshot and the reads.
-    if (inspection && sources && view.status === "completed" && !view.truncated) {
-      await resolveCommandDirectory(input, signal);
-      await options.verifyWorkspaceTarget?.();
-      const requirements = await projectRequirements(grant.realPath, binding.cwd, inspection, signal);
-      const resolution = await toolResolution(inspection, view.stdout, env, sources, requirements, signal);
-      await resolveCommandDirectory(input, signal);
-      await options.verifyWorkspaceTarget?.();
-      signal?.throwIfAborted();
-      if (!stopping) view.toolResolution = resolution;
+    // Even a stopped lookup can have raw output. Check its scope before
+    // returning it, including while grant cleanup is still in progress.
+    if (inspection) {
+      const verifyLookup = async () => {
+        await resolveCommandDirectory(input, signal);
+        await options.verifyWorkspaceTarget?.();
+        signal?.throwIfAborted();
+        if (session.grantInvalidated) throw refuse(t("server.terminal.grantRevoked"));
+      };
+      await verifyLookup();
+      if (resolutionSources && !stopping) {
+        const resolution = await toolResolution({ name: inspection, cwd: binding.cwd, variables: input.inspectVariables },
+          view.stdout, env, resolutionSources, signal);
+        await verifyLookup();
+        if (!stopping) {
+          view.toolResolution = resolution;
+          view.status = "completed";
+        }
+      }
     }
   } catch (error) {
     if (!child && (signal?.aborted || stopping)) return await finishBeforeLaunch();

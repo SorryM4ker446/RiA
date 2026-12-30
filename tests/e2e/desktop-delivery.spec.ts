@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { projectDelivery, demonstrateProjectDelivery } from "../fixtures/project-delivery";
@@ -35,14 +35,14 @@ if (baseline) {
   test.beforeAll(() => { buildIdentity = verifyDeliveryBaseline(baseline); });
 }
 
-async function setup(session: Session, folder: string) {
+async function setup(session: Session, folder: string, approvalRule: "full" | "ask" = "full") {
   const { page, server } = session;
   await expect(page.locator(".desktop-startup")).toHaveCount(0);
   if (!baseline) await configureOfflineModels(page, { chat: model }, ["chat"]);
   const grant = (await browserApi(page, "/api/directory-grants", "POST", { path: folder })).body.data;
   const chat = (await browserApi(page, "/api/conversations", "POST", { title: "核对交付物" })).body.data;
   expect((await browserApi(page, "/api/conversations/" + chat.id, "PATCH", {
-    workspaceGrantId: grant.id, approvalRule: "full",
+    workspaceGrantId: grant.id, approvalRule,
   })).status).toBe(200);
   const url = server.origin + "/chat?conversationId=" + chat.id;
   await page.goto(url);
@@ -359,30 +359,73 @@ for (const [kind, prepare] of Object.entries({ settlement: revisedDelivery, proj
   }
 }
 
-if (!baseline) test("PowerShell inspection uses the approved shell and retains only targeted evidence after restart @desktop @delivery", async () => {
-  const session = await startDesktopWindow("full", "tests/helpers/delivery-server.ts");
+if (!baseline) test("PowerShell inspection uses the approved shell and retains only targeted evidence after restart @desktop @delivery", async ({}, testInfo) => {
+  const bin = testInfo.outputPath("tools");
+  mkdirSync(bin, { recursive: true });
+  const tool = "local-packager.cmd";
+  const marker = join(bin, "invocations.txt");
+  writeFileSync(join(bin, tool), '@echo off\r\necho %1>>"%~dp0invocations.txt"\r\necho packager 1.6.4\r\n');
+  const path = process.env.PATH;
+  process.env.PATH = bin + ";" + path;
+  const session = await startDesktopWindow("full", "tests/helpers/delivery-server.ts").finally(() => {
+    if (path === undefined) delete process.env.PATH;
+    else process.env.PATH = path;
+  });
   try {
     const folder = join(session.server.root, "candidate");
     mkdirSync(folder);
-    writeFileSync(join(folder, "package.json"), JSON.stringify({ engines: { node: ">=20" }, packageManager: "pnpm@10.4.0" }));
-    const { id, grantId, url } = await setup(session, folder);
+    writeFileSync(join(folder, "toolchain.toml"), 'packager = "2.7.1"\n');
+    const { id, grantId, url } = await setup(session, folder, "ask");
     const database = join(session.server.root, "app.db");
-    const answer = "已查询当前终端中的 Node 入口。";
-    const prompt = "帮我看看这个目录运行 node 会用到哪一个程序，以及项目要求的版本。";
+    const answer = "当前入口返回 1.6.4，项目要求 2.7.1。";
+    const prompt = "帮我核对 local-packager.cmd 的入口和实际版本，看看是否符合 toolchain.toml 的要求。";
     const previous = process.env.RIA_EVAL_OUT;
     process.env.RIA_EVAL_OUT = resolve("test-results", process.env.RIA_E2E_RUN_ID!, "delivery.jsonl");
     try {
       const outcome = await measure(database, "desktop", "tool-resolution", 1, async () => {
+        const inspect = { grantId, inspectTool: tool, inspectVariables: ["PACKAGER_ROOT"] };
+        const command = "& " + tool + " --version";
         await submit(session, id, { prompt, stage: "final", grantId, responses: [
-          [{ name: "runTerminalCommand", input: { grantId, inspectTool: "node" } }], answer,
+          [{ name: "runTerminalCommand", input: inspect }],
+          [{ name: "readProjectFile", input: { grantId, path: "toolchain.toml" } }],
+          [{ name: "runTerminalCommand", input: { grantId, command } }], answer,
         ] });
+        const preview = session.page.getByLabel("PowerShell 命令", { exact: true });
+        const approve = session.page.getByRole("button", { name: "批准", exact: true });
+        await expect(preview).toContainText("PACKAGER_ROOT");
+        await expect(preview).toContainText("Get-Command");
+        await approve.click();
+        expect(await waitForChatStream(session.page, 2)).toBeUndefined();
+        await expect(preview).toContainText(command);
+        expect(existsSync(marker)).toBe(false);
+        await approve.click();
+        expect(await waitForChatStream(session.page, 3)).toBeUndefined();
+        await expect(session.page.locator('[data-message-role="assistant"]').last()).toContainText(answer);
         await session.restart();
         await session.page.goto(url);
         await expect(session.page.locator('[data-message-role="assistant"]').last()).toContainText(answer);
         const turn = submittedTurn(database, id);
-        expect(turn.calls[0]).toMatchObject({ state: "output-available", input: { inspectTool: "node", binding: { grantId } },
-          output: { status: "completed", toolResolution: { name: "node", selected: { kind: "Application" },
-            requirements: [{ file: "package.json", fields: { "engines.node": ">=20", packageManager: "pnpm@10.4.0" } }] } } });
+        expect(turn.calls).toMatchObject([
+          { state: "output-available", input: { ...inspect, binding: { grantId } },
+            output: { status: "completed", toolResolution: { name: tool, runtimeVersion: "not probed",
+              selected: { kind: "Application", target: join(bin, tool), pathSource: "launch" } } } },
+          { toolName: "readProjectFile", state: "output-available", input: { path: "toolchain.toml" } },
+          { state: "output-available", input: { command }, output: { status: "completed", stdout: expect.stringContaining("packager 1.6.4") } },
+        ]);
+        const results = received(session.server.providerCalls, turn);
+        const lookup = results.find(item => item.includes("toolResolution"));
+        expect(lookup).toContain("PACKAGER_ROOT");
+        expect(lookup).not.toMatch(/requirements|toolchain\.toml|2\.7\.1|1\.6\.4/);
+        expect(results.some(item => item.includes("2.7.1"))).toBe(true);
+        expect(results.some(item => item.includes("packager 1.6.4"))).toBe(true);
+        const followUp = await submit(session, id, { grantId, stage: "final", prompt: "只根据上次的检查记录复述版本差异，不要重新执行。",
+          responses: [answer] });
+        const replay = received(followUp, turn);
+        expect(replay).toContain(lookup);
+        expect(replay.some(item => item.includes("2.7.1"))).toBe(true);
+        expect(replay.some(item => item.includes("packager 1.6.4"))).toBe(true);
+        expect(submittedTurn(database, id).calls).toHaveLength(0);
+        expect(readFileSync(marker, "utf8").trim()).toBe("--version");
         return { pass: true, checks: { inspected: true }, tools: turn.tools, answer };
       });
       expect(outcome.pass).toBe(true);

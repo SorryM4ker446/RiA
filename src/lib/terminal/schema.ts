@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { autoReviewSchema } from "@/lib/approvals/auto-review-schema";
-import { inspectionCommand, inspectionName } from "./inspect-command";
+import { inspectionCommand, inspectionName, inspectionVariables } from "./inspect-command";
 import { artifactPath, requiredFiles } from "@/lib/project-files/inputs/file";
 
 // outputBytes bounds the in-memory capture; tailBytes of it keep each stream's latest output.
@@ -51,6 +51,7 @@ const terminalFields = z.strictObject({
   runInBackground: z.boolean().optional()
     .describe("Optional. Start the command and return at once with its id while it keeps running: for a server, a watcher, or a long build or test run you want to keep working beside. Read what it printed with checkTerminalCommand (it can wait for the command to end), stop it with stopTerminalCommand; the next turn is told when it ends. Leave it out for commands whose result you need before going on."),
   inspectTool: inspectionName.optional(),
+  inspectVariables: inspectionVariables,
   alternativeTo: z.uuid().optional().describe("Failed session ID when another read-only probe can answer the same question. Explain the limitation. Never for repairs or uncertain effects."),
   deliverables: requiredFiles.optional().describe("All workspace-relative files this command must produce. Check their contents. Report unexpected changes separately."),
   verifyFile: artifactPath
@@ -61,9 +62,9 @@ const terminalFields = z.strictObject({
 export const terminalModelInput = terminalFields.omit({ binding: true, autoReview: true }).partial({ command: true });
 export const terminalInputSchema = terminalFields.refine(input => !input.verifyFile ||
   (!input.inspectTool && !input.interactive && !input.runInBackground), "File checks require a foreground validation command.")
-  .refine(input => !input.inspectTool ||
-  (inspectionName.safeParse(input.inspectTool).success && !input.interactive && !input.runInBackground &&
-    input.command === inspectionCommand(input.inspectTool)), "A tool inspection requires its exact foreground discovery command.");
+  .refine(input => input.inspectTool === undefined ? input.inspectVariables === undefined :
+    !input.interactive && !input.runInBackground && input.command === inspectionCommand(input.inspectTool, input.inspectVariables),
+  "A tool inspection requires its exact foreground discovery command.");
 export const terminalLineLimit = 4096;
 export const terminalWriteSchema = z.strictObject({
   revision: z.number().int().nonnegative(),
@@ -97,10 +98,29 @@ export const backgroundTerminalResultSchema = z.object({
   deliverables: requiredFiles.optional(),
 });
 export type BackgroundTerminalOutcome = Pick<z.infer<typeof backgroundTerminalResultSchema>, "status" | "exitCode" | "log" | "cwd"> & { command: string };
+export type TerminalPathSource = "launch" | "machine" | "user" | "unknown";
+export type TerminalVariableSource = {
+  effective: "launch" | "machine" | "user" | "absent";
+  empty: boolean; launch: boolean; user: boolean | null; machine: boolean | null;
+};
+type ToolResolutionMatch = {
+  kind: string; command: string; target?: string;
+  pathSource?: TerminalPathSource; locations?: string[]; possibleAppAlias?: boolean;
+  /** Older inspections inferred a version manager from the path. */
+  possibleManagerEntry?: boolean;
+};
+export type ToolResolution = {
+  name: string; scope: string; runtimeVersion: "not probed";
+  selected: ToolResolutionMatch | null; shadowed: ToolResolutionMatch[]; moreMatches: boolean;
+  configuration: "read" | "unavailable";
+  variables: Record<string, TerminalVariableSource>;
+  /** Older inspections also looked up project version declarations. */
+  requirements?: { file: string; fields?: Record<string, string>; unavailable?: true; searchIncomplete?: true }[];
+};
 export type TerminalSessionView = {
   fileCheck?: { path: string; status: "matched"; hash: string; bytes: number }
     | { path: string; status: "unavailable" | "changed" | "digest-mismatch" };
-  toolResolution?: import("./tool-resolution").ToolResolution;
+  toolResolution?: ToolResolution;
   id: string; grantId: string; command: string; cwd: string; shell: string;
   /** File changes can be checked in a later reply without the launch binding. */
   grantRevision?: string;

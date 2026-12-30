@@ -13,6 +13,8 @@ export type Session = {
   done: Promise<void>;
   unread: Unread;
   grantRevision: string;
+  /** Revocation stops live commands before the grant row is removed. */
+  grantInvalidated?: true;
   write?: (input: TerminalWrite, signal: AbortSignal) => Promise<void>;
   outputRevision: number;
   observers: Set<() => void>;
@@ -71,7 +73,10 @@ export function forgetTerminalSessions() {
 /** Commands still running, whose logs are being written. */
 export const activeTerminalSessionIds = () => [...sessions().values()].filter(session => !session.view.finishedAt).map(session => session.view.id);
 export function stopTerminalCommandsForGrant(grantId: string) {
-  for (const session of sessions().values()) if (session.view.grantId === grantId) session.stop();
+  for (const session of sessions().values()) if (session.view.grantId === grantId) {
+    session.grantInvalidated = true;
+    session.stop();
+  }
 }
 export function stopTerminalCommandsForRun(runId: string) {
   for (const session of sessions().values()) if (session.runId === runId) session.stop();

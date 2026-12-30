@@ -6,6 +6,7 @@ import { getBuiltinSpec, builtinIds } from "@/tools/specs";
 import { currentToolId, legacyToolIds } from "@/tools/legacy-names";
 import { externalToolIdPattern, externalInputSchema } from "@/lib/extensions/tool-input";
 import { resumeRunIdSchema } from "@/lib/ai/ui-message";
+import { inspectionCommand, isLegacyInspection } from "@/lib/terminal/inspect-command";
 
 import { t } from "@/lib/locale";
 import { identifierSchema } from "./identifier";
@@ -45,7 +46,11 @@ function validSavedToolInput(type: string, input: unknown) {
   const id = type.slice(5);
   const schema = externalToolIdPattern.test(id) ? externalInputSchema : getBuiltinSpec(currentToolId(id))?.inputSchema;
   if (schema?.safeParse(input).success) return true;
-  if (id !== "runTerminalCommand" || !input || typeof input !== "object" || !("environmentNames" in input)) return false;
+  if (id !== "runTerminalCommand" || !input || typeof input !== "object") return false;
+  if ("inspectTool" in input && isLegacyInspection(input)) {
+    return schema?.safeParse({ ...input, command: inspectionCommand(input.inspectTool) }).success === true;
+  }
+  if (!("environmentNames" in input)) return false;
   const { environmentNames, ...command } = input;
   return Array.isArray(environmentNames) && environmentNames.every(name => typeof name === "string")
     && schema?.safeParse(command).success === true;
