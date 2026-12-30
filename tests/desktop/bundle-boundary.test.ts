@@ -1,19 +1,28 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 import { dropRuntimeCaches } from "../../scripts/desktop-package-hooks.mjs";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const supervisor = "dist/terminal/RiA.Terminal.json";
+function supervisorFixture(content: string) {
+  return JSON.stringify({
+    assembly: Buffer.from(content).toString("base64"),
+    sha256: createHash("sha256").update(content).digest("base64"),
+  });
+}
 
-function fixture(script, check) {
-  const root = mkdtempSync(join(tmpdir(), "ria-bundle-"));
+function fixture(script, check, directory = "") {
+  const temp = mkdtempSync(join(tmpdir(), "ria-bundle-"));
+  const root = join(temp, directory);
   try {
-    mkdirSync(join(root, "scripts"));
+    mkdirSync(join(root, "scripts"), { recursive: true });
     copyFileSync(join(repositoryRoot, "scripts", script), join(root, "scripts", script));
     // The script may import neighbouring helpers, so the fixture carries every
     // local module from the scripts directory.
@@ -35,8 +44,8 @@ function fixture(script, check) {
       ),
     );
   } finally {
-    if (resolve(dirname(root)) !== resolve(tmpdir())) throw new Error("Unexpected test directory");
-    rmSync(root, { recursive: true, force: true });
+    if (resolve(dirname(temp)) !== resolve(tmpdir())) throw new Error("Unexpected test directory");
+    rmSync(temp, { recursive: true, force: true });
   }
 }
 
@@ -231,6 +240,7 @@ function seedValidRuntime(root, runtime) {
   write("node_modules/.prisma/client/query_engine-windows.dll.node");
   write("node_modules/@napi-rs/canvas-win32-x64-msvc/skia.win32-x64-msvc.node");
   if (process.platform === "win32") {
+    write(supervisor, supervisorFixture("fixture\0assembly"));
     const sharp = `node_modules/@img/sharp-win32-${process.arch}/lib`;
     for (const file of ["sharp-fixture.node", "libvips-0.dll", "libvips-cpp-0.dll"]) write(`${sharp}/${file}`);
   }
@@ -300,6 +310,52 @@ test("a package must include the update location probe", () => {
     const result = run(packageDirectory);
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /Update location probe is missing/);
+  });
+});
+
+test("rebuilding the supervisor leaves open readers and the last successful build intact", { skip: process.platform !== "win32" }, () => {
+  fixture("build-terminal-supervisor.mjs", (root, run) => {
+    const source = join(root, "scripts/StorePowerShell.cs");
+    const resource = join(root, supervisor);
+    copyFileSync(join(repositoryRoot, "scripts/StorePowerShell.cs"), source);
+    const previous = supervisorFixture("previous build");
+    mkdirSync(dirname(resource), { recursive: true });
+    writeFileSync(resource, previous);
+    const reader = openSync(resource, "r");
+    try {
+      const result = run();
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      assert.equal(readFileSync(reader, "utf8"), previous);
+    } finally { closeSync(reader); }
+    const compiled = readFileSync(resource, "utf8");
+    assert.notEqual(compiled, previous);
+    writeFileSync(source, "#error invalid source");
+    assert.notEqual(run().status, 0);
+    assert.equal(readFileSync(resource, "utf8"), compiled);
+    assert.deepEqual(readdirSync(dirname(resource)), [basename(resource)]);
+  }, "构建 目录");
+});
+
+test("the Windows package must carry the verified PowerShell supervisor from this build", { skip: process.platform !== "win32" }, () => {
+  fixture("verify-desktop-package.mjs", (root, run) => {
+    const packageDirectory = packageFixture(root, () => {});
+    const source = join(root, ".desktop-runtime", supervisor);
+    const packaged = join(packageDirectory, "resources", ".desktop-runtime", supervisor);
+    const rejects = (pattern: RegExp, directory?: string) => {
+      const result = run(directory);
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, pattern);
+    };
+    writeFileSync(packaged, supervisorFixture("another build"));
+    rejects(/Packaged PowerShell supervisor differs/, packageDirectory);
+    rmSync(packaged);
+    rejects(/PowerShell supervisor is missing/, packageDirectory);
+    const invalid = JSON.parse(readFileSync(source, "utf8"));
+    invalid.sha256 += "\n";
+    writeFileSync(source, JSON.stringify(invalid));
+    rejects(/Invalid PowerShell supervisor/);
+    rmSync(source);
+    rejects(/PowerShell supervisor is missing/);
   });
 });
 

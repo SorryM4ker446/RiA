@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -122,6 +123,19 @@ function verifyRuntime(directory, { enforceWindowsPathBudget = false } = {}) {
     throw new Error("The native canvas binding that renders scanned PDF pages is missing from the desktop runtime.");
   }
   if (process.platform === "win32") {
+    const resource = "dist/terminal/RiA.Terminal.json";
+    const supervisor = join(directory, resource);
+    requireFile(supervisor, "PowerShell supervisor");
+    const data = readFileSync(supervisor);
+    if (directory === runtimeDirectory) {
+      const { assembly, sha256 } = JSON.parse(data.toString("utf8"));
+      const bytes = Buffer.from(assembly, "base64");
+      if (!bytes.length || bytes.toString("base64") !== assembly || createHash("sha256").update(bytes).digest("base64") !== sha256) {
+        throw new Error(`Invalid PowerShell supervisor: ${supervisor}`);
+      }
+    } else if (!data.equals(readFileSync(join(runtimeDirectory, resource)))) {
+      throw new Error("Packaged PowerShell supervisor differs from the standalone runtime.");
+    }
     const sharp = join(directory, "node_modules", "@img", `sharp-win32-${process.arch}`, "lib");
     const binaries = existsSync(sharp) ? readdirSync(sharp) : [];
     for (const binary of [/^sharp-.*\.node$/, /^libvips-\d+\.dll$/, /^libvips-cpp-.*\.dll$/]) {
