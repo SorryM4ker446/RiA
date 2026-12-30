@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { after, beforeEach, test } from "node:test";
+import { generateText } from "ai";
 import { createTestDatabase } from "../helpers/database";
 import { seedTestModelPreferences, CHAT_MODEL_REF, SEARCH_MODEL_REF } from "../helpers/model-library";
 import { modelRefKey } from "@/lib/models/preferences-schema";
@@ -8,6 +9,7 @@ import { executeProviderSearch, resolveSearchRoute, searchConfigured } from "@/t
 
 const cleanup = createTestDatabase();
 const { db } = await import("@/db");
+const { getChatModel } = await import("@/lib/ai/client");
 const { buildSystemPrompt } = await import("@/lib/chat/model-context");
 const { createChatToolSet, toolAvailability, getToolDescriptor, executeRegisteredTool } = await import("@/tools/catalog");
 const { assistantConfigSchema } = await import("@/lib/assistants/schema");
@@ -49,6 +51,111 @@ test("search counts are positive model choices without the former ten-result sch
   assert.equal(descriptor.resultBudget, undefined);
   for (const maxResults of [1, 17, 50, 100]) assert.equal(descriptor.inputSchema.safeParse({ query: "research", maxResults }).success, true);
   for (const maxResults of [0, -1, 1.5, Infinity, NaN]) assert.equal(descriptor.inputSchema.safeParse({ query: "research", maxResults }).success, false);
+});
+
+for (const ref of [CHAT_MODEL_REF, SEARCH_MODEL_REF, deepseek]) {
+  test(`the chat model supplies a required count and goes straight to ${ref.modelId}`, async t => {
+    const prefs = await seedTestModelPreferences(db);
+    if (ref.providerId === "deepseek") {
+      prefs.library = [...prefs.library, { ...prefs.library[0], ...ref, modes: ["chat"] }];
+      await db.workspacePreference.update({ where: { id: "local" }, data: { settings: prefs } });
+    }
+    const route = resolveSearchRoute(ref);
+    const selection = { query: "Compare releases", maxResults: 17 };
+    const calls: string[] = [];
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      const declaration = body.tools?.find(tool => tool.function?.name === "webSearch");
+      if (declaration) {
+        calls.push("chat");
+        const schema = declaration.function.parameters;
+        assert.ok(schema.required.includes("maxResults"));
+        assert.equal(schema.properties.maxResults.type, "integer");
+        assert.equal(schema.properties.maxResults.minimum, 1);
+        return Response.json({ choices: [{ index: 0, message: { role: "assistant", content: null, tool_calls: [
+          { id: "lookup", type: "function", function: { name: "webSearch", arguments: JSON.stringify(selection) } },
+        ] }, finish_reason: "tool_calls" }] });
+      }
+      calls.push("search");
+      if (route === "deepseek-search") {
+        assert.match(String(url), /\/tools\/search$/);
+        assert.equal(body.count, selection.maxResults);
+        return Response.json({ results: [row] });
+      }
+      if (route === "deepseek-native") {
+        assert.match(body.input, /17 relevant sources/);
+        return Response.json({ output: [{ type: "web_search_call", status: "completed", action: { sources: [row] } }] });
+      }
+      assert.equal(body.tools[0].parameters.max_results, selection.maxResults);
+      return Response.json({ choices: [{ message: { annotations: [{ type: "url_citation", url_citation: row }] } }] });
+    });
+    const tools = await createChatToolSet({ modelRef: ref, toolIds: ["webSearch"] });
+    const result = await generateText({ model: getChatModel(ref), tools, prompt: "Check the releases", maxRetries: 0 });
+    assert.deepEqual(calls, ["chat", "search"]);
+    assert.deepEqual(result.toolResults.map(call => call.input), [selection]);
+    assert.equal((result.toolResults[0].output as { results: { url: string }[] }).results[0].url, row.url);
+    assert.equal(await db.modelRequest.count({ where: { status: "success" } }), 2);
+  });
+}
+
+test("a missing count is invalid for a new model call but survives in a saved receipt", async () => {
+  const { toolPart } = await import("@/lib/server/request-schemas");
+  const { asSchema } = await import("ai");
+  const tools = await createChatToolSet({ modelRef: CHAT_MODEL_REF, toolIds: ["webSearch"] });
+  const schema = asSchema(tools.webSearch.inputSchema);
+  const legacy = { query: "local history" };
+  for (const value of [legacy, { ...legacy, maxResults: 0 }, { ...legacy, maxResults: 1.5 }]) {
+    assert.equal((await schema.validate!(value)).success, false);
+  }
+  const output = { query: legacy.query, results: [], skipped: "notConfigured" };
+  assert.ok(toolPart.safeParse({ type: "tool-webSearch", toolCallId: "legacy", state: "output-available", input: legacy, output }).success);
+  process.env.OPENROUTER_API_KEY = "";
+  assert.deepEqual(await tools.webSearch.execute!(legacy, {} as never), output);
+  assert.equal(await db.modelRequest.count(), 0);
+});
+
+async function configureSearchWithSeparatePlanner() {
+  const prefs = await seedTestModelPreferences(db);
+  prefs.library = [...prefs.library, { ...prefs.library[0], ...SEARCH_MODEL_REF, modes: ["chat"] }];
+  prefs.auxiliary = CHAT_MODEL_REF;
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings: prefs } });
+}
+
+test("an oversized independent search is rejected before legacy planning or provider submission", async t => {
+  await configureSearchWithSeparatePlanner();
+  const transport = t.mock.method(globalThis, "fetch", fixture({}));
+  const query = "🧪".repeat(129);
+  for (const trigger of ["auto", "manual"] as const) {
+    for (const selection of [{ query }, { query, maxResults: 8 }]) {
+      await assert.rejects(executeRegisteredTool(getToolDescriptor("webSearch")!, selection, { trigger, modelRef: SEARCH_MODEL_REF }), /128 characters/);
+    }
+  }
+  assert.equal(transport.mock.callCount(), 0);
+  assert.equal(await db.modelRequest.count(), 0);
+});
+
+test("a truncated auxiliary count plan falls back to the selected model before a single search", async t => {
+  await configureSearchWithSeparatePlanner();
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (String(url).endsWith("/v1/tools/search")) {
+      calls.push("search");
+      assert.equal(body.count, 7);
+      return Response.json({ results: [row] });
+    }
+    calls.push(body.model);
+    const truncated = body.model === CHAT_MODEL_REF.modelId;
+    return Response.json({
+      choices: [{ index: 0, message: { role: "assistant", content: truncated ? '{"maxResults":' : '{"maxResults":7}' },
+        finish_reason: truncated ? "length" : "stop" }],
+      usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 },
+    });
+  });
+  const result = await executeRegisteredTool(getToolDescriptor("webSearch")!, { query: "Compare releases" }, { trigger: "manual", modelRef: SEARCH_MODEL_REF });
+  assert.deepEqual(calls, [CHAT_MODEL_REF.modelId, SEARCH_MODEL_REF.modelId, "search"]);
+  assert.equal(result.output.results[0].url, row.url);
+  assert.equal(await db.modelRequest.count({ where: { source: "tool" } }), 3);
 });
 
 test("a search without a count asks the selected model for one and returns every result", async t => {

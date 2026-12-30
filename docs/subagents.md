@@ -5,7 +5,7 @@ RiA uses internal model calls for application tasks and lets the chat model dele
 | | Internal sub-agents | Task sub-agents |
 | --- | --- | --- |
 | Started by | RiA itself, around a turn | The model, with the `runSubagent` tool, when it judges the work suits one; the composer does not offer it |
-| Work | Approval review under Auto, context and task summaries, long-term memory, planning a web search | Any self-contained piece of work the model hands off |
+| Work | Approval review under Auto, context and task summaries, long-term memory, [result counts for legacy search calls](web-search-budget-and-quality.md#limits-and-failure-handling) | Any self-contained piece of work the model hands off |
 | Model | The internal sub-agent model, or the model the work is for | The conversation's model |
 | Tools | None | Read-only by default, bounded by the parent turn and the current delegation |
 | Input | RiA prepares a separate request | A task brief and optional parent context or follow-up history |

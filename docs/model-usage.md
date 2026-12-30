@@ -42,7 +42,7 @@ RiA uses the selected chat provider's search route when available. A **Provider 
 
 If there is no search route, RiA leaves the search tool out of the request. A lookup that failed or was skipped is distinct from a completed search with no matches. Check the reply and its execution records before relying on current information. A **No web search this turn** notice, when recorded, stays with the saved reply.
 
-The model chooses the number of results. A manual search without a count can require an extra planning call. Provider limits and model call controls apply.
+The chat model supplies the result count in its search call. RiA can still make a separate [planning call](web-search-budget-and-quality.md#limits-and-failure-handling) when a legacy tool caller omits the count. Provider limits and model call controls apply.
 
 ## Optional fallback
 
@@ -59,7 +59,7 @@ A streaming tool preview shows what the model is preparing. RiA waits for a comp
 
 RiA rechecks access and cancellation after waiting for capacity. A local failure to record a chat attempt or confirm permission stops submission to both the selected model and its backup. Image generation also stops when permission is withdrawn.
 
-Automatic web searches apply the spending limits to the planning call and the lookup separately. For chat-based search, the estimate includes the provider prompt and search tool. For DeepSeek's standalone search endpoint, RiA uses the query and a 2,048-token output allowance for the estimate. The endpoint can return a different amount.
+Spending limits apply to each lookup. If a legacy call needs a separate planning request, that request is checked separately. For chat-based search, the estimate includes the provider prompt and search tool. For DeepSeek's standalone search endpoint, RiA uses the query and a 2,048-token output allowance for the estimate. The endpoint can return a different amount.
 
 For tool-free chat, use an assistant template with an empty tool allowlist. Choosing an individual action in the tool picker leaves automatic tools available in ordinary chats.
 
@@ -144,7 +144,7 @@ In **Settings → Usage**, filter by source to narrow the recent attempts and th
 | `scheduled` | Main model and approval reviews for automatic tasks, including a resumed approval |
 | `summary` | Conversation compaction and a generated [context handoff](subagents.md#choosing-context) for a new sub-agent |
 | `agent` | Model calls made by a task sub-agent |
-| `tool` | Search planning and lookup, interactive approval reviews and older memory calls recorded as internal tasks |
+| `tool` | Search lookups, any separate planning requests, interactive approval reviews and older memory calls recorded as internal tasks |
 | `memory-extraction` | Reading conversation evidence to update [long-term memory](long-term-memory.md), including attempts that leave the notes unchanged |
 | `memory-topics` | [Sorting notes into topics](long-term-memory.md#topics) for browsing in Settings, including retries |
 | `embedding` | Indexing and semantic queries |

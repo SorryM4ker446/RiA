@@ -15,9 +15,9 @@ Sources: [DeepSeek Search](https://api-docs.deepseek.com/guides/search/), [DeepS
 
 ## Limits and failure handling
 
-The tool accepts a query of up to 2,000 characters and an optional positive integer `maxResults`. The independent DeepSeek route has the shorter limit above. RiA has no fixed result-count quota per turn.
+The chat model must supply a positive integer `maxResults` with each new search. This includes searches started from the composer. The model chooses a count based on the question, so the tool can submit the search without asking another model to pick a number. Queries can contain up to 2,000 characters, subject to the shorter independent DeepSeek limit above. RiA has no fixed result-count quota per turn.
 
-When the caller omits the count, an internal agent receives the query and any provider limit to plan the count. It uses the configured internal model or the chat model. If a separate internal model fails, the chat model can try once within the same ten-minute deadline. These planning attempts use normal [model admission and usage accounting](model-usage.md). If planning fails or is cancelled, the search does not start. The planning model never changes which provider performs the search.
+Saved search records without a count remain readable. For compatibility with callers that invoke the tool directly without a count, RiA checks the selected route's query limit before asking an internal agent to choose a count. The agent receives the query and any provider result limit. It uses the configured internal model or the chat model. If a separate internal model fails, the chat model can try once within the same ten-minute deadline. These planning attempts use normal [model admission and usage accounting](model-usage.md). If planning fails or is cancelled, the search does not start. The planning model never changes which provider performs the search.
 
 RiA caps the count at 50 for independent DeepSeek Search and 25 for OpenRouter gateway search. The native DeepSeek request puts the target in its prompt, so the returned count may differ. The model can make further focused searches within the run's step, time and failure limits.
 

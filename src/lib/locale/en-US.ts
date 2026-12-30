@@ -1000,7 +1000,7 @@ export const enUS = {
   "models.embeddingModelLabel": "Embedding model",
   "models.embeddingModelHint": "Once chosen, the knowledge base's content is sent to this model automatically so it can be searched by meaning. This may incur a small cost.",
   "models.auxiliaryModelLabel": "Internal sub-agent model",
-  "models.auxiliaryModelHint": "Does approval reviews, context summaries, long-term memory and search planning; task sub-agents use the conversation's model",
+  "models.auxiliaryModelHint": "Handles approval reviews, context summaries and long-term memory. Task sub-agents use the conversation's model.",
   "models.auxiliaryFollowsChat": "Same as the conversation",
   "models.disableEmbedding": "None (keywords only)",
   "models.preferencesNote": "Fallback models may cost extra. Image regeneration uses the original model. After changing the embedding model, the knowledge base is reprocessed automatically and searched by keyword until that finishes.",

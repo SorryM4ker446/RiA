@@ -124,7 +124,7 @@ export const pageMessages = {
   "models.embeddingModelLabel": "嵌入模型",
   "models.embeddingModelHint": "选择后，知识库的内容会自动发给这个模型，用来按意思查找资料，可能产生少量费用。",
   "models.auxiliaryModelLabel": "内部子代理模型",
-  "models.auxiliaryModelHint": "做审批审查、上下文摘要、长期记忆和搜索规划；任务子代理用对话的模型",
+  "models.auxiliaryModelHint": "用于审批审查、上下文摘要和长期记忆。任务子代理使用当前对话的模型。",
   "models.auxiliaryFollowsChat": "跟随对话模型",
   "models.disableEmbedding": "不使用（只按关键词查找）",
   "models.preferencesNote":

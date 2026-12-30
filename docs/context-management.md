@@ -325,7 +325,7 @@ Open **Earlier turns were compacted** at the boundary to read the summary. The e
 
 ### Internal sub-agent model
 
-Choose **Settings → Models → Defaults & call settings → Internal sub-agent model** for work such as summaries, planning a web search, memory and approval reviews. This choice is separate from the model that carries out a [delegated task](subagents.md#internal-sub-agents).
+Choose **Settings → Models → Defaults & call settings → Internal sub-agent model** for work such as summaries, memory and approval reviews. This choice is separate from the model that carries out a [delegated task](subagents.md#internal-sub-agents).
 
 Without a usable internal model, RiA can use the model handling the request. A failed summary on the internal model can be tried on the main model if the request still has summary calls available. Removing the internal model from **My models** clears the selection.
 
