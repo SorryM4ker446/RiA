@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { test, type TestContext } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import type { TerminalCommandResult } from "@/lib/terminal/schema";
 import { priorNodeInspection } from "../fixtures/terminal-inspection";
-import { createTestDatabase } from "../helpers/database";
+import { observeExecutionDependencies } from "../helpers/execution-dependencies";
+
+const dependencies = observeExecutionDependencies();
+after(dependencies.close);
+// Observe the first load of the SQLite client even if a test helper uses it first.
+const { createTestDatabase } = await import("../helpers/database");
+after(createTestDatabase());
 
 /** Observe resolved imports, including re-exports and lazy readers
  * reached only while preparing a real step. */
@@ -185,10 +191,9 @@ test("each selected restart page replaces the last one and survives step prepara
 });
 
 test("model and tool permission share the run ledger without loading prompts or transcript readers", async t => {
-  const cleanup = createTestDatabase();
   const loaded = watchImports(t);
   const { db } = await import("@/db");
-  t.after(async () => { await db.$disconnect(); cleanup(); });
+  t.after(() => db.$disconnect());
   const { startRun } = await import("@/lib/agent/runs");
   const { createModelRuntime } = await import("@/lib/agent/model-runtime");
   const { beginToolStep } = await import("@/lib/agent/tool-runtime");
@@ -215,4 +220,28 @@ test("model and tool permission share the run ledger without loading prompts or 
   const planning = ["lib/agents/parent-context", "lib/agents/task-handoff", "lib/agents/internal", "lib/chat/task-summary",
     "lib/agent/step-harness", "lib/ai/client", "lib/approvals/auto-review", "tools/execution"];
   assert.deepEqual([...loaded].filter(id => planning.includes(id)), []);
+});
+
+test("the execution loop can use policy without a runtime cycle or loading a service from policy", async t => {
+  const runtime = [
+    "lib/agent/model-runtime", "lib/agent/tool-runtime", "lib/agent/run-permission", "lib/agent/run-budget",
+    "lib/agent/runs", "lib/agent/run-history", "lib/agent/turn-context", "lib/agent/tool-schedule", "lib/agent/observer",
+    "lib/models/call-slots", "lib/models/call-controls", "lib/models/attempt-access", "lib/chat/live-turns",
+    "lib/agents/task-runtime", "db/checked-write",
+  ];
+  const harness = [
+    "lib/agent/model-step", "lib/agent/step-harness", "lib/agent/tool-progress", "lib/chat/answer-harness",
+    "lib/chat/step-context", "lib/chat/finish-reason", "lib/chat/report-scan-recovery", "lib/chat/tool-definitions",
+    "lib/models/context-budget", "tools/model-progress", "tools/deferred", "lib/agents/report-analysis",
+    "lib/agents/parent-context", "lib/agents/task-handoff",
+  ];
+  const services = [
+    "db/index", "tools/execution", "tools/builtins", "lib/ai/client", "lib/agents/subagents", "lib/agents/internal",
+    "lib/agent/model-runtime", "lib/agent/tool-runtime", "lib/agents/task-runtime", "lib/chat/stream",
+    "lib/project-files/service", "lib/terminal/runtime", "lib/terminal/tool-resolution", "lib/terminal/environment",
+  ];
+  for (const id of [...harness, ...runtime]) await import("@/" + id);
+  const { failures, review } = dependencies.check({ runtime, harness, services });
+  for (const path of review) t.diagnostic(path);
+  assert.deepEqual(failures, []);
 });
