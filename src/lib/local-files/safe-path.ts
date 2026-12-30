@@ -393,7 +393,7 @@ export async function resolveProjectDirectory(grant: { realPath: string }, suppl
  * repository internals and credentials. Containment, traversal, alternate
  * data stream and link checks are the same as for every other grant path.
  */
-export async function resolveProjectFile(grant: { realPath: string }, relative: string, mode: "read" | "write"): Promise<GrantedTarget & { expectedIdentity?: string }> {
+export async function resolveProjectFile(grant: { realPath: string }, relative: string, mode: "read" | "write"): Promise<GrantedTarget & { expectedIdentity?: string; modifiedAt?: number }> {
   const root = grant.realPath;
   const name = projectName(root, relative);
   if (!name) throw new LocalFileRefused("not-a-file", "Only a file can be used here.");
@@ -416,5 +416,5 @@ export async function resolveProjectFile(grant: { realPath: string }, relative: 
   if (stats && (!stats.isFile() || stats.nlink > 1n)) throw new LocalFileRefused("not-a-file", "Only an individually linked regular file can be used here.");
   if (stats && stats.size > BigInt(LOCAL_FILE_LIMITS.fileBytes)) throw new LocalFileRefused("too-large", "This file is larger than the limit for a single read.");
   return { absolutePath, relativePath, byteSize: Number(stats?.size ?? 0), isFile: true, isDirectory: false,
-    ...(stats ? { expectedIdentity: fileVersionIdentity(stats) } : {}) };
+    ...(stats ? { expectedIdentity: fileVersionIdentity(stats), modifiedAt: Number(stats.mtimeNs) / 1e6 } : {}) };
 }

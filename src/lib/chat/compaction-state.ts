@@ -24,7 +24,7 @@ const terminalRecordSchema = terminalObservationSchema.extend({
 });
 type TerminalRecord = z.infer<typeof terminalRecordSchema>;
 
-const restoredContextSchema = z.object({ version: z.literal(1), workspaceId: z.string().nullable(), text: z.string(),
+const restoredContextSchema = z.object({ version: z.literal(2), workspaceId: z.string().nullable(), text: z.string(),
   inputTokens: z.number().int().nonnegative().optional(),
   /** The path excluded when its full text was supplied as AGENTS.md. */
   projectInstructionsPath: z.string().optional() });
@@ -60,11 +60,11 @@ const summaryStateSchema = z.object({
   userHistory: z.array(userStatement).max(5).optional().catch(undefined),
   reportSearches: reportSearchesSchema.optional().catch(undefined),
   calls: z.array(z.string()).default([]),
-  files: z.array(z.object({ grantId: z.string(), path: z.string(), hash: z.string().optional() })).default([]),
+  files: z.array(z.object({ grantId: z.string(), path: z.string(), hash: z.string().optional(), version: z.string().optional() })).default([]),
   skills: z.array(z.string()).default([]),
   log: z.array(z.union([z.string(), terminalRecordSchema])).default([]),
   /**
-   * The files and skills put back under this summary, as they were when it was written.
+   * The file references and skills put back under this summary.
    * Reused while the file grant still matches. Snapshots from earlier restore
    * rules are rebuilt from the recorded files and skills.
    */
@@ -89,16 +89,25 @@ type ToolCall = { toolCallId?: string; toolName: string; input?: unknown; output
  * references without a call ID or state can still name a file to restore. */
 export function workspaceFileObservation(call: ToolCall) {
   if (call.toolName !== "readProjectFile" && call.toolName !== "editProjectFile") return;
+  if (call.state !== undefined && call.state !== "output-available") return;
   const input = call.input as { grantId?: unknown; path?: unknown } | undefined;
-  if (typeof input?.path !== "string" || (call.state && call.state !== "output-available")) return;
   const result = call.output as Record<string, unknown> | undefined;
   if (result === undefined) {
     if (call.toolCallId !== undefined || call.state !== undefined) return;
   } else if (!result || typeof result !== "object" || Array.isArray(result) || unexecutedReceipt(result)
     || failedOperation(call.toolName, result, reportedOutcome(call.toolName, result))
-    || (result.grantId !== undefined && result.grantId !== input.grantId)
+    || (input?.grantId !== undefined && result.grantId !== undefined && result.grantId !== input.grantId)
     || result.kind === "local-file-image" || result.kind === "local-file-document" || result.kind === "local-file-table") return;
-  return { grantId: input.grantId, requested: workspacePathKey(input.path), result };
+  // A long edit may retain only an input excerpt. Its successful receipt
+  // still identifies the workspace, the resolved file and the published version.
+  const path = input?.path ?? result?.path;
+  if (typeof path !== "string") return;
+  const requested = workspacePathKey(path);
+  return { grantId: input?.grantId ?? result?.grantId, requested, file: {
+    path: typeof result?.path === "string" ? result.path : requested,
+    ...(typeof result?.hash === "string" ? { hash: result.hash } : {}),
+    ...(typeof result?.version === "string" ? { version: result.version } : {}),
+  } };
 }
 
 /** The tool calls in model messages, in order, each with its result when it has one. */
@@ -140,11 +149,11 @@ export function writtenBatchFiles(input: unknown, output: unknown,
   const grantId = request?.grantId ?? result?.grantId;
   if (!items || typeof grantId !== "string" || (result?.grantId !== undefined && result.grantId !== grantId)) return [];
   const changes = terminalFileChangesSchema.safeParse(result?.fileChanges).data;
-  const versions = new Map(changes?.files.map(file => [file.path, file.after?.hash]));
+  const versions = new Map(changes?.files.map(file => [file.path, file.after]));
   return items.flatMap(item => {
     if (item.outcome !== "written") return [];
-    const hash = versions.get(item.path);
-    return [{ grantId, path: item.path, ...(hash ? { hash } : {}) }];
+    const after = versions.get(item.path);
+    return [{ grantId, path: item.path, ...(after?.hash ? { hash: after.hash } : {}), ...(after?.version ? { version: after.version } : {}) }];
   });
 }
 
@@ -154,7 +163,7 @@ const loggedFileActions = new Set([
 ]);
 
 /** What a call did, for those whose effects outlast the conversation. */
-function logLine({ toolCallId, toolName, input, output }: ToolCall, files: SummaryState["files"]): string | null {
+function logLine({ toolCallId, toolName, input, output }: ToolCall, files: SummaryState["files"], observedPath?: string): string | null {
   const fields = (input ?? {}) as { path?: unknown; command?: unknown };
   const result = (output ?? {}) as { exitCode?: unknown; status?: unknown; created?: unknown; added?: unknown; removed?: unknown; path?: unknown };
   if (toolName === "runTerminalCommand" && typeof fields.command === "string") {
@@ -176,9 +185,11 @@ function logLine({ toolCallId, toolName, input, output }: ToolCall, files: Summa
     const run = typeof change?.runId === "string" ? `; runId=${change.runId}` : "";
     return `${operation} (${status}${run}): ${results}`.slice(0, LOG_LINE_CHARACTERS);
   }
-  if ((toolName === "editProjectFile" || toolName === "editExternalProjectFile") && typeof fields.path === "string") {
-    if (output === undefined || typeof result.path !== "string") return `edit of ${fields.path} did not complete`.slice(0, LOG_LINE_CHARACTERS);
-    return `${result.created ? "created" : "edited"}: ${fields.path} (+${String(result.added ?? 0)} -${String(result.removed ?? 0)})`.slice(0, LOG_LINE_CHARACTERS);
+  if (toolName === "editProjectFile" || toolName === "editExternalProjectFile") {
+    const path = fields.path ?? observedPath;
+    if (typeof path !== "string") return null;
+    if (typeof result.path !== "string" || (toolName === "editProjectFile" && !observedPath)) return `edit of ${path} did not complete`.slice(0, LOG_LINE_CHARACTERS);
+    return `${result.created ? "created" : "edited"}: ${path} (+${String(result.added ?? 0)} -${String(result.removed ?? 0)})`.slice(0, LOG_LINE_CHARACTERS);
   }
   return null;
 }
@@ -223,9 +234,7 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
     const fields = (call.input ?? {}) as { packageId?: unknown };
     const observation = workspaceFileObservation(call);
     if (observation && typeof observation.grantId === "string") {
-      const { result, requested, grantId } = observation;
-      const path = typeof result?.path === "string" ? result.path : requested;
-      files.push({ grantId, path, ...(typeof result?.hash === "string" ? { hash: result.hash } : {}) });
+      files.push({ grantId: observation.grantId, ...observation.file });
     }
     if (call.toolName === "readPluginSkill" && typeof fields.packageId === "string") skills.push(fields.packageId);
     const terminal = terminalRecord(call);
@@ -251,7 +260,7 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
       log.delete(terminal.id);
       log.set(terminal.id, terminal);
     } else {
-      const line = logLine(call, files);
+      const line = logLine(call, files, observation?.file.path);
       if (line) log.set(Symbol(), line);
     }
   }

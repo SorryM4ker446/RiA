@@ -46,7 +46,7 @@ export async function applyBatchEdit(input: Input, owner: ChangeOwner, signal?: 
     apply: async () => {
       const saved = await applyProjectEdit({ ...input.changes[index], path: file.path, grantId: input.grantId, binding: file }, signal,
         { ...owner, requireRecovery: true });
-      return saved.fileChanges.files.map(change => ({ ...change, after: { ...change.after, hash: saved.hash } }));
+      return saved.fileChanges.files.map(change => ({ ...change, after: { ...change.after, hash: saved.hash, version: saved.version } }));
     },
   })), owner, signal);
 }

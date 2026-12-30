@@ -60,6 +60,25 @@ test("a fold avoids restoring a visible workspace file twice without rewriting t
   assert.deepEqual(messages, original);
 });
 
+test("only completed batch writes in this workspace suppress older references during restoration", async () => {
+  const call = { toolName: "editProjectFiles", toolCallId: "batch" };
+  const messages: ModelMessage[] = [
+    { role: "assistant", content: [{ type: "tool-call", ...call, input: { excerpt: "large batch" } }] },
+    { role: "tool", content: [{ type: "tool-result", ...call, output: { type: "json", value: { grantId: "workspace",
+      items: [{ path: file, outcome: "written" }, { path: "other.ts", outcome: "needs-check" }] } } }] },
+  ];
+  for (const workspace of ["workspace", "different"]) {
+    let seen: string[] | undefined;
+    const step = createStepContext({ system: "", budget: contextBudget({ contextLength: 32_000 }),
+      handoff: { state: "Earlier work", calls: [] }, summarize: async () => assert.fail("Already fits"),
+      restoreWorkspace: async () => workspace,
+      restoreAfterFold: async inUse => { seen = [...inUse]; return ""; },
+    });
+    await step.prepare(messages);
+    assert.deepEqual(seen, workspace === "workspace" ? [file] : []);
+  }
+});
+
 test("failed, skipped and pending requests cannot replace a known version or suppress restoration", async () => {
   const earlier = foldIntoState(EMPTY_SUMMARY_STATE, { toolCalls: toolCallsIn(read(file)) });
   const input = { grantId: "workspace", path: aliases[0] };

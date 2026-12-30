@@ -25,8 +25,8 @@ const { preferencesSchema } = await import("@/lib/models/preferences-schema");
 const { commitTurnFold, keepRestoredContext } = await import("@/lib/chat/summary");
 const { buildChatContext } = await import("@/lib/chat/context");
 const { EMPTY_SUMMARY_STATE, foldIntoState, readSummaryState } = await import("@/lib/chat/compaction-state");
-const { changedFiles, restoreReferencedFiles, restoredContext, RESTORED_SHARE } = await import("@/lib/chat/compaction-restore");
-const restoredText = async (params: Parameters<typeof restoredContext>[0]) => (await restoredContext(params)).text;
+const { changedFiles, fileReferences, restoredContext, RESTORED_SHARE } = await import("@/lib/chat/compaction-restore");
+const { readProjectFile } = await import("@/lib/project-files/service");
 const { lookupConversationHistory } = await import("@/lib/chat/history-lookup");
 const { recordedFacts, toolCallsIn } = await import("@/lib/chat/compaction-state");
 const { createCompactionAllowance, summarizeWithInternalAgent } = await import("@/lib/chat/task-summary");
@@ -321,9 +321,7 @@ test("tight context budgets defer specialized tools with intact schemas, validat
   }
 });
 
-test("an exhausted summary restores the current contents of a named file even when its draft dropped the value", async t => {
-  // Allow the short draft to fit alongside the restored file. The tighter
-  // budget case below exercises keeping the file alone when the draft cannot fit.
+for (const prompt of ["Verify release-contract.txt.", "请不要再读取release-contract.txt。", "Cita «release-contract.txt» sin abrir el archivo."]) test("an incomplete summary supplies historical references only: " + prompt, async t => {
   const { chat, covered } = await summaryWithGap(36_000);
   const settings = await getModelPreferences();
   await saveModelPreferences({ ...settings, callLimits: { ...settings.callLimits, compactionCallsPerTurn: 1 } });
@@ -346,10 +344,10 @@ test("an exhausted summary restores the current contents of a named file even wh
       throw new Error("background summary unavailable");
     });
     const prompts = answers(t);
-    assert.match(await wireText(await post({ chatId: chat.id, messages: [...await loaded(chat.id), latest(`Verify ${file}.`)] })), /Answered/);
+    assert.match(await wireText(await post({ chatId: chat.id, messages: [...await loaded(chat.id), latest(prompt)] })), /Answered/);
     assert.match(prompts[0], /Incomplete summary from completed batches[\s\S]*preparing a release/);
-    assert.match(prompts[0], /File release-contract\.txt as read for this request:[\s\S]*RELEASE-CURRENT-792/);
-    assert.doesNotMatch(prompts[0], /UNREQUESTED-FILE-BODY/);
+    assert.match(prompts[0], /Historical workspace references only[\s\S]*release-contract\.txt[\s\S]*previousHash.*old/);
+    assert.doesNotMatch(prompts[0], /RELEASE-CURRENT-792|UNREQUESTED-FILE-BODY/);
     await compactionsSettled();
     assert.equal((await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).summaryUpToMessageId, covered.id);
   } finally {
@@ -944,7 +942,7 @@ test("there is one summary: it leads the prompt, and tool work folded during a t
   assert.deepEqual(JSON.parse(after.summaryState!).skills, ["pkg"], "what to put back carries over");
 });
 
-test("extending a summary never replays an older file version over the restored one", async t => {
+test("extending a summary never replays an older file version over a later observation", async t => {
   const chat = await db.chat.create({ data: { title: "Restored version" } });
   const read = { toolName: "readProjectFile", toolCallId: "read", state: "output-available" as const,
     input: { grantId: "g", path: "a.ts" }, output: { path: "a.ts", hash: "old" } };
@@ -954,9 +952,8 @@ test("extending a summary never replays an older file version over the restored 
   await db.message.create({ data: { chatId: chat.id, role: "user", content: "Continue", createdAt: new Date(2000) } });
   const summary = "[Task state v1]\nRead the file";
   assert.ok(await commitTurnFold({ chatId: chat.id, historyRevision: chat.historyRevision, expected: null, summary,
-    change: { calls: ["read"], toolCalls: [read] }, modelId: "openrouter:m" }));
-  assert.ok(await keepRestoredContext({ chatId: chat.id, expected: summary, restored: { text: "New contents", workspaceId: null, version: 1 },
-    seen: [{ grantId: "g", path: "a.ts", hash: "new" }] }));
+    change: { calls: ["read"], toolCalls: [read, { ...read, toolCallId: "later", output: { path: "a.ts", hash: "new" } }] }, modelId: "openrouter:m" }));
+  assert.ok(await keepRestoredContext({ chatId: chat.id, expected: summary, restored: { text: "Reference", workspaceId: null, version: 2 } }));
   t.mock.method(languageModel, "doGenerate", async () => summaryAnswer("Earlier work"));
   assert.equal((await compactOnRequest({ chatId: chat.id })).status, "compacted");
   const state = readSummaryState((await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).summaryState);
@@ -964,7 +961,7 @@ test("extending a summary never replays an older file version over the restored 
   assert.deepEqual(state.calls, []);
 });
 
-test("after a fold the files in use come back as they are now, within bounds, and only from this conversation's folder", async () => {
+test("after a fold only file references come back, within bounds, and only from this conversation's folder", async () => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-restore-")));
   try {
     writeFileSync(join(root, "small.ts"), "export const answer = 42;\n");
@@ -974,23 +971,24 @@ test("after a fold the files in use come back as they are now, within bounds, an
     const state = foldIntoState(EMPTY_SUMMARY_STATE, { toolCalls: ["small.ts", "large.ts", "shown.ts", "deleted.ts"].map(path => ({ toolName: "readProjectFile", input: { grantId: grant.id, path } })).concat([{ toolName: "readProjectFile", input: { grantId: "another-folder", path: "other.ts" } }]) });
     const inputTokens = 181_000;
     const inUse = new Set(["shown.ts"]);
-    const text = await restoredText({ state, inUse, workspaceId: grant.id, allowFiles: true, allowSkills: true, inputTokens });
-    assert.match(text, /File small\.ts as it was when this summary was written:\nexport const answer = 42/);
-    assert.match(text, /Referenced file: large\.ts/);
-    assert.doesNotMatch(text, /1234567890/, "a large file comes back as a reference");
+    const text = await restoredContext({ state, inUse, workspaceId: grant.id, allowFiles: true, allowSkills: true, inputTokens });
+    assert.match(text, /small\.ts/);
+    assert.match(text, /large\.ts/);
+    assert.doesNotMatch(text, /1234567890|export const answer/);
     assert.doesNotMatch(text, /shown\.ts|already in the conversation/, "what is still in the conversation is not repeated");
     assert.doesNotMatch(text, /deleted\.ts|other\.ts/);
-    assert.equal(await restoredText({ state, inUse, workspaceId: grant.id, allowFiles: false, allowSkills: true, inputTokens }), "", "a template without file access gets none");
-    assert.equal(await restoredText({ state, inUse, workspaceId: null, allowFiles: true, allowSkills: true, inputTokens }), "");
+    assert.equal(await restoredContext({ state, inUse, workspaceId: grant.id, allowFiles: false, allowSkills: true, inputTokens }), "", "a template without file access gets none");
+    assert.equal(await restoredContext({ state, inUse, workspaceId: null, allowFiles: true, allowSkills: true, inputTokens }), "");
     const many = foldIntoState(EMPTY_SUMMARY_STATE, { toolCalls: Array.from({ length: 8 }, (_, index) => { writeFileSync(join(root, `f${index}.ts`), `file ${index}\n`); return { toolName: "editProjectFile", input: { grantId: grant.id, path: `f${index}.ts` } }; }) });
-    const recent = await restoredText({ state: many, inUse: new Set(), workspaceId: grant.id, allowFiles: true, allowSkills: false, inputTokens });
-    assert.equal(recent.match(/as it was when this summary was written/g)?.length, 5, "the five most recent");
+    const recent = await restoredContext({ state: many, inUse: new Set(), workspaceId: grant.id, allowFiles: true, allowSkills: false, inputTokens });
+    assert.equal(recent.match(/f\d\.ts/g)?.length, 5, "the five most recent");
     assert.match(recent, /f7\.ts/); assert.doesNotMatch(recent, /f2\.ts/);
-    // On a small window the same files cannot all come back, or the request could never be sent.
+    // Size changes on disk do not affect the number of references.
     for (let index = 0; index < 5; index++) writeFileSync(join(root, `f${index + 3}.ts`), `const value = ${"1234567890".repeat(100)};\n`);
-    const tight = await restoredText({ state: many, inUse: new Set(), workspaceId: grant.id, allowFiles: true, allowSkills: false, inputTokens: 15_000 });
+    const tight = await restoredContext({ state: many, inUse: new Set(), workspaceId: grant.id, allowFiles: true, allowSkills: false, inputTokens: 15_000 });
     assert.ok(estimateTextTokens(tight) <= 15_000 * RESTORED_SHARE, `used ${estimateTextTokens(tight)}`);
-    assert.match(tight, /Referenced file/, "what does not fit goes back as a path");
+    assert.match(tight, /Historical workspace references/);
+    assert.doesNotMatch(tight, /1234567890/);
     assert.equal(tight.match(/f\d\.ts/g)?.length, 5, "every file is still named");
     await revokeGrant(grant.id);
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -1003,12 +1001,12 @@ test("the skills used before a fold come back within their limits, and only whil
   await db.pluginPackage.create({ data: { id: "p2", packageId: "pkg.large", manifest: manifest("pkg.large", 350), digest: "b", enabled: true } });
   await db.pluginPackage.create({ data: { id: "p3", packageId: "pkg.disabled", manifest: manifest("pkg.disabled", 20), digest: "c", enabled: false } });
   const state = foldIntoState(EMPTY_SUMMARY_STATE, { toolCalls: ["pkg.small", "pkg.large", "pkg.disabled", "pkg.missing"].map(packageId => ({ toolName: "readPluginSkill", input: { packageId } })) });
-  const restore = (inputTokens: number) => restoredText({ state, inUse: new Set(), workspaceId: null, allowFiles: true, allowSkills: true, inputTokens });
+  const restore = (inputTokens: number) => restoredContext({ state, inUse: new Set(), workspaceId: null, allowFiles: true, allowSkills: true, inputTokens });
   const text = await restore(181_000);
   assert.match(text, /START-OF-pkg\.small/);
   assert.match(text, /START-OF-pkg\.large/);
   assert.doesNotMatch(text, /pkg\.disabled|pkg\.missing/, "a skill since disabled is not brought back");
-  assert.equal(await restoredText({ state, inUse: new Set(), workspaceId: null, allowFiles: true, allowSkills: false, inputTokens: 181_000 }), "");
+  assert.equal(await restoredContext({ state, inUse: new Set(), workspaceId: null, allowFiles: true, allowSkills: false, inputTokens: 181_000 }), "");
   const tight = await restore(2_000);
   assert.ok(estimateTextTokens(tight) <= 2_000 * RESTORED_SHARE, `used ${estimateTextTokens(tight)}`);
   assert.match(tight, /cut to fit/);
@@ -1041,19 +1039,20 @@ test("switching windows rebuilds the restore snapshot with the receiving input b
   const large = contextBudget({ contextLength: 128_000 }), small = contextBudget({ contextLength: 12_000 });
   const budgets: number[] = [];
   const manager = createStepContext({
-    budget: large, system: "system", handoff: { state: "Earlier", calls: [], restored: { version: 1, workspaceId: grant.id, text: "legacy" } },
+    budget: large, system: "system", handoff: { state: "Earlier", calls: [], restored: { version: 2, workspaceId: grant.id, text: "legacy" } },
     restoreWorkspace: async () => grant.id, summarize: async () => "Earlier",
     restoreAfterFold: async (inUse, workspaceId, inputTokens) => {
       budgets.push(inputTokens);
-      return restoredText({ state, inUse, workspaceId, inputTokens, allowFiles: true, allowSkills: false });
+      return restoredContext({ state, inUse, workspaceId, inputTokens, allowFiles: true, allowSkills: false });
     },
   });
   const messages: ModelMessage[] = [{ role: "user", content: "Continue" }];
   const prepare = async () => JSON.stringify((await manager.prepare(messages)).messages);
-  assert.match(await prepare(), /ORIGINAL/);
+  assert.match(await prepare(), /source\.txt/);
+  assert.doesNotMatch(await prepare(), /ORIGINAL|legacy/);
   manager.retarget(small);
   const limited = await prepare();
-  assert.match(limited, /Referenced file: source.txt/);
+  assert.match(limited, /source\.txt/);
   assert.doesNotMatch(limited, /ORIGINAL/);
   assert.equal(await prepare(), limited);
   const history: ModelMessage[] = [{ role: "user", content: "Older" }, { role: "assistant", content: "2".repeat(9000) }, ...messages];
@@ -1061,11 +1060,12 @@ test("switching windows rebuilds the restore snapshot with the receiving input b
   assert.equal(manager.report.compactions, 1);
   manager.retarget(large);
   const expanded = await manager.prepare(history);
-  assert.match(JSON.stringify(expanded.messages), /ORIGINAL/);
+  assert.match(JSON.stringify(expanded.messages), /source\.txt/);
+  assert.doesNotMatch(JSON.stringify(expanded.messages), /ORIGINAL/);
   assert.deepEqual(budgets, [large.inputTokens, small.inputTokens, small.inputTokens, large.inputTokens]);
 });
 
-test("only the restore snapshot actually sent to the answering model advances file evidence", async () => {
+test("only the reference snapshot actually sent to the answering model is saved", async () => {
   const saved: string[] = [];
   const manager = createStepContext({
     budget: contextBudget({ contextLength: 10_000 }), system: "system", handoff: { state: "Prior work", calls: [] },
@@ -1142,36 +1142,36 @@ test("an optional summary draft does not push a fitting prompt into another fold
   assert.ok(manager.report.estimatedInputTokens < budget.triggerTokens);
 });
 
-test("budget pressure drops an oversized draft before the current contents of a requested file", async () => {
+test("budget pressure drops an oversized draft before historical file references", async () => {
   const budget = contextBudget({ contextLength: 4096, maxOutputTokens: 512 });
   const system = "system";
   const message: ModelMessage = { role: "user", content: "Verify release.txt. " + " earlier evidence".repeat(400) };
   while (estimateContextTokens({ system, messages: [message] }) < budget.triggerTokens - 50) message.content += " evidence";
   const manager = createStepContext({ budget, system, restoreWorkspace: async () => "active-workspace",
-    partialHistory: { draft: "OLD-DRAFT 0123456789 ".repeat(300), files: { text: "File release.txt as read for this request:\nCURRENT-RELEASE-792", workspaceId: "active-workspace" } },
+    partialHistory: { draft: "OLD-DRAFT 0123456789 ".repeat(300), files: { text: "Historical workspace references only\nrelease.txt HASH-792", workspaceId: "active-workspace" } },
     summarize: async () => { throw new Error("the draft must not trigger a new summary"); } });
   const { messages } = await manager.prepare([message]);
-  assert.match(JSON.stringify(messages[0]), /File release\.txt as read for this request.*CURRENT-RELEASE-792/);
+  assert.match(JSON.stringify(messages[0]), /Historical workspace references only.*release\.txt HASH-792/);
   assert.doesNotMatch(JSON.stringify(messages[0]), /OLD-DRAFT/);
   assert.equal(messages.at(-1), message);
   assert.equal(manager.report.compactions, 0);
   assert.ok(manager.report.estimatedInputTokens <= budget.inputTokens);
 });
 
-test("a workspace switch after preparing a draft prevents submission of restored file contents", async () => {
+test("a workspace switch after preparing a draft prevents submission of restored file references", async () => {
   let workspaceId: string | null = "first-workspace";
   const manager = createStepContext({ budget: contextBudget({ contextLength: 16_000 }), system: "system", summarize: async () => "unused",
-    partialHistory: { draft: "SUMMARY-DRAFT", files: { text: "WORKSPACE-FILE-CONTENTS", workspaceId } },
+    partialHistory: { draft: "SUMMARY-DRAFT", files: { text: "WORKSPACE-FILE-REFERENCES", workspaceId } },
     restoreWorkspace: async () => workspaceId });
   const input: ModelMessage[] = [{ role: "user", content: "Continue" }];
-  assert.match(JSON.stringify((await manager.prepare(input)).messages), /WORKSPACE-FILE-CONTENTS/);
+  assert.match(JSON.stringify((await manager.prepare(input)).messages), /WORKSPACE-FILE-REFERENCES/);
   await manager.authorizeRestoredContext();
 
   workspaceId = "next-workspace";
   await assert.rejects(() => manager.authorizeRestoredContext(), { code: "FORBIDDEN" });
   const updated = JSON.stringify((await manager.prepare(input)).messages);
   assert.match(updated, /SUMMARY-DRAFT/);
-  assert.doesNotMatch(updated, /WORKSPACE-FILE-CONTENTS/);
+  assert.doesNotMatch(updated, /WORKSPACE-FILE-REFERENCES/);
   await manager.authorizeRestoredContext();
 });
 
@@ -1402,7 +1402,7 @@ test("a fold offers the conversation only when nothing in it is still waiting fo
   assert.equal(offered.at(-1), undefined);
 });
 
-test("what was put back is read once and sent unchanged, and a later change is reported instead", async () => {
+test("restored references preserve earlier hashes and report later changes without loading new content", async () => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-restore-")));
   try {
     writeFileSync(join(root, "old.ts"), "first version\n");
@@ -1412,25 +1412,26 @@ test("what was put back is read once and sent unchanged, and a later change is r
     const state = foldIntoState(EMPTY_SUMMARY_STATE, { toolCalls: ["newer.ts", "old.ts"].map(path => ({ toolName: "readProjectFile", input: { grantId: grant.id, path }, output: { hash: "old" } })) });
     assert.deepEqual(state.files.map(file => file.hash), ["old", "old"]);
     const first = await restoredContext({ state, inUse: new Set(), workspaceId: grant.id, allowFiles: true, allowSkills: false, inputTokens: 181_000 });
-    assert.ok(first.text.indexOf("File newer.ts") < first.text.indexOf("File old.ts"), "the most recently modified first, though it was read earlier");
-    assert.equal(first.seen.length, 2);
+    assert.ok(first.indexOf("newer.ts") < first.indexOf("old.ts"), "the most recently modified first, though it was read earlier");
+    assert.equal(first.match(/previousHash":"old/g)?.length, 2);
+    const read = (path: string) => readProjectFile({ grantId: grant.id, path, startLine: 1, lineCount: 1 });
+    const seen = new Map(await Promise.all(state.files.map(async file => [file.path, await read(file.path)] as const)));
     let reads = 0;
     let workspaceId: string | null = grant.id;
     const manager = createStepContext({ budget: contextBudget({ contextLength: 200_000 }), system: "system", summarize: async () => "unused",
-      handoff: { state: "the summary", calls: [], restored: { version: 1, text: first.text, workspaceId, inputTokens: contextBudget({ contextLength: 200_000 }).inputTokens } },
+      handoff: { state: "the summary", calls: [], restored: { version: 2, text: first, workspaceId, inputTokens: contextBudget({ contextLength: 200_000 }).inputTokens } },
       restoreWorkspace: async () => workspaceId, restoreAfterFold: async (_inUse, workspaceId) => { reads++; return workspaceId === grant.id ? "read again" : ""; } });
     writeFileSync(join(root, "old.ts"), "second version\n");
     const { messages } = await manager.prepare([{ role: "user", content: "go" }]);
     assert.equal(reads, 0);
-    assert.match(messages[0].content as string, /first version/, "the same bytes as when the summary was written");
-
-    const seen = new Map(first.seen.map(file => [file.path, file.hash!]));
+    assert.match(messages[0].content as string, /old\.ts/);
+    assert.doesNotMatch(messages[0].content as string, /first version|second version/);
     const note = await changedFiles({ seen, grantId: grant.id });
     assert.match(note, /old\.ts \(changed\)/);
     assert.doesNotMatch(note, /newer\.ts/, "an unchanged file says nothing");
     rmSync(join(root, "newer.ts"));
     assert.match(await changedFiles({ seen, grantId: grant.id }), /newer\.ts \(no longer exists\)/);
-    assert.equal(await changedFiles({ seen: new Map([["old.ts", readProjectHash(root, "old.ts")]]), grantId: grant.id }), "", "the model's own latest view is not news");
+    assert.equal(await changedFiles({ seen: new Map([["old.ts", await read("old.ts")]]), grantId: grant.id }), "", "the model's own latest view is not news");
     await revokeGrant(grant.id);
     workspaceId = null;
     await assert.rejects(() => manager.authorizeRestoredContext(), { code: "FORBIDDEN" });
@@ -1440,7 +1441,7 @@ test("what was put back is read once and sent unchanged, and a later change is r
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("the next chat request restores the five most recently modified files from its active workspace", async t => {
+test("the next chat request names the five most recently modified files from its active workspace", async t => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-restore-")));
   const other = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-restore-")));
   const grant = await createGrant({ path: root }), nextGrant = await createGrant({ path: other });
@@ -1459,7 +1460,7 @@ test("the next chat request restores the five most recently modified files from 
       writeFileSync(join(root, path), `RECENT-NOTE-${index}\n`);
       return { grantId: grant.id, path };
     });
-    const files = [...[grant, nextGrant].map(item => ({ grantId: item.id, path })), { grantId: grant.id, path: earlier }, ...newer];
+    const files = [...[grant, nextGrant].map(item => ({ grantId: item.id, path, hash: item.id === grant.id ? "previous-a" : "previous-b" })), { grantId: grant.id, path: earlier }, ...newer];
     assert.equal(readSummaryState(JSON.stringify({ restored: "UNSCOPED-LEGACY-CONTENT" })).restored, undefined);
     await db.chat.update({ where: { id: chat.id }, data: { summary, summaryRevision: 0, summaryUpToMessageId: boundary.id,
       summaryState: JSON.stringify({ ...EMPTY_SUMMARY_STATE, files, restored: { workspaceId: grant.id, text: "STALE-RESTORE-ORDER" } }) } });
@@ -1472,24 +1473,24 @@ test("the next chat request restores the five most recently modified files from 
     };
     const saved = async () => readSummaryState((await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).summaryState);
     const first = await ask("on-first-workspace");
-    assert.match(first, /FIRST-WORKSPACE-CONTRACT/);
-    assert.equal(first.match(/RECENT-NOTE-/g)?.length, 4);
-    assert.doesNotMatch(first, /STALE-RESTORE-ORDER|SECOND-WORKSPACE-CONTRACT|EARLIER-FILE-BODY/);
+    assert.match(first, /previous-a/);
+    assert.equal(first.match(/note-\d\.txt/g)?.length, 4);
+    assert.doesNotMatch(first, /STALE-RESTORE-ORDER|previous-b|FIRST-WORKSPACE-CONTRACT|SECOND-WORKSPACE-CONTRACT|EARLIER-FILE-BODY|RECENT-NOTE-/);
     const firstSnapshot = (await saved()).restored!;
     assert.equal(firstSnapshot.workspaceId, grant.id);
 
     await updateConversation(chat.id, { workspaceGrantId: nextGrant.id });
-    assert.equal(await keepRestoredContext({ chatId: chat.id, expected: summary, restored: firstSnapshot, seen: [] }), false);
+    assert.equal(await keepRestoredContext({ chatId: chat.id, expected: summary, restored: firstSnapshot }), false);
     const second = await ask("on-second-workspace");
-    assert.match(second, /SECOND-WORKSPACE-CONTRACT/);
-    assert.doesNotMatch(second, /FIRST-WORKSPACE-CONTRACT/);
+    assert.match(second, /previous-b/);
+    assert.doesNotMatch(second, /previous-a|FIRST-WORKSPACE-CONTRACT|SECOND-WORKSPACE-CONTRACT/);
     assert.equal((await saved()).restored?.workspaceId, nextGrant.id);
 
     await revokeGrant(nextGrant.id);
     const revoked = await ask("after-revocation");
-    assert.doesNotMatch(revoked, /FIRST-WORKSPACE-CONTRACT|SECOND-WORKSPACE-CONTRACT/);
+    assert.doesNotMatch(revoked, /previous-[ab]|FIRST-WORKSPACE-CONTRACT|SECOND-WORKSPACE-CONTRACT/);
     assert.match(revoked, /Earlier work completed/);
-    assert.deepEqual((await saved()).restored, { version: 1, workspaceId: null, text: "", inputTokens: firstSnapshot.inputTokens });
+    assert.deepEqual((await saved()).restored, { version: 2, workspaceId: null, text: "", inputTokens: firstSnapshot.inputTokens });
   } finally {
     await revokeGrant(grant.id);
     await revokeGrant(nextGrant.id);
@@ -1506,17 +1507,11 @@ test("a legacy restore that repeats AGENTS.md is rebuilt without losing other fi
     writeFileSync(join(root, "contract.txt"), "OTHER-RESTORED-BODY\n");
     const files = ["AGENTS.md", "contract.txt"].map(path => ({ path, grantId: grant.id }));
     const source = { ...files[0], hash: readProjectHash(root, "AGENTS.md") };
-    const draft = await restoreReferencedFiles({ files, workspaceId: grant.id, request: "Check AGENTS.md and contract.txt.", inputTokens: 32_000, projectInstructions: source });
-    assert.doesNotMatch(draft, /CURRENT-AGENTS-BODY/);
-    assert.match(draft, /OTHER-RESTORED-BODY/);
-    for (const name of ["./contract.txt", ".\\contract.txt", "./.\\contract.txt"]) {
-      const text = await restoreReferencedFiles({ files, workspaceId: grant.id, request: "Check ./AGENTS.md and " + name, inputTokens: 32_000, projectInstructions: source });
-      assert.match(text, /OTHER-RESTORED-BODY/);
-      assert.doesNotMatch(text, /CURRENT-AGENTS-BODY/);
-    }
-    for (const name of ["../contract.txt", "other/./contract.txt", "C:\\.\\contract.txt", ".//contract.txt"]) {
-      assert.equal(await restoreReferencedFiles({ files, workspaceId: grant.id, request: "Check " + name, inputTokens: 32_000 }), "");
-    }
+    const draft = await fileReferences({ files, workspaceId: grant.id, tokens: 1000, projectInstructions: source });
+    assert.match(draft, /contract\.txt/);
+    assert.doesNotMatch(draft, /AGENTS\.md|CURRENT-AGENTS-BODY|OTHER-RESTORED-BODY/);
+    assert.equal(await fileReferences({ files, workspaceId: grant.id, tokens: 1 }), "");
+    assert.equal(await fileReferences({ files, workspaceId: "other", tokens: 1000 }), "");
 
     const chat = await db.chat.create({ data: { title: "Restore with AGENTS.md", workspaceGrantId: grant.id, ephemeral: true } });
     const boundary = await db.message.create({ data: { chatId: chat.id, role: "assistant", content: "Earlier work completed.", createdAt: new Date(1000) } });
@@ -1527,7 +1522,8 @@ test("a legacy restore that repeats AGENTS.md is rebuilt without losing other fi
     const response = await post({ chatId: chat.id, messages: [{ ...latest("Continue the project."), id: "restore-project-once" }] });
     assert.match(await wireText(response), /Answered/);
     assert.equal(prompts.at(-1)!.split("CURRENT-AGENTS-BODY").length - 1, 1);
-    assert.match(prompts.at(-1)!, /OTHER-RESTORED-BODY/);
+    assert.match(prompts.at(-1)!, /contract\.txt/);
+    assert.doesNotMatch(prompts.at(-1)!, /OTHER-RESTORED-BODY/);
     assert.doesNotMatch(prompts.at(-1)!, /LEGACY-AGENTS-REPETITION/);
     const cached = readSummaryState((await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).summaryState).restored;
     assert.equal(cached?.projectInstructionsPath, "AGENTS.md");
@@ -1537,7 +1533,8 @@ test("a legacy restore that repeats AGENTS.md is rebuilt without losing other fi
     const next = await post({ chatId: chat.id, messages: [{ ...latest("Continue after the file was removed."), id: "restore-after-project-removal" }] });
     assert.match(await wireText(next), /Answered/);
     assert.doesNotMatch(prompts.at(-1)!, /CURRENT-AGENTS-BODY|LEGACY-AGENTS-REPETITION/);
-    assert.match(prompts.at(-1)!, /OTHER-RESTORED-BODY/);
+    assert.match(prompts.at(-1)!, /contract\.txt/);
+    assert.doesNotMatch(prompts.at(-1)!, /OTHER-RESTORED-BODY/);
     assert.equal(readSummaryState((await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).summaryState).restored?.projectInstructionsPath, undefined);
   } finally {
     await revokeGrant(grant.id);
@@ -1550,7 +1547,7 @@ test("an exact record of what was done travels under the summary, written by no 
     { role: "assistant", content: [{ type: "tool-call", toolName: "runTerminalCommand", toolCallId: "run", input: { command: "npm test" } }, { type: "tool-call", toolName: "editProjectFile", toolCallId: "edit", input: { grantId: "g", path: "a.ts" } }] },
     { role: "tool", content: [{ type: "tool-result", toolName: "runTerminalCommand", toolCallId: "run", output: { type: "json", value: { exitCode: 2 } } }, { type: "tool-result", toolName: "editProjectFile", toolCallId: "edit", output: { type: "json", value: { path: "a.ts", created: false, added: 3, removed: 1, hash: "h1" } } }] },
   ];
-  const state = foldIntoState({ ...EMPTY_SUMMARY_STATE, restored: { version: 1, text: "from the summary before", workspaceId: null } }, { toolCalls: toolCallsIn(messages) });
+  const state = foldIntoState({ ...EMPTY_SUMMARY_STATE, restored: { version: 2, text: "from the summary before", workspaceId: null } }, { toolCalls: toolCallsIn(messages) });
   assert.equal(state.restored, undefined, "what was put back belonged to the summary before");
   assert.equal(state.files[0].hash, "h1");
   assert.match(recordedFacts(state), /ran: npm test -> exit 2; toolCallId=/);

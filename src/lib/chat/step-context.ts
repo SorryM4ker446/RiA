@@ -7,7 +7,7 @@ import { REQUEST_CONTEXT_HEADER, type ContextReport } from "./context-report";
 import { historicalToolText, historyTextExcerpt, shownExcerptCharacters, summaryRecordCharacters, TOOL_HISTORY_CHARACTERS } from "./tool-history";
 import { projectInstructionReadReference, readEvidence, readEvidenceReference } from "./tool-read-evidence";
 import { scopedRulePath, stepImageStats } from "./step-parts";
-import { toolCallsIn, workspaceFileObservation, type RestoredContextSnapshot, type SummaryState } from "./compaction-state";
+import { toolCallsIn, workspaceFileObservation, writtenBatchFiles, type RestoredContextSnapshot, type SummaryState } from "./compaction-state";
 import { issuedReportCursor, reportSearchProgress, type Search, type ReportSearchSource } from "./compaction-report-search";
 import { differentConditions, type VisibleCalculation } from "@/lib/agents/report-context";
 import { reportWithHeldActions } from "@/lib/agents/report-status";
@@ -184,9 +184,9 @@ export function createStepContext(params: {
   onRestored?: (restored: RestoredContextSnapshot) => void;
   /** A returned write must settle before reading the newly covered user statements. */
   onFold?: (fold: { state: string; calls: string[]; coveredTurns: number; evidence: ModelMessage[]; degraded: boolean }) => void | Promise<unknown>;
-  /** What to put back under a new summary: files and skills out of view, given the files still in view. */
+  /** What to put back under a new summary: references to files out of view, and active skills. */
   restoreAfterFold?: (inUse: Set<string>, workspaceId: string | null, inputTokens: number) => Promise<string>;
-  /** The active grant the current request can restore files from. */
+  /** The grant needed to include workspace file references. */
   restoreWorkspace?: () => Promise<string | null>;
 }) {
   // The window being planned for. It changes once if the fallback model takes
@@ -216,12 +216,15 @@ export function createStepContext(params: {
     for (const call of toolCallsIn(render(messages, ""))) {
       const observation = workspaceFileObservation(call);
       if (observation && (!workspaceId || observation.grantId === workspaceId)) inUse.add(observation.requested);
+      if (call.toolName === "editProjectFiles") {
+        for (const file of writtenBatchFiles(call.input, call.output)) if (file.grantId === workspaceId) inUse.add(file.path);
+      }
     }
     const text = await params.restoreAfterFold(inUse, workspaceId, budget.inputTokens).catch(() => { params.signal?.throwIfAborted(); return undefined; });
     const current = workspaceId === null || await restoreWorkspace() === workspaceId;
     params.signal?.throwIfAborted();
     const next: RestoredContextSnapshot | undefined = text !== undefined && current
-      ? { version: 1, text, workspaceId, inputTokens: budget.inputTokens, ...(projectInstructionsPath ? { projectInstructionsPath } : {}) } : undefined;
+      ? { version: 2, text, workspaceId, inputTokens: budget.inputTokens, ...(projectInstructionsPath ? { projectInstructionsPath } : {}) } : undefined;
     if (restored?.text !== next?.text) version++;
     restored = next;
     pendingRestore = report.degraded ? undefined : restored;
@@ -567,7 +570,7 @@ export function createStepContext(params: {
       prepared = render(messages);
     };
     const trimPartialHistory = () => {
-      // The current contents of a requested file take priority over a draft.
+      // Keep compact file references if the accompanying draft no longer fits.
       partialHistory = partialHistory?.files && partialHistory.draft ? { files: partialHistory.files, draft: "" } : undefined;
       version++;
       prepared = render(messages);

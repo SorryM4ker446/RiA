@@ -39,7 +39,7 @@ import { storedSummary } from "./model-context";
 import type { ContextReport } from "./context-report";
 import { stepImageStats } from "./step-parts";
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
-import { EMPTY_SUMMARY_STATE, foldIntoState, recordedFacts, toolCallsIn, type SummaryState } from "./compaction-state";
+import { EMPTY_SUMMARY_STATE, foldIntoState, recordedFacts, toolCallsIn } from "./compaction-state";
 import { restoredContext } from "./compaction-restore";
 import { conversationWorkspace, requireConversationWorkspace } from "@/lib/local-files/workspace";
 import { instructionReadLimit, type ProjectInstructions } from "@/lib/local-files/project-instructions";
@@ -375,7 +375,6 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
   // request, or this turn resuming after an approval, does not pay for the work again.
   let keptSummary = stored?.summary ?? null, summaryModel = "", foldState = stored?.state ?? EMPTY_SUMMARY_STATE;
   let foldWrites: Promise<unknown> = Promise.resolve();
-  let restoredSeen: SummaryState["files"] = [];
   const stepContext = createStepContext({ budget, system: systemPrompt + projectPrompt, signal, calibration, projectInstructionsFile: projectFile,
     sizes: { skills: params.skillsPrompt, projectInstructions: projectPrompt },
     handoff: stored ? { state: stored.summary, calls: stored.state.calls, restored: toolsEnabled ? stored.state.restored : undefined } : null,
@@ -410,16 +409,12 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     }),
     ...(toolsEnabled ? {
       restoreWorkspace: async () => tools?.readProjectFile ? (await conversationWorkspace(chat.id))?.id ?? null : null,
-      restoreAfterFold: async (inUse: Set<string>, workspaceId: string | null, inputTokens: number) => {
-        const { text, seen } = await restoredContext({ state: foldState, inUse, signal, inputTokens, allowSkills: true,
-          workspaceId, allowFiles: workspaceId !== null, projectInstructions: projectFile });
-        restoredSeen = seen;
-        return text;
-      },
+      restoreAfterFold: (inUse: Set<string>, workspaceId: string | null, inputTokens: number) =>
+        restoredContext({ state: foldState, inUse, signal, inputTokens, allowSkills: true,
+          workspaceId, allowFiles: workspaceId !== null, projectInstructions: projectFile }),
       onRestored: restored => {
-        const seen = restoredSeen;
         if (input.regenerationSnapshot) return;
-        foldWrites = foldWrites.then(async () => { if (keptSummary) await keepRestoredContext({ chatId: chat.id, expected: keptSummary, restored, seen }); }).catch(() => console.error("chat.fold.save.failed"));
+        foldWrites = foldWrites.then(async () => { if (keptSummary) await keepRestoredContext({ chatId: chat.id, expected: keptSummary, restored }); }).catch(() => console.error("chat.fold.save.failed"));
       },
     } : {}),
     onFold: fold => {

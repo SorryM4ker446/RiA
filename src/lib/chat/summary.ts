@@ -223,15 +223,13 @@ export async function commitTurnFold(params: { chatId: string; historyRevision: 
 /**
  * Keeps the restored content while it still belongs to this summary and workspace.
  */
-export async function keepRestoredContext(params: { chatId: string; expected: string; restored: RestoredContextSnapshot; seen: SummaryState["files"] }) {
+export async function keepRestoredContext(params: { chatId: string; expected: string; restored: RestoredContextSnapshot }) {
   return db.$transaction(async tx => {
     const chat = await tx.chat.findUnique({ where: { id: params.chatId } });
     if (!chat || chat.summary !== params.expected || chat.summaryRevision !== chat.historyRevision) return false;
     if (params.restored.workspaceId !== null && (await conversationWorkspace(chat.id, tx))?.id !== params.restored.workspaceId) return false;
     const state = readSummaryState(chat.summaryState);
-    const seen = new Map(params.seen.map(file => [`${file.grantId}\n${file.path}`, file.hash]));
-    await tx.chat.update({ where: { id: chat.id }, data: { summaryState: JSON.stringify({ ...state, restored: params.restored,
-      files: state.files.map(file => seen.get(`${file.grantId}\n${file.path}`) ? { ...file, hash: seen.get(`${file.grantId}\n${file.path}`) } : file) } satisfies SummaryState) } });
+    await tx.chat.update({ where: { id: chat.id }, data: { summaryState: JSON.stringify({ ...state, restored: params.restored } satisfies SummaryState) } });
     return true;
   });
 }
@@ -256,7 +254,7 @@ function summaryRecord(message: { id: string; role: string; content: string }, f
   // in-stream compactor uses; the summarizer batches long records itself.
   if (assistant) {
     // Once the boundary passes a folded call, retire its ID. Replaying its
-    // result into the file ledger could replace a newer restored version.
+    // result into the file ledger could replace a newer recorded version.
     const added = assistant.tools.filter(tool => !folded.delete(tool.toolCallId));
     toolCalls.push(...added);
     const updates = appliedInstructions(assistant.steering).map((text, index) =>

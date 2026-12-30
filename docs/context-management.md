@@ -118,9 +118,16 @@ is counted alone. A forced final answer carries no tools. Parameter descriptions
 validation and approval checks stay intact. The plan stays stable within a turn,
 including during provider fallback, and is rebuilt on the next request.
 
-Picture IDs and source messages stay available after compaction. Earlier pictures
-generally travel as references. A visual question can read their saved pixels with
-`readConversationHistory` and `imageIds`. The step attaches the result only when
+Picture IDs and source messages stay available after compaction. For uploaded and
+generated pictures, a visual question can retrieve saved pixels with
+`readConversationHistory` and `imageIds`. For previous local image reads, RiA can
+provide recent source references within the current workspace and tool permissions,
+including the path, version label and PDF page when applicable. Mentioning a name
+or referring to a previous image in prose does not attach its pixels. The model
+can use the indicated file tool to inspect the current file if the request calls
+for it. A different source version means the file may have changed. Explicit
+attachments and user-selected workspace previews still accompany the request.
+The step attaches the result only when
 the active model can see images, keeping each picture with its ID. Current
 attachments take priority and repeated IDs share one visual payload per step.
 The saved context report records the actual image count, estimated visual tokens
@@ -221,21 +228,23 @@ After a fold, the restored content stays stable for the provider's prompt cache 
 the workspace grant and input budget match. A budget change, workspace switch or revocation triggers a fresh restore
 from the current grant. Snapshots saved under earlier restore rules are rebuilt from the
 saved file and skill references. A queued or retried request checks the grant again before
-submitting a prompt with restored file content. The restore includes up to five
-files previously read or edited in the conversation's current folder, ordered by
-modification time with the newest first.
-A file over 5,000 tokens is given as a path to read again. It also restores the skills it used, up
+submitting a prompt with restored file references. The restore lists up to five
+previously read or edited paths in the current workspace, ordered by modification
+time with the newest first. Each entry includes the last recorded content hash
+when available. Current contents require a file read. RiA also restores the skills it used, up
 to 5,000 tokens each and 25,000 in all, keeping the start of each and dropping the
 oldest first. Headings, file references and truncation notices count toward
 the combined 15% limit. The same token estimator checks each retained skill
-prefix, including mixed-language text and emoji. On a small
-window files go back as paths. A file still in the conversation is not repeated. A fold
-during a turn puts them back straight away, within the same limits; any other fold does
-so at the next request.
+prefix, including mixed-language text and emoji. When building this snapshot, RiA skips
+files already visible through a successful read or write, including individual writes
+in a partial batch. Later reads do not rewrite that historical snapshot. A fold during
+a turn builds it immediately. Other folds build it on the next request.
 
-Each request checks up to twenty files the model has seen against the hash it last saw,
-and the context block names any that something else changed or removed, so it reads
-them again before relying on them. Only the tool's own edits and reads update that hash.
+Each request checks the filesystem metadata of up to twenty previously seen files
+without opening their contents. Changes to file identity, size or timestamps can
+trigger a reminder, even if the bytes stayed the same. A missing file or an older
+record with no comparable metadata is flagged separately. This hint cannot prove
+content equality. File edits still check the actual content hash.
 Batch edits record the resulting hash of each successful write. Failed and
 unattempted entries do not establish a new version. An older successful batch
 entry without a resulting hash leaves the version unknown.
@@ -354,9 +363,7 @@ A conversation has one summary, however it was written. A fold during a tool loo
 goes straight into it, with the tool calls it stands in for, so the next request, or
 this turn resuming after an approval, neither resends that work nor summarizes it
 again. If the fold had to fall back to labelled excerpts, those stand in for this
-turn only and shrink to fit around the request and retained records. When a request
-names a file that was read again after an incomplete summary, its current contents
-take priority over the historical draft. A provider that reuses a call identity
+turn only and shrink to fit around the request and retained records. A provider that reuses a call identity
 within the conversation keeps that call in the prompt. Full response
 messages and tool records are still persisted. Between requests, the existing chat
 summary fields retain task state together with the covered message and history
@@ -395,12 +402,12 @@ Once used up, ordinary compaction continues with labelled
 excerpts and its execution details show that the limit was reached. If an
 older-turn summary ran out of calls after completing some batches, the waiting
 request can also use that bounded draft as incomplete historical evidence. The draft
-can include the current contents of explicitly named files from earlier reads in the
-active workspace, under a separate restore budget. This material is request-local,
+can include bounded historical file references from the active workspace.
+Plain text in the request never selects files for automatic rereading. This material is request-local,
 leaves the saved coverage boundary in place and
 yields to required context when space is tight.
-Each model submission checks the active grant for the restored file contents.
-After a workspace change, rebuilding the prompt keeps the draft and drops those contents.
+Each model submission checks the active grant for the restored file references.
+After a workspace change, rebuilding the prompt keeps the draft and drops those references.
 When a regular chat send switches to a smaller context window, the previous
 answer's actual model can write the older-turn handoff if the new model would
 likely need more than the remaining calls. The previous model must be available

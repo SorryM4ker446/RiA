@@ -1,5 +1,5 @@
 import { buildRequestContext, buildSystemPrompt, filesSeen, formatCurrentTime, formatKnowledgeScope, keepRequestContext, prepareModelContext, storedSummary, withRequestTexts } from "@/lib/chat/model-context";
-import { changedFiles, restoreReferencedFiles } from "@/lib/chat/compaction-restore";
+import { changedFiles, fileReferences, RESTORED_SHARE } from "@/lib/chat/compaction-restore";
 import { memoryForRequest, readMemoryDocument } from "@/lib/memory/document";
 import { prepareChatPersistence } from "@/lib/chat/persistence";
 import type { ChatRequest } from "@/lib/chat/request";
@@ -160,10 +160,9 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
         const valid = current.summaryRevision === current.historyRevision;
         if ((valid ? current.summary : null) === incomplete.previousSummary
           && (valid ? current.summaryUpToMessageId : null) === incomplete.previousBoundary) {
-          const request = latestUserMessage?.text;
-          const files = workspaceGrant && request && incomplete.files.length
-            ? await restoreReferencedFiles({ files: incomplete.files, workspaceId: workspaceGrant, request, signal, projectInstructions: projectFile,
-              inputTokens: contextBudget(input.model, preferences.contextLimits[modelRefKey(modelRef)]).inputTokens })
+          const files = workspaceGrant && incomplete.files.length
+            ? await fileReferences({ files: incomplete.files, workspaceId: workspaceGrant, projectInstructions: projectFile, signal,
+              tokens: Math.min(1000, Math.floor(contextBudget(input.model, preferences.contextLimits[modelRefKey(modelRef)]).inputTokens * RESTORED_SHARE)) })
             : "";
           partialHistory = { draft: incomplete.draft, ...(files && workspaceGrant ? { files: { text: files, workspaceId: workspaceGrant } } : {}) };
         }

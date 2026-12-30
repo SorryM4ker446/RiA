@@ -86,12 +86,29 @@ async function readCurrent(absolutePath: string, expectedIdentity?: string, sign
   return { bytes, hash: contentHash(bytes), file: decodeProjectText(bytes, encoding) };
 }
 
-/** When a file was last modified, in milliseconds. */
-export async function projectFileModifiedAt(input: { grantId: string; path: string }, signal?: AbortSignal) {
-  const grant = await projectGrant(input.grantId);
-  const target = await resolveProjectFile(grant, input.path, "read");
+/** A change hint only. Keep filesystem identifiers private and distinct from the content hash used for edits. */
+const metadataVersion = (identity?: string) => identity === undefined ? undefined : `meta-${contentHash(Buffer.from(identity))}`;
+
+/** Resolve a bounded set under one grant. A missing file is distinct from a
+ * path we could not check. Discard the entire result if access changed. */
+export async function projectFileMetadata(grantId: string, paths: string[], signal?: AbortSignal) {
+  const result = new Map<string, { modifiedAt: number; version?: string } | null>();
   signal?.throwIfAborted();
-  return (await stat(target.absolutePath)).mtimeMs;
+  if (!paths.length) return result;
+  const grant = await projectGrant(grantId).catch(() => null);
+  signal?.throwIfAborted();
+  if (!grant) return result;
+  await Promise.all(paths.map(async path => {
+    try {
+      const file = await resolveProjectFile(grant, path, "read");
+      if (file.modifiedAt !== undefined) result.set(path, { modifiedAt: file.modifiedAt, version: metadataVersion(file.expectedIdentity) });
+    } catch (error) {
+      if (error instanceof LocalFileRefused && error.reason === "not-found") result.set(path, null);
+    }
+  }));
+  await recheckProjectGrant(grant).catch(() => result.clear());
+  signal?.throwIfAborted();
+  return result;
 }
 
 export async function readProjectFile(input: ReadProjectFileInput & TextColumns, signal?: AbortSignal, verifyWorkspace?: () => Promise<void>,
@@ -103,7 +120,8 @@ export async function readProjectFile(input: ReadProjectFileInput & TextColumns,
   await verifyWorkspace?.();
   await recheckProjectGrant(grant, directoryScope);
   signal?.throwIfAborted();
-  return { grantId: grant.id, grantRevision: grant.updatedAt.toISOString(), ...output, ...(instructions ? { instructions } : {}) };
+  return { grantId: grant.id, grantRevision: grant.updatedAt.toISOString(), ...output, version: metadataVersion(target.expectedIdentity),
+    ...(instructions ? { instructions } : {}) };
 }
 
 export async function recheckProjectGrant(grant: Awaited<ReturnType<typeof terminalGrant>>, directoryScope?: DelegatedDirectory) {
@@ -415,7 +433,8 @@ export async function applyProjectEdit(input: EditProjectFileInput, signal?: Abo
     await commit.finish();
     return {
       grantId: grant.id, cwd: grant.realPath, path: plan.target.relativePath, created: plan.created, startedAt,
-      beforeHash: plan.beforeHash, hash: plan.afterHash, added: plan.added, removed: plan.removed, diff: plan.diff,
+      beforeHash: plan.beforeHash, hash: plan.afterHash, version: metadataVersion(commit.publishedVersion),
+      added: plan.added, removed: plan.removed, diff: plan.diff,
       ...(recovery ? { recovery } : {}),
       fileChanges: { complete: true, files: [{ path: plan.target.relativePath, kind: plan.created ? "created" as const : "modified" as const,
         before: plan.beforeStats, after: { bytes: plan.after.byteLength, lines: plan.afterLines } }] },

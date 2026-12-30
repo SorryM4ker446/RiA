@@ -1,11 +1,11 @@
 import { estimateTextTokens } from "@/lib/models/context-budget";
 import { activeSkillPackages } from "@/lib/plugins/store";
-import { projectFileModifiedAt, readProjectFile } from "@/lib/project-files/service";
+import { projectFileMetadata } from "@/lib/project-files/service";
 import { isProjectInstructionFile, type ProjectInstructionFile } from "@/lib/local-files/project-instructions";
 import type { SummaryState } from "./compaction-state";
 
 /** What is put back after a fold, the way Claude Code bounds its own. */
-const MAX_FILES = 5, FILE_TOKENS = 5_000, SKILL_TOKENS = 5_000, SKILLS_TOKENS = 25_000;
+const MAX_FILES = 5, SKILL_TOKENS = 5_000, SKILLS_TOKENS = 25_000;
 /** Most of the input budget it may use, so on a small window it leaves room to work in. */
 export const RESTORED_SHARE = 0.15;
 /** Files checked for changes on each request, the most recently used first. */
@@ -32,61 +32,23 @@ function fitted(text: string, tokens: number) {
 
 type RestoredFile = SummaryState["files"][number];
 
-function namesFile(request: string, file: RestoredFile) {
-  const path = file.path.replaceAll("\\", "/").replace(/[.*+?^{}$()|[\]\\]/g, "\\$&");
-  return new RegExp("(?:^|[^\\p{L}\\p{N}_./-])(?<!\\b[a-z]:)(?:\\./)*" + path + "(?=$|[^\\p{L}\\p{N}_./-]|\\.(?:\\s|$))", "iu").test(request);
-}
-
-/** Most recently modified first, with last use breaking ties. */
-async function selectFiles(files: RestoredFile[], signal?: AbortSignal) {
-  const dated = await Promise.all(files.map(async (file, order) => {
-    const modifiedAt = await projectFileModifiedAt(file, signal).catch(() => null);
-    return modifiedAt === null ? null : { file, order, modifiedAt };
-  }));
-  signal?.throwIfAborted();
-  return dated.filter(item => item !== null).sort((a, b) => b.modifiedAt - a.modifiedAt || b.order - a.order).slice(0, MAX_FILES).map(item => item.file);
-}
-
-async function fileLines(files: RestoredFile[], room: { tokens: number }, seen: RestoredFile[], options: { signal?: AbortSignal; asOf?: string; projectInstructions?: ProjectInstructionFile }) {
-  const { signal, asOf = "as it was when this summary was written", projectInstructions } = options;
-  const lines: string[] = [];
-  for (const file of files) {
-    try {
-      const read = await readProjectFile({ grantId: file.grantId, path: file.path, startLine: 1, lineCount: 2000 }, signal);
-      if (isProjectInstructionFile(projectInstructions, read)) continue;
-      const content = read.lines.map(line => line.text).join("\n");
-      const size = estimateTextTokens(content);
-      const label = `File ${file.path} ${asOf}:\n`;
-      const separator = lines.length ? 2 : 0;
-      const required = size + estimateTextTokens(label) + separator;
-      if (read.nextLine === null && size <= FILE_TOKENS && required <= room.tokens) {
-        room.tokens -= required;
-        seen.push({ ...file, hash: read.hash });
-        lines.push(label + content);
-      } else {
-        const reference = `Referenced file: ${file.path} (too large to include; read it again if needed)`;
-        const cost = estimateTextTokens(reference) + separator;
-        if (cost > room.tokens) continue;
-        room.tokens -= cost;
-        lines.push(reference);
-      }
-    } catch (error) {
-      signal?.throwIfAborted();
-      // Moved, deleted, or the folder's access was withdrawn: nothing to put back.
-      void error;
-    }
+/** A mention in ordinary prose is not a request to open a file. Only describe
+ * existing evidence here, including when a summary stopped partway through. */
+export async function fileReferences(params: { files: RestoredFile[]; workspaceId: string; tokens: number; signal?: AbortSignal; projectInstructions?: ProjectInstructionFile; inUse?: Set<string> }) {
+  const files = params.files.filter(file => file.grantId === params.workspaceId && !params.inUse?.has(file.path)
+    && !isProjectInstructionFile(params.projectInstructions, file)).slice(-MAX_CHECKED_FILES);
+  const metadata = await projectFileMetadata(params.workspaceId, files.map(file => file.path), params.signal);
+  const newest = files.flatMap((file, order) => {
+    const current = metadata.get(file.path);
+    return current ? [{ file, order, modifiedAt: current.modifiedAt }] : [];
+  }).sort((a, b) => b.modifiedAt - a.modifiedAt || b.order - a.order);
+  const header = "Historical workspace references only. The files may have changed. Use readProjectFile for current contents only if needed for the user's request.";
+  let text = "";
+  for (const { file: { path, hash } } of newest.slice(0, MAX_FILES)) {
+    const next = (text || header) + "\n" + JSON.stringify({ path, previousHash: hash });
+    if (estimateTextTokens(next) <= params.tokens) text = next;
   }
-  return lines;
-}
-
-/** Recover explicitly referenced evidence when the summary call allowance is exhausted. */
-export async function restoreReferencedFiles(params: { files: RestoredFile[]; workspaceId: string; request: string; inputTokens: number; signal?: AbortSignal; projectInstructions?: ProjectInstructionFile }) {
-  const request = params.request.replaceAll("\\", "/");
-  const files = params.files.filter(file => file.grantId === params.workspaceId && !isProjectInstructionFile(params.projectInstructions, file) && namesFile(request, file)).slice(-MAX_FILES).reverse();
-  const lines = await fileLines(files, { tokens: Math.min(1000, Math.floor(params.inputTokens * RESTORED_SHARE)) }, [], {
-    signal: params.signal, projectInstructions: params.projectInstructions, asOf: "as read for this request",
-  });
-  return lines.join("\n\n");
+  return text;
 }
 
 async function skillLines(packageIds: string[], room: { tokens: number }, signal?: AbortSignal) {
@@ -110,40 +72,33 @@ async function skillLines(packageIds: string[], room: { tokens: number }, signal
   return lines;
 }
 
-/**
- * Files and skills the model was working with before the summary, read once when it is
- * written and sent unchanged after that. A file still in the conversation is not repeated.
- * Also says which files it saw as they are now, which a later change is measured against.
- */
+/** Preserve the order of recent modifications without opening any file for its contents. */
 export async function restoredContext(params: { state: SummaryState; inUse: Set<string>; workspaceId: string | null; allowFiles: boolean; allowSkills: boolean; inputTokens: number; signal?: AbortSignal; projectInstructions?: ProjectInstructionFile }) {
   const header = "Files and skills in use before the summary of earlier conversation:\n\n";
   const room = { tokens: Math.floor(params.inputTokens * RESTORED_SHARE) - estimateTextTokens(header) };
-  const seen: RestoredFile[] = [];
-  const files = params.allowFiles ? params.state.files.filter(file => file.grantId === params.workspaceId && !params.inUse.has(file.path)
-    && !isProjectInstructionFile(params.projectInstructions, file)) : [];
-  const fileText = files.length ? await fileLines(await selectFiles(files, params.signal), room, seen, params) : [];
-  if (fileText.length) room.tokens -= 2;
-  const skillText = params.allowSkills && params.state.skills.length ? await skillLines(params.state.skills, room, params.signal) : [];
-  const lines = [...fileText, ...skillText];
-  return { text: lines.length ? header + lines.join("\n\n") : "", seen };
+  const fileText = params.allowFiles && params.workspaceId ? await fileReferences({
+    ...params, workspaceId: params.workspaceId, files: params.state.files, tokens: room.tokens,
+  }) : "";
+  const lines: string[] = [];
+  if (fileText) {
+    lines.push(fileText);
+    room.tokens -= estimateTextTokens(fileText) + 2;
+  }
+  if (params.allowSkills && params.state.skills.length) lines.push(...await skillLines(params.state.skills, room, params.signal));
+  return lines.length ? header + lines.join("\n\n") : "";
 }
 
-/**
- * Files the model saw that are no longer as it saw them, because something other than
- * its own edit changed them. Checking is a help: a file that cannot be read says nothing.
- */
-export async function changedFiles(params: { seen: ReadonlyMap<string, string>; grantId: string; signal?: AbortSignal; projectInstructions?: ProjectInstructionFile }) {
+/** Check metadata only. Older observations have a content hash but no comparable metadata. */
+export async function changedFiles(params: { seen: ReadonlyMap<string, { hash: string; version?: string }>; grantId: string; signal?: AbortSignal; projectInstructions?: ProjectInstructionFile }) {
   const checked = [...params.seen].filter(([path]) => !isProjectInstructionFile(params.projectInstructions, { grantId: params.grantId, path })).slice(-MAX_CHECKED_FILES);
-  const changes = await Promise.all(checked.map(async ([path, hash]) => {
-    try {
-      const read = await readProjectFile({ grantId: params.grantId, path, startLine: 1, lineCount: 1 }, params.signal);
-      return read.hash === hash ? null : `${path} (changed)`;
-    } catch (error) {
-      params.signal?.throwIfAborted();
-      return (error as { reason?: unknown } | null)?.reason === "not-found" ? `${path} (no longer exists)` : null;
-    }
-  }));
-  params.signal?.throwIfAborted();
-  const lines = changes.filter(item => item !== null);
-  return lines.length ? `Files that changed since you last saw them in this conversation; read one again before relying on what you saw:\n${lines.join("\n")}` : "";
+  const metadata = await projectFileMetadata(params.grantId, checked.map(([path]) => path), params.signal);
+  const lines: string[] = [];
+  for (const [path, { version }] of checked) {
+    const current = metadata.get(path);
+    if (current === undefined) continue;
+    if (!current) lines.push(path + " (no longer exists)");
+    else if (!version || !current.version) lines.push(path + " (version unverified)");
+    else if (current.version !== version) lines.push(path + " (changed)");
+  }
+  return lines.length ? `File metadata has changed or could not be verified. Read a file again only if the current request needs its contents.\n${lines.join("\n")}` : "";
 }
