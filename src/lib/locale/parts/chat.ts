@@ -172,6 +172,7 @@ export const chatMessages = {
   "chat.composer.contextUsageTitle": "上下文",
   "chat.composer.manualOnly": "仅手动",
   "chat.composer.toolCatalogError": "工具目录加载失败：{detail}",
+  "chat.composer.skillsWithoutTools": "本轮可参考技能正文，无法读取技能附带的文件或执行需要工具的步骤。",
   "chat.composer.placeholderImage": "描述你想生成的图片，或粘贴参考图...（Enter 发送，Shift+Enter 换行）",
   "chat.composer.placeholderChat": "输入你的问题，或添加图片、PDF、Word 文档…",
   "chat.composer.pasteHint": "支持 Ctrl/Cmd+V 直接粘贴图片",

@@ -192,6 +192,9 @@ export function Composer(props: Props) {
           {tf("chat.composer.toolCatalogError", { detail: toolCatalogError })}
         </p>
       ) : null}
+      {modelMode === "chat" && choice.skills.length > 0 && (!modelCanCallTools || allowedToolIds?.length === 0) ? (
+        <p role="status" className="text-xs text-muted-foreground">{t("chat.composer.skillsWithoutTools")}</p>
+      ) : null}
     </>}
     attachmentRow={<Reveal className="composer-attachments-reveal">{attachments.length || isUploadingAttachments
       ? <ComposerAttachments attachments={attachments} removeAttachmentAt={removeAttachmentAt} isUploadingAttachments={isUploadingAttachments} /> : null}</Reveal>}>

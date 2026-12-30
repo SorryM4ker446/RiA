@@ -374,6 +374,7 @@ export const enUS = {
   "chat.document.onlyDocuments": "Document tools take only PDF and Word attachments.",
   "chat.document.readRequest": "Read {name}",
   "chat.composer.toolCatalogError": "Could not load tool catalog: {detail}",
+  "chat.composer.skillsWithoutTools": "The model can use the skill instructions this turn. It can’t read bundled files or perform steps that require tools.",
   "chat.composer.placeholderImage": "Describe an image or paste a reference... (Enter to send, Shift+Enter for a new line)",
   "chat.composer.placeholderChat": "Ask a question, or add images, PDFs, and Word documents…",
   "chat.composer.pasteHint": "Paste images with Ctrl/Cmd+V",

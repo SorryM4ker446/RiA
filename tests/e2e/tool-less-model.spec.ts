@@ -1,6 +1,6 @@
 import { expect, test, test as base, type Page } from "@playwright/test";
 import { configureOfflineModels, fixtureLibraryItem, mockConversationModelPreferences, modelsRouteFixture } from "../helpers/model-fixture";
-import { browserApi } from "../helpers/browser-api";
+import { browserApi, browserData } from "../helpers/browser-api";
 import { chosenWords, composerInput, slashOption } from "../helpers/slash-menu";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { openWorkspace } from "../helpers/workspace-entry";
@@ -96,6 +96,53 @@ const withTools = base.extend<{ app: Awaited<ReturnType<typeof startStandaloneSe
     const app = await startStandaloneServer({ modelFixture: true });
     try { await runTest(app); } finally { await app.close(); }
   },
+});
+
+withTools("selected skills remain usable with a tool-less model or an empty tool template", async ({ page, app }) => {
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
+  expect((await browserApi(page, "/api/models/library", "POST", { action: "add", model: { providerId: "openrouter", modelId: "offline/plain-text" } })).status).toBe(200);
+  const { catalog } = await browserData(page, "/api/plugins");
+  const pack = catalog.find(item => item.manifest.id === "ria.writing");
+  const installed = await browserApi(page, "/api/plugins", "POST", pack);
+  expect(installed.status).toBe(201);
+  const { id, revision } = installed.body.data;
+  expect((await browserApi(page, "/api/plugins/" + id, "PATCH", { revision, enabled: true })).status).toBe(200);
+  const template = await browserApi(page, "/api/assistants", "POST", { name: "纯文本助理", instructions: "Help with writing.", tools: [] });
+  expect(template.status).toBe(201);
+  const hint = page.getByRole("status").filter({ hasText: "本轮可参考技能正文" });
+  const model = page.getByRole("combobox", { name: "选择模型" });
+  const input = composerInput(page);
+  async function chooseSkill() {
+    await input.fill("/写作");
+    await slashOption(page, "写作与润色").click();
+    await expect(chosenWords(page)).toHaveText(["写作与润色"]);
+  }
+  for (const assistantTemplateId of [template.body.data.id, undefined]) {
+    const chat = await browserApi(page, "/api/conversations", "POST", { title: "技能正文", assistantTemplateId });
+    expect(chat.status).toBe(201);
+    await page.goto(`${app.origin}/chat?conversationId=${chat.body.data.id}`);
+    await expect(model).toContainText("Claude Opus Offline");
+    if (!assistantTemplateId) {
+      await chooseSkill();
+      await expect(hint).toHaveCount(0);
+      await model.click();
+      await page.getByRole("option", { name: "Plain Offline" }).click();
+      await notice(page).getByRole("button", { name: "继续使用" }).click();
+      await expect(hint).toBeVisible();
+      await page.getByRole("button", { name: "移除 写作与润色" }).click();
+    }
+    await expect(hint).toHaveCount(0);
+    await chooseSkill();
+    await expect(hint).toHaveText("本轮可参考技能正文，无法读取技能附带的文件或执行需要工具的步骤。");
+    await input.fill("请润色这句话。");
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    await expect(page.locator("article").last()).toContainText("离线回答");
+    await expect(hint).toHaveCount(0);
+    const sent = app.providerCalls.filter(call => call.stream).at(-1);
+    expect(sent?.toolCount).toBe(0);
+    expect(JSON.stringify(sent?.messages.filter(message => message.role === "user"))).toContain(pack.manifest.skills[0].instructions);
+  }
 });
 
 withTools("with a model that cannot call tools the composer offers what still works, and says why the rest is missing", async ({ page, app }) => {
