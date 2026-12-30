@@ -45,6 +45,8 @@ type ToolExecutionContext<Input> = WriteAccess & {
   /** Bind the library version actually returned to a delegated task. */
   recordDocument?: (documentId: string, contentHash?: string) => void;
   usesMemory?: boolean;
+  /** User revisions on the in-progress reply, before it has a database row. */
+  memoryUpdates?: readonly import("@/lib/chat/steering").SteeringRecord[];
   /** The turn belongs to a run nobody is watching (a scheduled task), so nobody can stop what a tool starts. */
   unattended?: boolean;
   /** The turn started on a schedule, including a resumed approval. */

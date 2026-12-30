@@ -2,6 +2,7 @@ import type { UIMessage } from "ai";
 import type { Prisma } from "@prisma/client";
 import { historicalText } from "@/lib/chat/context";
 import { appliedInstructions } from "./steering";
+import { userStatements } from "./user-statements";
 import { deliveryNote } from "./finish-reason";
 import { decodePersistedUserMessage, decodePersistedAssistantToolMessage, type PersistedAssistantToolItem } from "@/lib/ai/ui-message";
 import { decodeMediaMessage } from "@/lib/media/message-codec";
@@ -20,20 +21,6 @@ type MessagePosition = { id: string; createdAt: Date };
 const throughMessage = ({ id, createdAt }: MessagePosition) => ({ OR: [{ createdAt: { lt: createdAt } }, { createdAt, id: { lte: id } }] });
 const afterMessage = ({ id, createdAt }: MessagePosition) => ({ OR: [{ createdAt: { gt: createdAt } }, { createdAt, id: { gt: id } }] });
 const compareMessages = (a: MessagePosition, b: MessagePosition) => a.createdAt.getTime() - b.createdAt.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-
-/** Only stored user words can supply these excerpts. The rendered model prompt
- * can also contain reference data, automated notices and other app messages. */
-function userStatements(message: { id: string; role: string; content: string }): NonNullable<SummaryState["userHistory"]> {
-  const messageId = message.id;
-  if (message.role === "user") {
-    const user = decodePersistedUserMessage(message.content);
-    const text = user?.text ?? decodeMediaMessage(message.content)?.text ?? message.content;
-    return !user?.notice && text.trim() ? [{ messageId, text }] : [];
-  }
-  if (message.role !== "assistant" || !message.content.includes('"steering"')) return [];
-  return appliedInstructions(decodePersistedAssistantToolMessage(message.content)?.steering)
-    .map((text, index) => ({ messageId, appliedUserUpdate: index + 1, text }));
-}
 
 /** Earlier summaries have no user excerpts. Read only possible sources when
  * their boundary first advances. These rows must never re-enter a model call

@@ -34,13 +34,19 @@ noted; a draft's working title is not). The tool is
 offered only while memory is on, in any template that allows a tool, and stops if the user
 says in the conversation not to use it, like every tool only the model calls.
 
-Whatever the model judges, a conversation must add five user messages before it can ask
-again, so this cannot run every turn. The tool says `too-soon` and the answer carries on.
-When the user plainly asks it to remember something, the model says so with `userAsked`,
-which skips that wait. What gets written still comes only from what the user wrote.
+Automatic extraction requires five new user statements in the available conversation
+history since the previous request. Both messages and revisions applied during an answer
+count. Automatic notices, pending revisions and expired revisions do not count.
+If fewer than five qualify, the tool says `too-soon` and the answer carries on.
+When you explicitly ask to remember, correct or forget something, the model sets
+`userAsked` to skip that wait. If a previous extraction is still pending in the same
+conversation, a new message or applied revision with such a request supersedes it.
+An ordinary follow-up leaves the pending request alone. Repeating the tool call with
+the same user statement or a different hint does not start another pending extraction.
 
-**Extracting.** A separate call then reads the current notes and the conversation's latest
-forty messages, in the background, so the answer does not wait. It runs on the internal
+**Extracting.** RiA takes a snapshot of up to forty recent messages and applied revisions,
+including revisions already used in an answer that is still being written. A separate
+background call reads that snapshot and the current notes. It runs on the internal
 sub-agent model when one is chosen, and on the conversation's model if there is none or it fails. It
 follows the conversation's thinking setting.
 
@@ -48,14 +54,26 @@ The reply can confirm a current-conversation instruction or a successful write t
 file. For a requested long-term memory change, a scheduled extraction is pending and the
 conversation's memory notification reports the background outcome after it runs.
 
-It reads nothing from before memory was last turned back on, so what was said with the switch
-off stays out. What the user said not to keep stays out too, and when they ask to forget
-something the matching lines are removed.
+Only statements made after the last time memory was enabled are eligible. Turning memory
+off invalidates pending extractions, even if you turn it on again before they finish.
+Deleting a conversation or detaching its task also prevents an outstanding request from
+changing your notes. Stopping the turn or submitting another revision cancels its pending
+extraction. A normal reply can finish while that work continues. Regenerating a reply
+preserves the corrections already applied to it and excludes later messages.
+Editing or deleting a source message invalidates a pending extraction that relied on it.
+This includes deleting the reply that contains an applied correction. A superseded
+request cannot write notes or retry, but a call already sent may still incur charges.
 
-It sees what the user wrote in full, and assistant replies only as short context. No tool
-result reaches it, and only what the user wrote or plainly confirmed may become a note, so
-a web page or file cannot write itself into memory. The model's hint says where to look
-and is not evidence. "No changes" is the usual outcome.
+Each user statement must fit in full. A message longer than 4,000 characters could end
+with a correction or a request to forget something. RiA leaves that message and earlier
+history out of this extraction. If no complete user statement remains, RiA skips the call.
+An explicit request that is too long still cancels the previous pending extraction.
+You can send a shorter follow-up containing the complete instruction.
+
+Automatic notices, attachment data and tool results stay out. Assistant excerpts provide
+up to 600 characters of context each. The extractor is instructed to use only what the
+user wrote or plainly confirmed, respect requests to leave information out and remove
+notes the user asked it to forget. The assistant's hint only helps locate relevant text.
 
 It answers with changes by line number: add, replace or remove. They are applied
 mechanically, so one bad reply cannot lose the rest; a reply that cannot be read changes

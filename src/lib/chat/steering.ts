@@ -10,6 +10,8 @@ export const steeringRequest = z.object({
 }).strict();
 export const steeringRecords = z.array(steeringRequest.omit({ target: true }).extend({
   state: z.enum(["received", "applied", "expired"]),
+  // The reply containing an update may be saved or regenerated much later.
+  submittedAt: z.number().int().nonnegative().optional(),
   // Position in the rendered reply, independent of stream delivery timing.
   textOffset: z.number().int().nonnegative().optional(),
   pictureCount: z.number().int().nonnegative().optional(),
@@ -31,8 +33,12 @@ export function canSteerText(records: readonly SteeringRecord[], text: string) {
     && records.reduce((total, item) => total + item.text.length, length) <= maxTotal;
 }
 
+export function appliedUpdates(records?: readonly SteeringRecord[]) {
+  return records?.filter(item => item.state === "applied") ?? [];
+}
+
 export function appliedInstructions(records?: SteeringRecord[]) {
-  return records?.filter(item => item.state === "applied").map(item => item.text) ?? [];
+  return appliedUpdates(records).map(item => item.text);
 }
 
 /** The target is minted by the service for this reservation only. A replayed
@@ -66,7 +72,7 @@ export class TurnSteering {
     const prior = this.records.find(item => item.id === input.id);
     if (prior) return prior.text === input.text;
     if (!this.open || !canSteerText(this.records, input.text)) return false;
-    this.records = [...this.records, { id: input.id, text: input.text, state: "received", started: [...this.started] }];
+    this.records = [...this.records, { id: input.id, text: input.text, state: "received", submittedAt: Date.now(), started: [...this.started] }];
     this.children.abort();
     this.onRevision?.();
     this.children = new AbortController();

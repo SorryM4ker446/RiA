@@ -42,6 +42,7 @@ import { t } from "@/lib/locale";
 type TurnConstraints = {
   restartHistory?: import("@/lib/chat/restart-evidence").RestartHistory;
   steering?: import("@/lib/chat/steering").TurnSteering;
+  resumedRecords?: readonly import("@/lib/chat/steering").SteeringRecord[];
 };
 const superseded = { skipped: "user-instruction-changed", message: "Not executed. Reconsider this action under the updated user instructions." };
 const unmet = { skipped: "dependency-unmet", message: "Not executed. An earlier conflicting operation failed, is pending or did not finish. Check its result and current state before deciding what to do next." };
@@ -372,7 +373,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
         input: preparedParsedInput.data,
         modelRef: options.modelRef,
         trigger,
-        signal: tool.id === "runSubagent" && options.steering
+        signal: (tool.id === "runSubagent" || tool.id === "extractMemory") && options.steering
           ? AbortSignal.any([options.steering.childSignal, ...(signal ? [signal] : [])]) : signal,
         chatId: options.chatId,
         verifyWorkspaceTarget: verifyWorkspaceTarget && (tool.approval === "edit" || tool.id === "organizeProjectFile")
@@ -391,6 +392,8 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
         documentCollections: options.documentCollections,
         recordDocument: options.delegation?.recordDocument,
         usesMemory: options.usesMemory,
+        // Regenerated answers replay existing updates without accepting live steering.
+        memoryUpdates: tool.id === "extractMemory" ? options.steering?.snapshot().records ?? options.resumedRecords : undefined,
         unattended: options.unattended,
         scheduled: options.scheduled,
         // A tool run by hand was given its input by the user.

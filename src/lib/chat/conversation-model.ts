@@ -1,4 +1,5 @@
 import { db } from "@/db";
+import type { Prisma } from "@prisma/client";
 import { readAssistantSnapshot, type AssistantSnapshot } from "@/lib/assistants/schema";
 import { preferredModel } from "@/lib/models/preferences";
 import type { ModelPreferences, ModelRef } from "@/lib/models/preferences-schema";
@@ -46,10 +47,16 @@ export async function conversationModelOf(chatId: string): Promise<ModelRef> {
   return preferredModel("chat", (await conversationModel(chat)).bound);
 }
 
-/** Whether long-term memory is off for a conversation: the task's switch for a task's conversation. */
-export async function conversationMemoryOff(chatId: string): Promise<boolean | null> {
-  const chat = await db.chat.findUnique({ where: { id: chatId }, select: { ephemeral: true, scheduledJobs: { select: { usesMemory: true }, take: 1 } } });
+/** Bind a memory request to the conversation and the task (if any) controlling it. */
+export async function conversationMemory(chatId: string, client: Prisma.TransactionClient = db) {
+  const chat = await client.chat.findUnique({ where: { id: chatId }, select: {
+    ephemeral: true, memoryResumedAt: true, memoryExtractedAt: true, historyRevision: true,
+    scheduledJobs: { select: { id: true, usesMemory: true }, take: 1 },
+  } });
   if (!chat) return null;
   const task = chat.scheduledJobs[0];
-  return task ? !task.usesMemory : chat.ephemeral;
+  return {
+    enabled: task ? task.usesMemory : !chat.ephemeral, taskId: task?.id,
+    resumedAt: chat.memoryResumedAt, extractedAt: chat.memoryExtractedAt, historyRevision: chat.historyRevision,
+  };
 }

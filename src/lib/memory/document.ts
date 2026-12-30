@@ -1,4 +1,5 @@
 import { db } from "@/db";
+import type { Prisma } from "@prisma/client";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { readStoredTopics, topicsAfterWrite, viewTopics } from "./topic-view";
@@ -108,27 +109,27 @@ export function memoryNotes(content: string): MemoryLine[] {
 const LOCAL = "local";
 const empty = { content: "", revision: 0, deletedRevision: 0, topics: "[]", updatedAt: null as Date | null };
 
-export async function readMemoryDocument() {
-  return (await db.memoryDocument.findUnique({ where: { id: LOCAL } })) ?? empty;
+export async function readMemoryDocument(client: Prisma.TransactionClient = db) {
+  return (await client.memoryDocument.findUnique({ where: { id: LOCAL } })) ?? empty;
 }
 
 /**
  * Writes only over the revision it was based on; says whether it did. What left the
  * document leaves its topics in the same write, so a deleted note is gone from both.
  */
-export async function writeMemoryDocument(content: string, revision: number, options: { deletion?: boolean; retained?: ReadonlyMap<number, MemoryLine>; keepEdits?: boolean } = {}) {
+export async function writeMemoryDocument(content: string, revision: number, options: { deletion?: boolean; retained?: ReadonlyMap<number, MemoryLine>; keepEdits?: boolean } = {}, client: Prisma.TransactionClient = db) {
   const next = revision + 1;
-  const current = await readMemoryDocument();
+  const current = await readMemoryDocument(client);
   if (current.revision !== revision) return false;
   const { topics } = viewTopics(memoryNotes(current.content), readStoredTopics(current.topics));
   const retained = options.retained ?? new Map(memoryNotes(content).map(note => [note.line, note]));
   const updated = topicsAfterWrite(topics, retained, !!options.keepEdits);
   const data = { content, revision: next, topics: JSON.stringify(updated), ...(options.deletion ? { deletedRevision: next } : {}) };
   if (revision === 0) {
-    const created = await db.memoryDocument.createMany({ data: [{ id: LOCAL, ...data }] }).then(() => true).catch(() => false);
+    const created = await client.memoryDocument.createMany({ data: [{ id: LOCAL, ...data }] }).then(() => true).catch(() => false);
     if (created) return true;
   }
-  return (await db.memoryDocument.updateMany({ where: { id: LOCAL, revision }, data })).count > 0;
+  return (await client.memoryDocument.updateMany({ where: { id: LOCAL, revision }, data })).count > 0;
 }
 
 const stale = () => new ApiError({ code: "CONFLICT", message: t("settings.yourRia.memory.changed") });

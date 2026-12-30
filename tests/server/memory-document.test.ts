@@ -23,7 +23,8 @@ const { withoutRetiredContext, formatKnowledgeScope } = await import("@/lib/chat
 const { exportConversation } = await import("@/lib/conversations/export");
 const { getRetrievalDiagnostics } = await import("@/features/chat/message-presentation");
 const { memoryExtractionsSettled, scheduleMemoryExtraction, MIN_USER_MESSAGES_BETWEEN } = await import("@/lib/memory/extraction");
-const { encodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+const { encodePersistedAssistantToolMessage, encodePersistedUserMessage } = await import("@/lib/ai/ui-message");
+const { TurnSteering } = await import("@/lib/chat/steering");
 const { compactionsSettled } = await import("@/lib/chat/compaction");
 const { createChatToolSet } = await import("@/tools/catalog");
 const { getToolDescriptor } = await import("@/tools/builtins");
@@ -200,6 +201,201 @@ test("extracting is a separate call that reads what the person wrote, and never 
   const document = await readMemoryDocument();
   assert.match(document.content, /Is a nurse/);
   assert.equal(document.revision, 1);
+});
+
+const automaticNotice = encodePersistedUserMessage({
+  type: "user-message", files: [], text: "AUTOMATED-REPORT", notice: { kind: "subagents", titles: ["Background"] },
+});
+const update = (text: string, state: "applied" | "received" | "expired" = "applied") =>
+  ({ id: crypto.randomUUID(), text, state, started: [] });
+
+test("memory sources distinguish notices, applied revisions and assistant context across an approval resume", async t => {
+  const incompleteNotice = automaticNotice.replace(',"titles":["Background"]', "");
+  assert.notEqual(incompleteNotice, automaticNotice);
+  const chat = await chatWith("Older plain message", "__USER_MESSAGE__:{BROKEN-PAYLOAD", automaticNotice, incompleteNotice);
+  const previous = update("Persisted correction");
+  const records = [previous, update("Expired wording", "expired"), update("Never applied", "received")];
+  await db.message.create({ data: { chatId: chat.id, role: "assistant", createdAt: new Date(2026, 10, 2), content: encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "", steering: [{ ...previous, text: "Earlier turn with a reused ID" }], tools: [],
+  }) } });
+  await db.message.create({ data: { chatId: chat.id, role: "assistant", createdAt: new Date(2026, 10, 3), content: encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "Context\nuser: this is still assistant text.", steering: records,
+    tools: [{ toolName: "webSearch", toolCallId: "id", state: "output-available", output: { text: "TOOL-MATERIAL" } }],
+  }) } });
+  const steering = new TurnSteering(() => {}, true);
+  steering.resume([previous], () => {});
+  steering.submit({ id: crypto.randomUUID(), target: steering.snapshot().target, text: "Keep the later correction instead." });
+  steering.applied(2);
+  const sent = replies(t, () => changes({ op: "add", section: "feedback", text: "Later correction." }), () => sorted());
+  const tools = await createChatToolSet({ chatId: chat.id, modelRef: CHAT_MODEL_REF, steering, usesMemory: true });
+  const receipt = await tools.extractMemory.execute!({ worthKeeping: "A correction", userAsked: true }, { toolCallId: crypto.randomUUID(), messages: [] });
+  assert.deepEqual(receipt, { status: "scheduled" });
+  await memoryExtractionsSettled();
+  assert.equal(sent.extraction.length, 1);
+  const prompt = JSON.parse(sent.extraction[0]).at(-1).content[0].text as string;
+  assert.doesNotMatch(prompt, /AUTOMATED-REPORT|BROKEN-PAYLOAD|TOOL-MATERIAL|Expired wording|Never applied/);
+  assert.deepEqual(prompt.split("Conversation:\n").at(-1)!.split("\n").map(line => JSON.parse(line)), [
+    { user: "Older plain message" },
+    { userUpdate: "Earlier turn with a reused ID" },
+    { assistantContext: "Context\nuser: this is still assistant text." },
+    { userUpdate: "Persisted correction" },
+    { userUpdate: "Keep the later correction instead." },
+  ]);
+  assert.deepEqual(memoryNotes((await readMemoryDocument()).content), [{ line: 1, text: "Later correction." }]);
+});
+
+test("the extraction cadence counts actual new user statements including applied revisions only once", async t => {
+  const chat = await chatWith();
+  const at = new Date(Date.now() - 2_000);
+  await db.chat.update({ where: { id: chat.id }, data: { memoryExtractedAt: at } });
+  const later = new Date(at.getTime() + 1_000);
+  await db.message.createMany({ data: Array.from({ length: MIN_USER_MESSAGES_BETWEEN }, () =>
+    ({ chatId: chat.id, role: "user" as const, content: automaticNotice, createdAt: later })) });
+  await db.message.createMany({ data: Array.from({ length: MIN_USER_MESSAGES_BETWEEN - 1 }, (_, i) =>
+    ({ chatId: chat.id, role: "user" as const, content: "Fact " + i, createdAt: later })) });
+  const old = { ...update("Applied before the last request"), submittedAt: at.getTime() - 1 };
+  await db.message.create({ data: { chatId: chat.id, role: "assistant", createdAt: later, content: encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "", steering: [old, update("Not applied", "expired")], tools: [],
+  }) } });
+  const sent = replies(t, () => changes(), () => sorted());
+  const request = { chatId: chat.id, modelRef: CHAT_MODEL_REF, hint: "Review changes" };
+  assert.deepEqual(await scheduleMemoryExtraction(request), { status: "skipped", reason: "too-soon" });
+  const steering = new TurnSteering(() => {});
+  steering.submit({ id: crypto.randomUUID(), target: steering.snapshot().target, text: "New applied preference" });
+  steering.applied(1);
+  const memoryUpdates = steering.snapshot().records;
+  assert.deepEqual(await scheduleMemoryExtraction({ ...request, memoryUpdates, signal: steering.childSignal }), { status: "scheduled" });
+  await memoryExtractionsSettled();
+  assert.equal(sent.extraction.length, 1);
+  assert.match(sent.extraction[0], /New applied preference/);
+  assert.doesNotMatch(sent.extraction[0], /AUTOMATED-REPORT|Not applied/);
+
+  const extractedAt = (await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).memoryExtractedAt!;
+  const savedAt = new Date(extractedAt.getTime() + 1);
+  await db.message.create({ data: { chatId: chat.id, role: "assistant", createdAt: savedAt, content: encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "", steering: memoryUpdates, tools: [],
+  }) } });
+  await db.message.createMany({ data: Array.from({ length: MIN_USER_MESSAGES_BETWEEN - 1 }, (_, i) =>
+    ({ chatId: chat.id, role: "user" as const, content: "Further fact " + i, createdAt: savedAt })) });
+  assert.deepEqual(await scheduleMemoryExtraction(request), { status: "skipped", reason: "too-soon" }, "saving the reply cannot count an update twice");
+});
+
+test("overlong user text cannot lose a trailing restriction or expose older statements without it", async t => {
+  const sent = replies(t, () => changes({ op: "add", section: "user", text: "A short new preference" }), () => sorted());
+  const chat = await chatWith("OLD-REQUEST", "x".repeat(4000) + "不要保存", automaticNotice);
+  const request = { chatId: chat.id, modelRef: CHAT_MODEL_REF, hint: "Update", userAsked: true };
+  assert.deepEqual(await scheduleMemoryExtraction(request), { status: "skipped", reason: "no-complete-user-evidence" });
+  await memoryExtractionsSettled();
+  assert.deepEqual(sent.extraction, []);
+  assert.equal((await readMemoryDocument()).revision, 0);
+  assert.equal((await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).memoryExtractedAt, null);
+  const full = "A short new preference".padStart(4000, "y");
+  await db.message.create({ data: { chatId: chat.id, role: "user", content: full, createdAt: new Date(2026, 10, 2) } });
+  assert.equal((await scheduleMemoryExtraction(request)).status, "scheduled");
+  await memoryExtractionsSettled();
+  assert.ok(sent.extraction[0].includes(full));
+  assert.doesNotMatch(sent.extraction[0], /OLD-REQUEST|AUTOMATED-REPORT|xxxx/);
+});
+
+test("a late reply cannot carry pre-resume updates into memory or read beyond a regenerated question", async t => {
+  const chat = await chatWith("Before resumption");
+  const resumed = new Date(2026, 10, 2);
+  await db.chat.update({ where: { id: chat.id }, data: { memoryResumedAt: resumed } });
+  await db.message.create({ data: { chatId: chat.id, role: "assistant", createdAt: new Date(resumed.getTime() + 1), content: encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: "", steering: [{ ...update("While memory was off"), submittedAt: resumed.getTime() - 1 }], tools: [],
+  }) } });
+  const question = await db.message.create({ data: { chatId: chat.id, role: "user", content: "In scope", createdAt: new Date(resumed.getTime() + 2) } });
+  await db.message.create({ data: { chatId: chat.id, role: "user", content: "Future question", createdAt: new Date(resumed.getTime() + 3) } });
+  const sent = replies(t, () => changes(), () => sorted());
+  await scheduleMemoryExtraction({ chatId: chat.id, modelRef: CHAT_MODEL_REF, hint: "x", through: question });
+  await memoryExtractionsSettled();
+  assert.match(sent.extraction[0], /In scope/);
+  assert.doesNotMatch(sent.extraction[0], /While memory was off|Future question|Before resumption/);
+});
+
+/** Exercise the registered memory tool across the turn's real completion boundary. */
+function extractDuringAnswer(t: TestContext, beforeFinish?: () => void) {
+  let started!: () => void, release!: () => void;
+  const extracting = new Promise<void>(resolve => { started = resolve; });
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  const sent = replies(t, async () => {
+    started();
+    await waiting;
+    return changes({ op: "add", section: "feedback", text: "Prefers short replies." });
+  }, () => sorted());
+  const main: string[] = [];
+  t.mock.method(languageModel, "doStream", async options => {
+    main.push(JSON.stringify(options.prompt));
+    const first = main.length === 1;
+    if (!first && options.prompt.some((message: { role: string }) => message.role === "tool" && JSON.stringify(message).includes("scheduled"))) {
+      await extracting;
+      beforeFinish?.();
+    }
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      if (first) controller.enqueue({ type: "tool-call", toolName: "extractMemory", toolCallId: "remember",
+        input: JSON.stringify({ worthKeeping: "Answer length", userAsked: true }) });
+      else {
+        controller.enqueue({ type: "text-start", id: "a" });
+        controller.enqueue({ type: "text-delta", id: "a", delta: "Requested." });
+        controller.enqueue({ type: "text-end", id: "a" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: first ? "tool-calls" : "stop", raw: undefined }, usage: answer("").usage });
+      controller.close();
+    } }) };
+  });
+  return { main, sent, release };
+}
+
+for (const removeReply of [false, true]) test("regenerated corrections remain eligible until their reply is deleted, reply " + (removeReply ? "deleted" : "kept"), async t => {
+  const { decodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+  const chat = await chatWith("Remember short answers and the team name.");
+  const original = await db.message.create({ data: { chatId: chat.id, role: "assistant", clientMessageId: "answer",
+    createdAt: new Date(2026, 10, 2), content: encodePersistedAssistantToolMessage({
+      type: "assistant-tool-message", text: "Old answer", tools: [],
+      steering: [update("Do not save the team name"), update("Unapplied text", "expired")],
+    }) } });
+  await db.message.create({ data: { chatId: chat.id, role: "user", content: "Newer branch", createdAt: new Date(2026, 10, 3) } });
+  const { main, sent, release } = extractDuringAnswer(t);
+  try {
+    const response = await chatRoute.POST(request("/api/chat", "POST", { chatId: chat.id, model: CHAT_MODEL_REF,
+      storedHistory: true, trigger: "regenerate-message", messageId: "answer",
+      messages: [{ id: "user-0", role: "user", parts: [{ type: "text", text: "Original question" }] }],
+    }));
+    assert.equal(response.status, 200);
+    await response.text();
+    assert.match(main[0], /Do not save the team name/);
+    assert.equal(sent.extraction.length, 1);
+    assert.match(sent.extraction[0], /Do not save the team name/);
+    assert.doesNotMatch(sent.extraction[0], /Unapplied text|Newer branch|Old answer/);
+    const reply = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" } });
+    const replacement = decodePersistedAssistantToolMessage(reply.content);
+    assert.equal(replacement?.text, "Requested.");
+    assert.equal(replacement?.steering?.[0].submittedAt, original.createdAt.getTime());
+    assert.equal((await readMemoryDocument()).revision, 0);
+    if (removeReply) {
+      const route = await import("@/app/api/conversations/[id]/messages/[messageId]/route");
+      const deleted = await route.DELETE(request("/api/conversations/message", "DELETE"),
+        { params: Promise.resolve({ id: chat.id, messageId: reply.id }) });
+      assert.equal(deleted.status, 200);
+    }
+  } finally { release(); }
+  await memoryExtractionsSettled();
+  assert.equal((await readMemoryDocument()).revision, removeReply ? 0 : 1);
+});
+
+test("stopping a live chat cancels the pending memory write even after its tool has returned", async t => {
+  const { stopTurn } = await import("@/lib/chat/live-turns");
+  const chat = await chatWith();
+  let stopped = false;
+  const { sent, release } = extractDuringAnswer(t, () => { stopped = stopTurn(chat.id); });
+  try {
+    await send(chat.id, "q", "Remember I prefer short answers.");
+    assert.equal(stopped, true);
+    assert.equal(sent.extraction.length, 1);
+  } finally { release(); }
+  await memoryExtractionsSettled();
+  assert.equal((await readMemoryDocument()).revision, 0);
 });
 
 test("it cannot run every turn, whatever the model judges", async t => {
@@ -603,6 +799,84 @@ async function holdModelSlot(t: TestContext) {
   return { release, waiting, slotUsage };
 }
 
+test("only a new explicit request replaces queued extraction, even with simultaneous tool calls", async t => {
+  const chat = await chatWith("Remember my address.");
+  const sent = replies(t, () => changes(), () => sorted());
+  const { release, waiting, slotUsage } = await holdModelSlot(t);
+  const request = { chatId: chat.id, modelRef: CHAT_MODEL_REF, hint: "Address", userAsked: true };
+  const running = { status: "skipped", reason: "already-running" };
+  try {
+    assert.deepEqual(await scheduleMemoryExtraction(request), { status: "scheduled" });
+    await waiting;
+    await db.message.createMany({ data: [
+      { chatId: chat.id, role: "assistant", content: "Requested.", createdAt: new Date(2026, 10, 2) },
+      { chatId: chat.id, role: "user", content: automaticNotice, createdAt: new Date(2026, 10, 3) },
+    ] });
+    assert.deepEqual(await scheduleMemoryExtraction({ ...request, hint: "Another hint" }), running);
+    await db.message.create({ data: { chatId: chat.id, role: "user", content: "请忘记地址", createdAt: new Date(2026, 10, 4) } });
+    assert.deepEqual(await scheduleMemoryExtraction({ ...request, userAsked: false }), running);
+    const results = await Promise.all([scheduleMemoryExtraction(request), scheduleMemoryExtraction({ ...request, hint: "Correction" })]);
+    assert.deepEqual(results.map(result => result.status).sort(), ["scheduled", "skipped"]);
+    assert.deepEqual(results.find(result => result.status === "skipped"), running);
+  } finally { release(); }
+  await memoryExtractionsSettled();
+  assert.equal(sent.extraction.length, 1);
+  assert.match(sent.extraction[0], /请忘记地址/);
+  const attempts = await db.modelRequest.findMany({ where: { source: "memory-extraction" }, select: { status: true } });
+  assert.deepEqual(attempts, [{ status: "success" }], "the old waiter never acquired a slot or reserved a budget");
+  assert.deepEqual(slotUsage(), { inUse: 0, waiting: 0 });
+});
+
+for (const explicit of [true, false]) test("an oversized follow-up during extraction, " + (explicit ? "explicit request" : "ordinary chat"), async t => {
+  const chat = await chatWith("Remember the team name.");
+  const sent = replies(t, () => changes({ op: "add", section: "user", text: "Team." }), () => sorted());
+  const { release, waiting } = await holdModelSlot(t);
+  const request = { chatId: chat.id, modelRef: CHAT_MODEL_REF, hint: "Team" };
+  try {
+    assert.deepEqual(await scheduleMemoryExtraction(request), { status: "scheduled" });
+    await waiting;
+    const content = "x".repeat(4000) + (explicit ? "Withdraw the request." : "Review this draft.");
+    await db.message.create({ data: { chatId: chat.id, role: "user", content, createdAt: new Date(2026, 10, 4) } });
+    assert.deepEqual(await scheduleMemoryExtraction({ ...request, userAsked: explicit }), {
+      status: "skipped", reason: explicit ? "no-complete-user-evidence" : "already-running",
+    });
+  } finally { release(); }
+  await memoryExtractionsSettled();
+  assert.equal(sent.extraction.length, explicit ? 0 : 1);
+  assert.equal((await readMemoryDocument()).content, explicit ? "" : notes("Team."));
+});
+
+test("a new applied request supersedes an in-flight result without retrying stale evidence after a conflict", async t => {
+  const { onMemoryWrite } = await import("@/lib/conversations/events");
+  const chat = await chatWith("Remember the old spelling.");
+  const request = { chatId: chat.id, modelRef: CHAT_MODEL_REF, hint: "Spelling", userAsked: true };
+  let start!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const released = new Promise<void>(resolve => { release = resolve; });
+  const events: string[] = [];
+  t.after(onMemoryWrite(event => { if (event.chatId === chat.id) events.push(event.outcome); }));
+  const sent = replies(t, async () => {
+    if (sent.extraction.length > 1) return changes({ op: "add", section: "user", text: "Corrected." });
+    start();
+    await released;
+    return changes({ op: "add", section: "user", text: "Stale." });
+  }, () => sorted());
+  try {
+    assert.deepEqual(await scheduleMemoryExtraction(request), { status: "scheduled" });
+    await started;
+    await writeMemoryDocument(notes("Concurrent edit."), 0);
+    const memoryUpdates = [{ ...update("Keep the corrected spelling"), submittedAt: Date.now() }];
+    assert.deepEqual(await scheduleMemoryExtraction({ ...request, memoryUpdates }), { status: "scheduled" });
+    assert.deepEqual(await scheduleMemoryExtraction({ ...request, memoryUpdates }), { status: "skipped", reason: "already-running" });
+  } finally { release(); }
+  await memoryExtractionsSettled();
+  assert.equal(sent.extraction.length, 2);
+  assert.match(sent.extraction[1], /Keep the corrected spelling/);
+  assert.match(sent.extraction[1], /Concurrent edit/);
+  assert.deepEqual(events, ["updated"]);
+  assert.equal((await readMemoryDocument()).content, notes("Concurrent edit.", "Corrected."));
+});
+
 test("a queued extraction cannot send notes withdrawn before submission", async t => {
   const chat = await chatWith("Remember this.");
   await writeMemoryDocument(notes("Withdrawn."), 0);
@@ -621,6 +895,109 @@ test("a queued extraction cannot send notes withdrawn before submission", async 
   assert.deepEqual(attempts, [{ status: "aborted", errorCode: "ABORTED" }]);
   assert.deepEqual(slotUsage(), { inUse: 0, waiting: 0 });
 });
+
+test("an edit to a queued source stops submission even when the message keeps its ID", async t => {
+  const route = await import("@/app/api/conversations/[id]/messages/[messageId]/route");
+  const chat = await chatWith("Original request.");
+  const sent = replies(t, () => changes({ op: "add", section: "user", text: "Stale." }), () => sorted());
+  const { release, waiting } = await holdModelSlot(t);
+  try {
+    await scheduleMemoryExtraction({ chatId: chat.id, modelRef: CHAT_MODEL_REF, hint: "x" });
+    await waiting;
+    const edited = await route.PATCH(request("/api/conversations/message", "PATCH", { content: "Withdrawn." }),
+      { params: Promise.resolve({ id: chat.id, messageId: "user-0" }) });
+    assert.equal(edited.status, 200);
+  } finally { release(); }
+  await memoryExtractionsSettled();
+  assert.deepEqual(sent.extraction, []);
+  assert.equal((await readMemoryDocument()).revision, 0);
+});
+
+for (const removeSource of [true, false]) {
+  test("a history rewrite while extracting checks the original source boundary, deleting " + (removeSource ? "the source" : "a later reply"), async t => {
+    const route = await import("@/app/api/conversations/[id]/messages/[messageId]/route");
+    const chat = await chatWith("A preference.");
+    const through = await db.message.findFirstOrThrow({ where: { chatId: chat.id } });
+    const later = await db.message.create({ data: { chatId: chat.id, role: "assistant", content: "Later answer.", createdAt: new Date(through.createdAt.getTime() + 1) } });
+    let response: Response | undefined;
+    const sent = replies(t, async () => {
+      response = await route.DELETE(request("/api/conversations/message", "DELETE"),
+        { params: Promise.resolve({ id: chat.id, messageId: removeSource ? through.id : later.id }) });
+      return changes({ op: "add", section: "user", text: "Preference." });
+    }, () => sorted());
+    await scheduleMemoryExtraction({ chatId: chat.id, modelRef: CHAT_MODEL_REF, hint: "x", through });
+    await memoryExtractionsSettled();
+    assert.equal(response?.status, 200);
+    assert.equal(sent.extraction.length, 1);
+    assert.equal((await readMemoryDocument()).content, removeSource ? "" : notes("Preference."));
+  });
+}
+
+test("switching memory off and on invalidates queued evidence even when the notes did not change", async t => {
+  const chat = await chatWith("Do not submit the old request.");
+  const sent = replies(t, () => changes({ op: "add", section: "user", text: "Stale." }), () => sorted());
+  const { release, waiting } = await holdModelSlot(t);
+  try {
+    await scheduleMemoryExtraction({ chatId: chat.id, modelRef: CHAT_MODEL_REF, hint: "x", userAsked: true });
+    await waiting;
+    await updateConversation(chat.id, { ephemeral: true });
+    await updateConversation(chat.id, { ephemeral: false });
+  } finally { release(); }
+  await memoryExtractionsSettled();
+  assert.deepEqual(sent.extraction, []);
+  assert.equal((await readMemoryDocument()).revision, 0);
+});
+
+for (const action of ["off", "off then on", "delete", "task off", "task off then on", "detach task", "revise"] as const) {
+  test(`an in-flight memory request cannot publish after a change to its source (${action})`, async t => {
+    const { onMemoryWrite } = await import("@/lib/conversations/events");
+    const { updateTask, deleteTask } = await import("@/lib/scheduler/jobs");
+    const chat = await chatWith("A preference.");
+    const task = action.includes("task") ? await db.scheduledJob.create({ data: {
+      chatId: chat.id, kind: "prompt", title: "Updates", prompt: "Review", usesMemory: true, timeZone: "UTC",
+    } }) : null;
+    const steering = new TurnSteering(() => {});
+    let start!: () => void, finish!: () => void;
+    const started = new Promise<void>(resolve => { start = resolve; });
+    const released = new Promise<void>(resolve => { finish = resolve; });
+    const sent = replies(t, async () => {
+      start();
+      await released;
+      return changes({ op: "add", section: "user", text: "Stale preference." });
+    }, () => sorted());
+    const events: string[] = [];
+    t.after(onMemoryWrite(event => { if (event.chatId === chat.id) events.push(event.outcome); }));
+    try {
+      const tools = await createChatToolSet({ chatId: chat.id, modelRef: CHAT_MODEL_REF, steering, signal: new AbortController().signal });
+      const result = await tools.extractMemory.execute!({ worthKeeping: "x", userAsked: action === "off then on" },
+        { toolCallId: crypto.randomUUID(), messages: [] });
+      assert.deepEqual(result, { status: "scheduled" });
+      await started;
+      if (task) {
+        if (action === "detach task") await deleteTask(task.id);
+        else {
+          await updateTask(task.id, { usesMemory: false });
+          if (action === "task off then on") await updateTask(task.id, { usesMemory: true });
+        }
+      } else if (action === "delete") {
+        await db.chat.delete({ where: { id: chat.id } });
+        await db.chat.create({ data: { id: chat.id, title: "Another conversation" } });
+      } else if (action === "revise") {
+        steering.submit({ target: steering.snapshot().target, id: crypto.randomUUID(), text: "Withdraw that request." });
+      } else {
+        await updateConversation(chat.id, { ephemeral: true });
+        if (action === "off then on") {
+          await updateConversation(chat.id, { ephemeral: false });
+          await writeMemoryDocument(notes("Concurrent edit."), 0);
+        }
+      }
+    } finally { finish(); }
+    await memoryExtractionsSettled();
+    assert.equal(sent.extraction.length, 1, "withdrawn evidence cannot be submitted again after a conflict");
+    assert.deepEqual(events, ["failed"]);
+    assert.equal((await readMemoryDocument()).content, action === "off then on" ? notes("Concurrent edit.") : "");
+  });
+}
 
 test("queued sorting skips superseded notes and coalesces successive edits", async t => {
   await writeMemoryDocument(notes("Private.", "Original."), 0);

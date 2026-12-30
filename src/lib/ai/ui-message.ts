@@ -181,13 +181,15 @@ export function encodePersistedUserMessage(payload: PersistedUserMessagePayload)
   return `${USER_MESSAGE_PREFIX}${JSON.stringify(payload)}`;
 }
 
-export function decodePersistedUserMessage(content: string): PersistedUserMessagePayload | null {
+export function decodePersistedUserMessage(content: string, options?: { authorOnly?: boolean }): PersistedUserMessagePayload | null {
   if (!content.startsWith(USER_MESSAGE_PREFIX)) return null;
   const raw = content.slice(USER_MESSAGE_PREFIX.length);
 
   try {
     const parsed = JSON.parse(raw) as PersistedUserMessagePayload;
     if (!parsed || parsed.type !== "user-message") return null;
+    // Unknown notice formats must never turn an automatic report into a user statement.
+    if (options?.authorOnly && parsed.notice !== undefined) return null;
     if (typeof parsed.text !== "string" || !Array.isArray(parsed.files)) return null;
 
     const validFiles = parsed.files.filter(

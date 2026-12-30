@@ -133,11 +133,12 @@ const TOOL_CATALOG = {
   }),
   extractMemory: implementBuiltin("extractMemory", {
     access: { resource: "memory", write: true },
-    execute: async ({ input, chatId, modelRef, usesMemory, signal }) => {
+    execute: async ({ input, chatId, modelRef, runId, usesMemory, memoryUpdates, imageScope, signal, writeRefusal }) => {
       if (usesMemory === false) return { status: "skipped", reason: "memory-off" };
       const { scheduleMemoryExtraction } = await import("@/lib/memory/extraction").catch(failComponentLoad);
       signal?.throwIfAborted();
-      return scheduleMemoryExtraction({ chatId, modelRef, hint: input.worthKeeping, userAsked: input.userAsked });
+      return scheduleMemoryExtraction({ chatId, modelRef, runId, hint: input.worthKeeping, userAsked: input.userAsked,
+        memoryUpdates, through: imageScope?.through, signal, writeRefusal });
     },
   }),
   // A task sub-agent: its own context and the conversation's tools, within the conversation's approval rule (see src/lib/agents/task.ts).

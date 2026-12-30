@@ -272,11 +272,9 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
     window.localStorage.setItem(lastActiveChatKey(), activeChatId);
   }, [activeChatId]);
   /**
-   * Flipping the memory switch applies from the next message, and the list is
-   * updated from the response rather than optimistically, so the header never
-   * claims a state the server did not store.
+   * New prompts use the saved setting. Switching off also blocks pending
+   * extractions from writing. Reload the list before reporting the result.
    */
-  /** Resolves whether the change was saved; the list is reloaded either way. */
   async function toggleEphemeral(next: boolean): Promise<boolean> {
     const chat = chats.find((item) => item.id === activeChatId);
     if (!chat || ephemeralSavingRef.current) return false;
