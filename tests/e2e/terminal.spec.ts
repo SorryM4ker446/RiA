@@ -1,4 +1,5 @@
 import { openExecutionDetails } from "../helpers/execution-records";
+import { priorNodeInspection } from "../fixtures/terminal-inspection";
 import { trackChatStreams, waitForChatStream, isContinuationHeld, releaseContinuation } from "../helpers/chat-stream";
 import { expect, test as base, type Page } from "@playwright/test";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, mkdirSync, writeFileSync, unlinkSync } from "node:fs";
@@ -502,6 +503,7 @@ test("obsolete local tool approvals are refused without consuming the pending ac
   for (const [caseId, input, refusal] of [
     ["folder", { grantId: other.id, command }, 403],
     ["environment", { grantId: main.id, command, environmentNames: ["BUILD_PROFILE"] }, 409],
+    ["inspection", { grantId: main.id, inspectTool: "node", command: priorNodeInspection }, 409],
   ] as const) {
     const callId = `legacy-${caseId}`;
     const part = { type: "tool-runTerminalCommand", toolCallId: callId, state: "approval-requested", input, approval: { id: callId } };

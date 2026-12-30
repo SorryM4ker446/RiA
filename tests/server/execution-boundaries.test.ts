@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { test, type TestContext } from "node:test";
+import type { TerminalCommandResult } from "@/lib/terminal/schema";
+import { priorNodeInspection } from "../fixtures/terminal-inspection";
 import { createTestDatabase } from "../helpers/database";
 
 /** Observe resolved imports, including re-exports and lazy readers
@@ -18,6 +20,48 @@ function watchImports(t: TestContext) {
   t.after(() => hook.deregister());
   return modules;
 }
+
+test("terminal inspection history replays current and older results without loading the inspector or storage", async t => {
+  const loaded = watchImports(t);
+  const { terminalInputSchema } = await import("@/lib/terminal/schema");
+  const { inspectionCommand } = await import("@/lib/terminal/inspect-command");
+  const { terminalModelOutput } = await import("@/lib/terminal/model-output");
+  const { projectTerminalInputs, sanitizeTerminalToolCall } = await import("@/lib/terminal/model-input");
+  const { toolPart } = await import("@/lib/server/request-schemas");
+  const { convertToModelMessages } = await import("ai");
+  const command = inspectionCommand("node");
+  assert.ok(command);
+  assert.notEqual(command, priorNodeInspection);
+  const current: TerminalCommandResult["toolResolution"] = {
+    name: "node", scope: "current shell, loaded commands and PATH", runtimeVersion: "not probed", configuration: "unavailable",
+    selected: null, shadowed: [], moreMatches: false, variables: {},
+  };
+  const earlier: TerminalCommandResult["toolResolution"] = {
+    ...current, configuration: "read",
+    selected: { kind: "Application", command: "node.exe", target: "C:\\tools\\node.exe", pathSource: "launch", locations: ["NVM_HOME"], possibleManagerEntry: true },
+    variables: { NVM_HOME: { effective: "launch", empty: false, launch: true, machine: null, user: null } },
+    requirements: [{ file: "package.json", fields: { "engines.node": ">=20" } }],
+  };
+  for (const [script, toolResolution] of [[command, current], [priorNodeInspection, earlier]] as const) {
+    const input = { grantId: "project", inspectTool: "node", command: script };
+    const output = { status: "completed", exitCode: 0, stdout: "", stderr: "", toolResolution };
+    const part = { type: "tool-runTerminalCommand", toolCallId: "lookup", state: "output-available", input, output } as const;
+    assert.deepEqual(toolPart.parse(part), part);
+    const messages = await convertToModelMessages([{ role: "assistant", parts: [structuredClone(part)] }],
+      { tools: { runTerminalCommand: { inputSchema: terminalInputSchema, toModelOutput: terminalModelOutput } } });
+    const result = messages.find(message => message.role === "tool")?.content.find(part => part.type === "tool-result");
+    assert.deepEqual(result?.output, { type: "json", value: output });
+    const toolName = "runTerminalCommand";
+    const projected = projectTerminalInputs([{ role: "assistant", content: [{ type: "tool-call", toolName, toolCallId: "lookup", input }] }]);
+    assert.deepEqual(projected[0].content[0], { type: "tool-call", toolName, toolCallId: "lookup", input: { grantId: "project", inspectTool: "node" } });
+    // New calls with both fields must still face strict input validation.
+    const fresh = { toolName, input: JSON.stringify(input) };
+    assert.deepEqual(sanitizeTerminalToolCall(fresh), fresh);
+  }
+  assert.ok(loaded.has("lib/terminal/schema"));
+  const services = ["lib/terminal/tool-resolution", "lib/terminal/environment", "lib/terminal/runtime", "lib/project-files/service", "tools/execution"];
+  assert.deepEqual([...loaded].filter(id => id.startsWith("db/") || services.includes(id)), []);
+});
 
 test("step planning can switch models and resume a visible search without storage or an executor", async t => {
   const loaded = watchImports(t);
