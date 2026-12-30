@@ -3,7 +3,7 @@ import { z } from "zod";
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { chatRequestSchema, toolPart } from "@/lib/server/request-schemas";
-import { historicalToolText, historyTextExcerpt } from "./tool-history";
+import { historicalToolText, historyTextExcerpt, previousToolPart } from "./tool-history";
 
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const fields = new Set(["messages", "parts", "id", "role", "metadata", "type", "text", "state", "approval", "approved", "toolCallId",
@@ -52,7 +52,8 @@ export function historyPart(part: unknown, active = false): unknown {
     const staleReason = part.state === "approval-requested" && record(part.approval) && part.approval.reason !== undefined;
     if (!staleReason && toolPart.safeParse(part).success) return part;
   }
-  return { type: "text", text: historicalToolText(part as UIMessage["parts"][number]) };
+  const historical = part as UIMessage["parts"][number];
+  return { type: "text", text: historicalToolText(active ? historical : previousToolPart(historical)) };
 }
 
 function recoverHistory(raw: unknown, recovered: Set<string>) {

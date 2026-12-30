@@ -12,16 +12,26 @@ export const readPluginSkill = implementBuiltin("readPluginSkill", {
     const { row, manifest } = active;
     const snapshot = manifest.marketplace;
     signal?.throwIfAborted();
-    if (!input.path) return {
-      packageId: row.packageId,
-      skills: manifest.skills.map(skill => ({ name: skill.name, whenToUse: skill.description, instructions: skill.instructions })),
-      ...(snapshot ? { hash: snapshot.hash, files: snapshot.files.map(file => ({ path: file.path, characters: file.contents.length })) } : {}),
-      scriptsExecutable: false,
-    };
+    const skills = manifest.skills.filter(skill => input.skillId === undefined || skill.id === input.skillId);
+    if (!skills.length) throw new ApiError({ code: "NOT_FOUND", message: t("lib.chat.invocation.skillUnavailable") });
+    const path = input.path || (snapshot && input.skillId ? "SKILL.md" : undefined);
+    if (!path) {
+      // A package ID alone still identifies a single native skill unambiguously.
+      const single = !snapshot && skills.length === 1;
+      return {
+        packageId: row.packageId,
+        ...(single ? { skillId: skills[0].id, offset: input.offset, nextOffset: null } : {}),
+        skills: skills.map(skill => ({ id: skill.id, name: skill.name, whenToUse: skill.description,
+          ...(single ? { instructions: skill.instructions.slice(input.offset) } : {}) })),
+        ...(snapshot ? { hash: snapshot.hash, files: snapshot.files.map(file => ({ path: file.path, characters: file.contents.length })) } : {}),
+        scriptsExecutable: false,
+      };
+    }
     if (!snapshot) throw new ApiError({ code: "NOT_FOUND", message: t("server.skills.noReferenceFiles") });
-    const file = snapshot.files.find(item => item.path === input.path);
+    const file = snapshot.files.find(item => item.path === path);
     if (!file) throw new ApiError({ code: "NOT_FOUND", message: t("server.skills.fileMissing") });
-    const end = Math.min(file.contents.length, input.offset + 12_000);
-    return { packageId: row.packageId, hash: snapshot.hash, path: file.path, contents: file.contents.slice(input.offset, end), nextOffset: end < file.contents.length ? end : null, scriptsExecutable: false };
+    let end = Math.min(file.contents.length, input.offset + 12_000);
+    if (end < file.contents.length && /[\uD800-\uDBFF]/.test(file.contents.charAt(end - 1))) end--;
+    return { packageId: row.packageId, hash: snapshot.hash, path: file.path, offset: input.offset, contents: file.contents.slice(input.offset, end), nextOffset: end < file.contents.length ? end : null, scriptsExecutable: false };
   },
 });

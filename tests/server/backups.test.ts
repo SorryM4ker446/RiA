@@ -116,11 +116,11 @@ test("portable restore retains machine-local extensions but disables them and in
   process.env.RIA_EXTENSION_KEY = Buffer.alloc(32, 42).toString("base64");
   try {
     const { parsePlugin } = await import("@/lib/plugins/schema");
-    const { installPlugin, setPluginState, formatPluginSkills } = await import("@/lib/plugins/store");
+    const { installPlugin, setPluginState, activeSkillPackages } = await import("@/lib/plugins/store");
     const { pluginFixture } = await import("../helpers/plugin-fixture");
     const plugin = await installPlugin(parsePlugin(pluginFixture()));
     await setPluginState(plugin.id, { revision: plugin.revision, enabled: true });
-    assert.match(await formatPluginSkills(), /PLUGIN_SKILL_EVIDENCE/);
+    assert.match((await activeSkillPackages())[0].manifest.skills[0].instructions, /PLUGIN_SKILL_EVIDENCE/);
     const credentials = encryptCredentials(id, { Authorization: "Bearer synthetic-backup-token" });
     await db.extension.create({ data: { id, name: "Machine-local connection", kind: "http", config: { type: "http", url: "http://localhost/machine-only", method: "POST", description: "Test connection", inputSchema: { type: "object" } }, tools: [], credentials, enabled: true, revision: 1, testedRevision: 1 } });
     const backup = await exclusiveDataOperation(() => archive.createAccountBackup(false));
@@ -139,7 +139,7 @@ test("portable restore retains machine-local extensions but disables them and in
     assert.equal(retained.testedRevision, null);
     const retainedPlugin = await db.pluginPackage.findUniqueOrThrow({ where: { id: plugin.id } });
     assert.equal(retainedPlugin.enabled, false); assert.equal(retainedPlugin.revision, 3);
-    assert.equal(await formatPluginSkills(), "");
+    assert.deepEqual(await activeSkillPackages(), []);
   } finally {
     if (originalKey === undefined) delete process.env.RIA_EXTENSION_KEY;
     else process.env.RIA_EXTENSION_KEY = originalKey;

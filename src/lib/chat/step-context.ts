@@ -7,7 +7,7 @@ import { REQUEST_CONTEXT_HEADER, type ContextReport } from "./context-report";
 import { historicalToolText, historyTextExcerpt, shownExcerptCharacters, summaryRecordCharacters, TOOL_HISTORY_CHARACTERS } from "./tool-history";
 import { projectInstructionReadReference, readEvidence, readEvidenceReference } from "./tool-read-evidence";
 import { scopedRulePath, stepImageStats } from "./step-parts";
-import { toolCallsIn, workspaceFileObservation, writtenBatchFiles, type RestoredContextSnapshot, type SummaryState } from "./compaction-state";
+import { RESTORED_CONTEXT_VERSION, toolCallsIn, workspaceFileObservation, writtenBatchFiles, type RestoredContextSnapshot, type SummaryState } from "./compaction-state";
 import { issuedReportCursor, reportSearchProgress, type Search, type ReportSearchSource } from "./compaction-report-search";
 import { differentConditions, type VisibleCalculation } from "@/lib/agents/report-context";
 import { reportWithHeldActions } from "@/lib/agents/report-status";
@@ -178,13 +178,13 @@ export function createStepContext(params: {
   userHistory?: () => SummaryState["userHistory"];
   reportSearches?: ReportSearchSource;
   /** Parts of the instructions and tools that count separately in the usage view. */
-  sizes?: { skills?: string; extensionTools?: unknown; projectInstructions?: string };
+  sizes?: { skills?: string; inlineSkills?: string; extensionTools?: unknown; projectInstructions?: string };
   projectInstructionsFile?: ProjectInstructionFile;
   /** Keep a new restore snapshot only once a step that included it finishes. */
   onRestored?: (restored: RestoredContextSnapshot) => void;
   /** A returned write must settle before reading the newly covered user statements. */
   onFold?: (fold: { state: string; calls: string[]; coveredTurns: number; evidence: ModelMessage[]; degraded: boolean }) => void | Promise<unknown>;
-  /** What to put back under a new summary: references to files out of view, and active skills. */
+  /** References to files out of view after a fold. */
   restoreAfterFold?: (inUse: Set<string>, workspaceId: string | null, inputTokens: number) => Promise<string>;
   /** The grant needed to include workspace file references. */
   restoreWorkspace?: () => Promise<string | null>;
@@ -200,7 +200,7 @@ export function createStepContext(params: {
   // Results and long inputs shown as excerpts, kept stable so the prompt prefix stops changing.
   const excerpts = new Map<string, { output: ToolResult["output"]; shownReportMatches?: number }>(), inputExcerpts = new Map<string, unknown>();
   const reusedCalls = new Set<string>();
-  // Files and skills put back under the summary. Read once and sent unchanged in the same
+  // File references put back under the summary. Read once and sent unchanged in the same
   // place from one request to the next, so a provider's prompt cache keeps matching them.
   let restored = params.handoff?.restored;
   let pendingRestore: RestoredContextSnapshot | undefined;
@@ -224,7 +224,7 @@ export function createStepContext(params: {
     const current = workspaceId === null || await restoreWorkspace() === workspaceId;
     params.signal?.throwIfAborted();
     const next: RestoredContextSnapshot | undefined = text !== undefined && current
-      ? { version: 2, text, workspaceId, inputTokens: budget.inputTokens, ...(projectInstructionsPath ? { projectInstructionsPath } : {}) } : undefined;
+      ? { version: RESTORED_CONTEXT_VERSION, text, workspaceId, inputTokens: budget.inputTokens, ...(projectInstructionsPath ? { projectInstructionsPath } : {}) } : undefined;
     if (restored?.text !== next?.text) version++;
     restored = next;
     pendingRestore = report.degraded ? undefined : restored;
@@ -408,10 +408,15 @@ export function createStepContext(params: {
   function composition(prepared: ModelMessage[]) {
     const size = (value: unknown) => estimateTextTokens(typeof value === "string" ? value : JSON.stringify(value) ?? "");
     const parts = { messages: 0, toolResults: 0, summary: 0, reference: 0 };
+    let inlineSkills = 0;
     prepared.forEach((message, index) => {
       if (typeof message.content === "string") { parts[index === 0 && state ? "summary" : "messages"] += size(message.content); return; }
       for (const part of message.content) {
         if (part.type === "text" && scopedRules.includes(part.text)) continue;
+        if (message.role === "user" && part.type === "text" && part.text === params.sizes?.inlineSkills && !inlineSkills) {
+          inlineSkills = size(part.text);
+          continue;
+        }
         if (part.type === "text") parts[part.text.startsWith(REQUEST_CONTEXT_HEADER) ? "reference" : "messages"] += size(part.text);
         else if (part.type === "file" || part.type === "image") parts.messages += estimateContentTokens(part);
         else if (part.type === "tool-result" && part.output.type === "content") parts.toolResults += estimateContentTokens(part);
@@ -420,7 +425,7 @@ export function createStepContext(params: {
     });
     const skills = size(params.sizes?.skills ?? ""), extensionToolSize = extensionTools ? size(extensionTools) : 0;
     const projectTokens = size(projectInstructions) + scopedRules.reduce((n, value) => n + size(value), 0);
-    return { ...parts, skills, extensionTools: extensionToolSize, ...(projectTokens ? { projectInstructions: projectTokens } : {}),
+    return { ...parts, skills: skills + inlineSkills, extensionTools: extensionToolSize, ...(projectTokens ? { projectInstructions: projectTokens } : {}),
       system: Math.max(0, size(system) - skills - size(projectInstructions)), tools: Math.max(0, size(tools ?? "") - extensionToolSize) };
   }
   /**

@@ -126,8 +126,10 @@ test("a choice that cannot be honoured refuses the message before any model call
   await assert.rejects(resolveInvocation(searchChoice, { modelSupportsTools: false }), { code: "VALIDATION_ERROR" });
 });
 
-test("any number of chosen skills travel with the message, and do not narrow the tools", async t => {
-  const calls = script(t, [{ text: "Used them." }]);
+test("chosen skills start as references and load independently without narrowing the tools", async t => {
+  const calls = script(t, ["tone", "outline"].map(skillId => ({
+    tool: { name: "readPluginSkill", input: { packageId: "writing-pack", skillId } },
+  })));
   const skill = (id: string, name: string) => ({ id, name, description: "A skill", instructions: `Instructions of ${name}.` });
   await db.pluginPackage.create({ data: { id: "writing-pack-row", packageId: "writing-pack", digest: "a".repeat(64), enabled: true, manifest: { format: "ria-plugin", schemaVersion: 1, id: "writing-pack", name: "Writing", version: "1.0.0", description: "Pack", author: "Test", skills: [skill("tone", "Tone"), skill("outline", "Outline")], connections: [] } } });
   const catalog = await catalogRoute.GET(new NextRequest("http://localhost/api/tools?mode=chat", { headers: { cookie: localAccessCookie() } }));
@@ -136,9 +138,115 @@ test("any number of chosen skills travel with the message, and do not narrow the
   const response = await post({ chatId: chat.id, messages: [user("skills-user", "写一段", { skills: [{ packageId: "writing-pack", skillId: "tone", label: "Tone" }, { packageId: "writing-pack", skillId: "outline", label: "Outline" }] })] });
   assert.equal(response.status, 200, await response.clone().text());
   await wireText(response);
-  assert.match(calls[0].prompt, /Instructions of Tone\./);
-  assert.match(calls[0].prompt, /Instructions of Outline\./);
+  assert.equal(calls.length, 3);
+  const [catalogMessage, ...request] = JSON.parse(calls[0].prompt);
+  assert.match(JSON.stringify(catalogMessage), /writing-pack/);
+  assert.match(JSON.stringify(request), /readPluginSkill.*tone.*outline/s);
+  assert.doesNotMatch(calls[0].prompt, /Instructions of/);
+  assert.match(calls[1].prompt, /Instructions of Tone\./);
+  assert.doesNotMatch(calls[1].prompt, /Instructions of Outline\./);
+  assert.match(calls[2].prompt, /Instructions of Outline\./);
   assert.ok(calls[0].tools.length > 1);
+  const again = await post({ chatId: chat.id, storedHistory: true, messages: [user("skill-history", "New topic.")] });
+  await wireText(again);
+  assert.match(calls[3].prompt, /guidanceOmitted/);
+  assert.doesNotMatch(calls[3].prompt, /Instructions of|The user selected these skills/);
+
+  const preferences = await seedTestModelPreferences(db);
+  preferences.library = preferences.library.map(model => ({ ...model, supportsTools: false }));
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings: preferences } });
+  const plain = await post({ chatId: chat.id, storedHistory: true, messages: [user("without-reader", "Continue.")] });
+  await wireText(plain);
+  assert.deepEqual(calls[4].tools, []);
+  assert.doesNotMatch(calls[4].prompt, /Instructions of|The user selected these skills/);
+});
+
+test("without tools only explicit choices travel, once each and only for the selected message", async t => {
+  const calls = script(t, []);
+  const preferences = await seedTestModelPreferences(db);
+  preferences.library = preferences.library.map(model => ({ ...model, supportsTools: false }));
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings: preferences } });
+  for (const id of ["atlas", "quartz"]) {
+    const skills = ["check", "format"].map(skillId => ({
+      id: skillId, name: "Same display name", description: "Check or format a record", instructions: `Apply ${id}.${skillId} here.`,
+    }));
+    await db.pluginPackage.create({ data: { id, packageId: id, digest: "a".repeat(64), enabled: true,
+      manifest: { format: "ria-plugin", schemaVersion: 1, id, name: id, version: "1.0.0", description: "Pack", author: "Test", skills, connections: [] } } });
+  }
+  const chosen = { packageId: "quartz", skillId: "check", label: "Stale label" };
+  const chat = await createChat({ title: "Inline skills" });
+  const response = await post({ chatId: chat.id, messages: [user("inline-user", "Also format with atlas.", {
+    skills: [chosen, { packageId: "atlas", skillId: "check", label: "Check" }, chosen],
+  })] });
+  assert.equal(response.status, 200);
+  await wireText(response);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].tools, []);
+  const [system, ...rest] = JSON.parse(calls[0].prompt);
+  assert.doesNotMatch(JSON.stringify(system), /Plugin skills|Apply (atlas|quartz)/);
+  const request = JSON.stringify(rest);
+  for (const id of ["atlas", "quartz"]) {
+    assert.ok(!request.includes(`Apply ${id}.format here.`));
+    assert.equal(request.split(`Apply ${id}.check here.`).length, 2);
+  }
+  assert.ok(request.indexOf("Apply quartz.check") < request.indexOf("Apply atlas.check"));
+  assert.doesNotMatch(request, /Stale label/);
+  assert.match(request, /No tools.*blocked/);
+  const answer = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" } });
+  const breakdown = decodePersistedAssistantToolMessage(answer.content)?.contextBudget?.breakdown;
+  assert.ok(breakdown && breakdown.skills > 0);
+  const again = await post({ chatId: chat.id, storedHistory: true, messages: [user("follow-up", "Also format with atlas.")] });
+  await wireText(again);
+  assert.equal(calls.length, 2);
+  assert.doesNotMatch(calls[1].prompt, /Apply (atlas|quartz)|Same display name/);
+});
+
+test("an empty tool template receives the selected marketplace entrypoint locally, without its loader or references", async t => {
+  const { marketSkillFiles } = await import("../helpers/skill-marketplace-fixture");
+  const { skillPackageId, snapshotHash } = await import("@/lib/plugins/skill-source");
+  const { installPlugin, setPluginState } = await import("@/lib/plugins/store");
+  const { parsePlugin } = await import("@/lib/plugins/schema");
+  const repository = "examples/editor", skill = "community-writing";
+  const files = marketSkillFiles.map(file => file.path === "SKILL.md" ? { ...file, contents: file.contents + "FINAL_SKILL_LINE" } : file);
+  const plugin = await installPlugin(parsePlugin({
+    format: "ria-plugin", schemaVersion: 1, id: skillPackageId(repository, skill), name: skill, description: "Edit", version: "1.0.0", author: "Test",
+    skills: [{ id: "main", name: "Editorial", description: "Edit", instructions: "LOADER_STUB" }],
+    marketplace: { provider: "skills.sh", repository, skill, files, hash: "a".repeat(64), contentHash: snapshotHash(files) },
+  }));
+  await setPluginState(plugin.id, { revision: plugin.revision, enabled: true });
+  const template = await saveAssistant(assistantConfigSchema.parse({ name: "Text only", instructions: "Help", tools: [] }));
+  const chat = await createChat({ title: "Edit", assistantTemplateId: template.id });
+  const calls = script(t, []);
+  const skills = [{ packageId: plugin.packageId, skillId: "main", label: "Editorial" }];
+  const response = await post({ chatId: chat.id, messages: [user("market", "Edit this.", { skills })] });
+  assert.equal(response.status, 200);
+  await wireText(response);
+  assert.deepEqual(calls[0].tools, []);
+  assert.match(calls[0].prompt, /SKILL_MARKET_MAIN.*FINAL_SKILL_LINE/);
+  assert.doesNotMatch(calls[0].prompt, /LOADER_STUB|SKILL_MARKET_REFERENCE|SKILL_SCRIPT_MUST_NOT_EXECUTE/);
+  const plain = await post({ chatId: chat.id, chatOnly: true, storedHistory: true, messages: [user("plain", "Follow up.")] });
+  await wireText(plain);
+  assert.doesNotMatch(calls[1].prompt, /SKILL_MARKET_MAIN|community-writing|LOADER_STUB/);
+
+  // The mock reports ten tokens regardless of input. Start the small model without that calibration.
+  await db.modelContextCalibration.deleteMany({});
+  const limited = await seedTestModelPreferences(db);
+  limited.library = limited.library.map(model => ({ ...model, contextLength: 4096 }));
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings: limited } });
+  const small = await createChat({ title: "Limited", assistantTemplateId: template.id });
+  const oversized = await post({ chatId: small.id, messages: [user("too-large", "Edit this.", { skills })] });
+  assert.equal(oversized.status, 413);
+  assert.equal((await oversized.json()).error.code, "CONTEXT_LIMIT");
+  assert.equal(calls.length, 2);
+  assert.equal(await db.message.count({ where: { chatId: small.id } }), 0);
+
+  // A rejected tool-enabled turn must also leave the draft out of stored history.
+  const full = await createChat({ title: "All tools" });
+  const refused = await post({ chatId: full.id, messages: [user("long-request", "Text ".repeat(4_000), { skills })] });
+  assert.equal(refused.status, 413);
+  assert.equal((await refused.json()).error.code, "CONTEXT_LIMIT");
+  assert.equal(calls.length, 2);
+  assert.equal(await db.message.count({ where: { chatId: full.id } }), 0);
 });
 
 test("the direct route converts a library document, and refuses what a conversation should do", async () => {

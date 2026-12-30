@@ -24,10 +24,10 @@ export const builtinSpecs = {
   readPluginSkill: {
     displayName: t("tools.readPluginSkill.displayName"),
     description: t("tools.readPluginSkill.description"),
-    modelDescription: "Load an enabled plugin skill listed in the skill index: its instructions and, for marketplace skills, its bundled files. Use it when a listed skill fits the task, before following it; not for the user's documents or for skills that are not enabled. Omit path to get the package's skill instructions; then read SKILL.md and relevant references by path. A file response holds at most 12000 characters; continue at nextOffset until null. It cannot reach local files or the network, or run scripts.",
+    modelDescription: "Read enabled skill guidance by packageId. Use the listed skillId for a single inline skill or path SKILL.md for a marketplace skill. The package ID alone lists multiple skills or bundled files, or reads a lone inline skill. Read relevant bundled files by path. For a partial file or skill, repeat the same request with offset set to nextOffset until null. This reader cannot run scripts or grant permissions. If a required tool or dependency is unavailable, identify the blocked step and do what you can without it.",
     modeSupport: ["chat"],
     surface: { category: "context", user: null, template: "always" },
-    inputSchema: z.strictObject({ packageId: z.string().max(100), path: z.string().max(300).optional(), offset: z.number().int().min(0).max(500_000).default(0) }),
+    inputSchema: z.strictObject({ packageId: z.string().max(100), skillId: z.string().min(1).max(60).optional(), path: z.string().max(300).optional(), offset: z.number().int().min(0).max(500_000).default(0) }),
   },
   readDocument: {
     displayName: t("tools.readDocument.displayName"),

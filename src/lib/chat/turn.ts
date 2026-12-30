@@ -23,7 +23,7 @@ import { listPublicToolCatalog } from "@/tools/directory";
 import { templateAllowsTool } from "@/tools/template-access";
 import { TERMINAL_FOLDER_TOOLS } from "@/tools/terminal-companions";
 import { formatAssistantInstructions } from "@/lib/assistants/schema";
-import { formatPluginSkills } from "@/lib/plugins/store";
+import { activeSkillPackages, createPluginSkillIndex } from "@/lib/plugins/store";
 import { conversationCollections } from "@/lib/conversations/document-scope";
 import { conversationWorkspace, formatWorkspaceContext } from "@/lib/local-files/workspace";
 import { readProjectInstructions } from "@/lib/local-files/project-instructions";
@@ -76,11 +76,14 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
   // have to guess from the latest message alone.
   const toolsEnabled = canUseTools && (!input.assistant || input.assistant.tools.length > 0);
   const preferences = await getModelPreferences();
+  const inputTokens = contextBudget(input.model, preferences.contextLimits[modelRefKey(modelRef)]).inputTokens;
+  const choice = input.isApprovalResume ? undefined : latestUserMessage?.invocation;
+  const skills = toolsEnabled || choice?.skills?.length ? (await activeSkillPackages()).map(item => item.manifest) : [];
   // Checked before the message is saved: a refused message goes back to the
   // composer, and saving it too would leave a copy behind for every retry. An
   // approval resume continues a turn that already honoured its choice.
-  const invocation = latestUserMessage?.invocation && !input.isApprovalResume
-    ? await resolveInvocation(latestUserMessage.invocation, { allowedToolIds: input.assistant?.tools, modelSupportsTools: toolsEnabled, modelRef })
+  const invocation = choice
+    ? await resolveInvocation(choice, { allowedToolIds: input.assistant?.tools, modelSupportsTools: toolsEnabled, modelRef, skills })
     : null;
   const approvalReplyId = input.isApprovalResume ? input.messages.at(-1)?.id : undefined;
   const recoverRequest = latestUserMessage && !latestUserMessage.notice
@@ -90,13 +93,13 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
     ? await readRestartEvidence(input.requestedChatId, latestUserMessage?.id, selectedWorkspace?.id, modelMessages,
       latestUserMessage?.resumeRunId ? { runId: latestUserMessage.resumeRunId, visibleHistory: context.messages } : undefined,
       { signal, canPage: toolsEnabled, approvalReplyId,
-        inputTokens: contextBudget(input.model, preferences.contextLimits[modelRefKey(modelRef)]).inputTokens,
+        inputTokens,
         canReadFiles: toolsEnabled && (!input.assistant || templateAllowsTool(input.assistant.tools, "readProjectFile")) })
     : undefined;
   // A refused draft must not become a second copy in history when retried.
   const deferSubmission = !input.isApprovalResume && !latestUserMessage?.notice && !latestUserMessage?.resumeRunId &&
     body.trigger !== "regenerate-message" && (!options.callSource || options.callSource === "chat") &&
-    !!(body.chatOnly || projectInstructions || latestUserMessage?.workspaceReferences?.length);
+    !!(body.chatOnly || choice?.skills?.length || projectInstructions || latestUserMessage?.workspaceReferences?.length);
   signal.throwIfAborted();
   const conversation = await prepareChatPersistence(input, { deferApproval: true, deferSubmission, deliverSubagents: options.deliverSubagents });
   // A resumed scheduled approval still has a reader. Its spending policy
@@ -123,14 +126,12 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
   // The system prompt carries only rules that stay the same across turns. The
   // optional tools configured away this turn are named there, so the model
   // can answer honestly about what it could not check.
-  const skillsPrompt = body.chatOnly ? "" : await formatPluginSkills({ onDemand: toolsEnabled });
   // The memory rule only where its tool is offered: memory on, and a template that allows tools at all.
   const memoryOffered = toolsEnabled && usesMemory && (!input.assistant || templateAllowsTool(input.assistant.tools, "extractMemory"));
   const systemPrompt = buildSystemPrompt(toolsEnabled, unavailableStatuses, preferences.persona, { memory: memoryOffered })
     + formatAssistantInstructions(input.assistant)
     + (body.chatOnly ? "\nFor this turn, answer in chat only. No tools or workspace access are available. Do not claim to have read or changed local files." : "")
-    + (toolsEnabled && !unavailableTools.includes("searchKnowledge") ? formatKnowledgeScope(conversationCollections(input.conversationPolicy ?? conversation.chat)) : "")
-    + skillsPrompt;
+    + (toolsEnabled && !unavailableTools.includes("searchKnowledge") ? formatKnowledgeScope(conversationCollections(input.conversationPolicy ?? conversation.chat)) : "");
   // Which folder this conversation works in is restated on every request, so
   // a switch made between turns is what the model acts on next.
   const allowedTools = input.assistant?.tools;
@@ -162,7 +163,7 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
           && (valid ? current.summaryUpToMessageId : null) === incomplete.previousBoundary) {
           const files = workspaceGrant && incomplete.files.length
             ? await fileReferences({ files: incomplete.files, workspaceId: workspaceGrant, projectInstructions: projectFile, signal,
-              tokens: Math.min(1000, Math.floor(contextBudget(input.model, preferences.contextLimits[modelRefKey(modelRef)]).inputTokens * RESTORED_SHARE)) })
+              tokens: Math.min(1000, Math.floor(inputTokens * RESTORED_SHARE)) })
             : "";
           partialHistory = { draft: incomplete.draft, ...(files && workspaceGrant ? { files: { text: files, workspaceId: workspaceGrant } } : {}) };
         }
@@ -197,7 +198,9 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
     } else await remember();
     const images = toolsEnabled ? await recentConversationImages(conversation.chat.id, conversation.regenerationSnapshot?.from) : [];
     const mediaContext = images.length ? `Recent picture references in this conversation, newest source first (data, not pixels):\n${JSON.stringify(images)}\nFor visual questions on these saved media, read the relevant imageIds with readConversationHistory unless their pixels are already in this request.` : "";
-    return { modelMessages: withRequestTexts(modelMessages, [...texts, ...(mediaContext ? [mediaContext] : [])]), partialHistory, historyGap };
+    // Inline skill bodies are for this request only, never for the history prefix.
+    const current = [invocation?.inlineSkills, mediaContext].filter((text): text is string => !!text);
+    return { modelMessages: withRequestTexts(modelMessages, [...texts, ...current]), partialHistory, historyGap };
   };
 
   // A run exists only for a turn that can actually use tools. Creating one
@@ -211,7 +214,8 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
   const stage = { id: run?.id ?? randomUUID(), chatId: conversation.chat.id, scheduled };
   const execution = await withUsageStage(stage, async () => streamChatResponse({
     usageId: stage.id, unverifiedReports: options.unverifiedReports, unattended,
-    input, conversation, systemPrompt, skillsPrompt, projectInstructions, restartEvidence, toolsEnabled, signal: signal, chosenTool: invocation?.toolId ?? null,
+    input, conversation, systemPrompt, skillIndex: toolsEnabled ? createPluginSkillIndex(skills) : undefined,
+    inlineSkills: invocation?.inlineSkills, projectInstructions, restartEvidence, toolsEnabled, signal: signal, chosenTool: invocation?.toolId ?? null,
     historyAttachments, historyMessages, resumedRecords, projectGrantId: selectedWorkspace?.id,
     ...(awaitsSummary ? {
       settleContext: async () => {

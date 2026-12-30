@@ -31,15 +31,30 @@ immediately. Combined packages require configuration, successful connection
 detection and explicit tool selection before package activation. Credentials
 remain in the existing encrypted connection store, outside the package manifest.
 
-When tool calls are enabled for a chat request, enabled skills contribute only a compact index
-(name, purpose, package ID and, for community skills, snapshot identity) to
-subsequent chat requests. The internal `readPluginSkill` tool returns a package's
-skill instructions on demand, and for community skills also loads `SKILL.md` and
-selected references with 12,000-character pages and explicit continuation
-offsets. Without tool calling, RiA can include the inline instructions but cannot
-load additional files. Chat-only turns omit the automatic skill index and guidance.
-Choosing skills in the composer's slash menu sends their inline instructions
-with that message. The reader itself is absent from the slash menu and template
+When tools are available, RiA gives the model a catalog of enabled skills.
+It uses up to 2% of the model's available input budget, after reserves.
+Names and complete lookup keys take priority over descriptions. Small windows
+may omit entries. Selecting one or more skills in the slash menu gives the
+model their lookup keys even if the catalog has no room for them.
+The model uses `readPluginSkill` to read the relevant instructions by package
+and skill ID, or by package and path for community skills. A package ID
+alone lists the available skills or files. When a package contains a single
+inline skill, its ID alone also works for reading the instructions. File pages contain
+up to 12,000 characters. A partial result includes a `nextOffset` to continue
+from the first omitted character.
+
+When the model cannot call tools or the assistant template has no tools, select
+each skill you want in the slash menu. Naming a skill in prose alone cannot
+load it. RiA includes each selected skill once for this message. Community
+skills use the installed `SKILL.md` in full. The model cannot open additional
+files. If the selection and request exceed the input budget, reduce the
+selection or choose a larger window. RiA does not silently truncate the
+instructions. Chat-only turns receive no automatic catalog or guidance.
+Approvals continue the current selection. On later turns, RiA keeps the
+record of a skill read and omits its instructions from automatic history
+and restart excerpts. You can still inspect the original result.
+
+The reader itself is absent from the slash menu and template
 capability list. Reading guidance grants no extra tool permissions. The complete
 downloaded files are saved in the package manifest in the local SQLite database,
 not truncated to the inline instruction limit or written to executable folders.
@@ -52,8 +67,7 @@ preserved as references, never launched, and required runtimes, accounts, browse
 or services are not auto-installed. Skills requiring those capabilities can only
 complete the parts supported by the configured RiA tools; the assistant must report
 missing capabilities. Installing a Skill does not install an MCP connection or
-arbitrary Claude/DSH plugin runtime. A model without tool support cannot load these
-on-demand files.
+arbitrary Claude/DSH plugin runtime.
 The model applies relevant skills without gaining any additional permissions.
 Tool allowlists, directory grants, schema checks, budgets and the conversation's
 [approval rule for external tools](extensions.md#add-and-use-a-connection)

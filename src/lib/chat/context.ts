@@ -1,6 +1,6 @@
 import type { UIMessage } from "ai";
 import { z } from "zod";
-import { historicalToolText, historyTextExcerpt } from "./tool-history";
+import { historicalToolText, historyTextExcerpt, previousToolPart } from "./tool-history";
 import { readMessageNotice } from "./invocation-schema";
 import { estimateTextTokens } from "@/lib/models/context-budget";
 import type { PersistedStep } from "@/lib/ai/ui-message";
@@ -76,13 +76,13 @@ export function historicalText(message: UIMessage, maxCharacters?: number, recor
     const notice = omitted ? `[Historical excerpt: ${omitted} earlier tool calls omitted]\n` : "";
     const answer = prose ? `\nAssistant text (excerpt):\n${historyTextExcerpt(prose, Math.floor(maxCharacters / 5))}` : "";
     const budget = Math.max(0, Math.floor((maxCharacters - notice.length - answer.length - selected.length) / selected.length));
-    return historyTextExcerpt(notice + selected.map(part => historicalToolText(part, budget)).join("\n") + answer, maxCharacters);
+    return historyTextExcerpt(notice + selected.map(part => historicalToolText(previousToolPart(part), budget)).join("\n") + answer, maxCharacters);
   }
   return message.parts.map((part) => {
     if (part.type === "text") return part.text;
     if (part.type === "file") return `[attachment: ${part.filename || part.mediaType}]`;
     if (isToolPart(part) && "state" in part) {
-      return historicalToolText(part, recordCharacters);
+      return historicalToolText(previousToolPart(part), recordCharacters);
     }
     return "";
   }).filter(Boolean).join("\n");
@@ -116,7 +116,7 @@ function historyTurn(message: UIMessage): UIMessage {
   // very long input, such as a whole script, must not push the turn out of the
   // window for the sake of text the model rarely needs again.
   const record = (part: UIMessage["parts"][number]) => {
-    const { approval: _settled, ...rest } = part as typeof part & { approval?: unknown; input?: unknown };
+    const { approval: _settled, ...rest } = previousToolPart(part) as typeof part & { approval?: unknown; input?: unknown };
     const input = JSON.stringify(rest.input) ?? "";
     return (input.length > HISTORY_INPUT_CHARACTERS ? { ...rest, input: { excerpt: historyTextExcerpt(input, HISTORY_INPUT_CHARACTERS) } } : rest) as UIMessage["parts"][number];
   };

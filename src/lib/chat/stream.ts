@@ -89,8 +89,8 @@ function showReviewedCalls() {
 }
 
 type ChatAnswer = { unverifiedReports?: boolean; unattended: boolean; usageId?: string; projectGrantId?: string; input: ChatRequest; conversation: ChatPersistence; systemPrompt: string; modelMessages: ModelMessage[]; toolsEnabled: boolean; signal: AbortSignal; unavailableTools?: string[]; runId?: string | null; usesMemory?: boolean; compactionAllowance?: CompactionAllowance; chosenTool?: string | null;
-  /** The part of the system prompt listing skills, which the usage view counts separately. */
-  skillsPrompt?: string;
+  skillIndex?: (inputTokens: number) => string;
+  inlineSkills?: string;
   projectInstructions: ProjectInstructions;
   restartEvidence?: RestartEvidence;
   historyAttachments?: { count: number; bytes: number };
@@ -265,7 +265,7 @@ function endsWhenStopped(signal: AbortSignal) {
 }
 
 async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnResult) => void; organize: (work: () => Promise<string>) => Promise<string> }) {
-  const { input, conversation, systemPrompt, toolsEnabled, signal } = params;
+  const { input, conversation, toolsEnabled, signal } = params;
   const turn = currentTurn();
   let fittedInstructions = 0;
   const { modelRef, body } = input;
@@ -308,6 +308,8 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     verifyTarget: () => stepContext.authorizeRestoredContext(),
     verifyStoredAccess: grantId ? client => requireConversationWorkspace(chat.id, grantId, client) : undefined,
   });
+  const sizes = { skills: "", inlineSkills: params.inlineSkills, projectInstructions: projectPrompt };
+  let systemPrompt = params.systemPrompt;
   let activeSystem = systemPrompt;
   let reviewMessages: ModelMessage[] | undefined;
   const stored = input.regenerationSnapshot ? null : await storedSummary(chat.id);
@@ -356,6 +358,12 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     reviewHistory,
     activeModel: () => target.ref, reviewMessages: () => reviewMessages, reviewUserText, deferImageOutput: true, imageScope, localFileImages }) : undefined;
   const tools = modelTools?.sdk.tools;
+  function fitSkillIndex(inputTokens: number) {
+    sizes.skills = tools?.readPluginSkill ? params.skillIndex?.(inputTokens) ?? "" : "";
+    systemPrompt = params.systemPrompt + sizes.skills;
+    activeSystem = systemPrompt;
+  }
+  fitSkillIndex(budget.inputTokens);
   // An assistant's tools can all be unavailable this turn, leaving none to send.
   const modelMessages = tools && !Object.keys(tools).length && !input.isApprovalResume ? withoutToolRecords(params.modelMessages) : params.modelMessages;
   const priorLocalImages = request && !input.latestUserMessage?.notice && (tools?.readProjectFile || tools?.readExternalProjectFile)
@@ -376,7 +384,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
   let keptSummary = stored?.summary ?? null, summaryModel = "", foldState = stored?.state ?? EMPTY_SUMMARY_STATE;
   let foldWrites: Promise<unknown> = Promise.resolve();
   const stepContext = createStepContext({ budget, system: systemPrompt + projectPrompt, signal, calibration, projectInstructionsFile: projectFile,
-    sizes: { skills: params.skillsPrompt, projectInstructions: projectPrompt },
+    sizes,
     handoff: stored ? { state: stored.summary, calls: stored.state.calls, restored: toolsEnabled ? stored.state.restored : undefined } : null,
     partialHistory: params.partialHistory,
     userHistory: () => foldState.userHistory,
@@ -410,7 +418,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     ...(toolsEnabled ? {
       restoreWorkspace: async () => tools?.readProjectFile ? (await conversationWorkspace(chat.id))?.id ?? null : null,
       restoreAfterFold: (inUse: Set<string>, workspaceId: string | null, inputTokens: number) =>
-        restoredContext({ state: foldState, inUse, signal, inputTokens, allowSkills: true,
+        restoredContext({ state: foldState, inUse, signal, inputTokens,
           workspaceId, allowFiles: workspaceId !== null, projectInstructions: projectFile }),
       onRestored: restored => {
         if (input.regenerationSnapshot) return;
@@ -466,6 +474,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     onSwitch: async ref => {
       await runtime.requirePermission();
       await target.retarget(ref, stepContext);
+      fitSkillIndex(stepContext.report.budget.inputTokens);
       answer.refreshStepNotes(reviewMessages ?? modelMessages);
       const projected = await projectStep(reviewMessages ?? modelMessages);
       setStepInstructions(projected);

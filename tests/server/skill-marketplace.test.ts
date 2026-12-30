@@ -9,7 +9,7 @@ const cleanup = createTestDatabase();
 const { db } = await import("@/db");
 const { getSkill, searchSkills } = await import("@/lib/plugins/skill-marketplace");
 const { parsePlugin } = await import("@/lib/plugins/schema");
-const { installPlugin, setPluginState, uninstallPlugin, formatPluginSkills } = await import("@/lib/plugins/store");
+const { installPlugin, setPluginState, uninstallPlugin, activeSkillPackages, createPluginSkillIndex } = await import("@/lib/plugins/store");
 const { readPluginSkill } = await import("@/tools/definitions/plugin-skill");
 const { createChatToolSet, executeRegisteredTool } = await import("@/tools/execution");
 const { toolAvailability } = await import("@/tools/registry");
@@ -54,14 +54,18 @@ test("marketplace snapshots retain full instructions and references, install ina
   await assert.rejects(() => readPluginSkill.execute({ workspaceId: "local", trigger: "auto", input: { packageId: plugin.packageId, path: "SKILL.md", offset: 0 } }));
   await assert.rejects(() => installPlugin(preview), /已安装/);
   const active = await setPluginState(plugin.id, { revision: 1, enabled: true });
-  const guidance = await formatPluginSkills();
-  assert.match(guidance, /readPluginSkill/); assert.match(guidance, /whenToUse/); assert.ok(!guidance.includes("SKILL_MARKET_MAIN"));
+  const guidance = createPluginSkillIndex((await activeSkillPackages()).map(item => item.manifest))(20_000);
+  assert.match(guidance, /readPluginSkill/); assert.match(guidance, /SKILL\.md/); assert.match(guidance, /Polish writing/); assert.ok(!guidance.includes("SKILL_MARKET_MAIN"));
   const tools = await createChatToolSet({ toolIds: [] });
   assert.ok(tools.readPluginSkill); assert.ok(!tools.writeLocalFile); assert.ok(!tools.webSearch);
   const list = await executeRegisteredTool(readPluginSkill, { packageId: plugin.packageId }, { trigger: "auto" });
   assert.equal(list.output.files.length, 3); assert.equal(list.output.scriptsExecutable, false);
   const main = await executeRegisteredTool(readPluginSkill, { packageId: plugin.packageId, path: "SKILL.md" }, { trigger: "auto" });
   assert.match(main.output.contents, /SKILL_MARKET_MAIN/);
+  const byId = await executeRegisteredTool(readPluginSkill, { packageId: plugin.packageId, skillId: preview.manifest.skills[0].id }, { trigger: "auto" });
+  assert.deepEqual(byId.output, main.output);
+  await assert.rejects(() => executeRegisteredTool(readPluginSkill,
+    { packageId: plugin.packageId, skillId: "unknown", path: "SKILL.md" }, { trigger: "auto" }), { code: "NOT_FOUND" });
   const first = await executeRegisteredTool(readPluginSkill, { packageId: plugin.packageId, path: "references/style.md" }, { trigger: "auto" });
   assert.equal(first.output.contents.length, 12_000); assert.equal(first.output.nextOffset, 12_000);
   const next = await executeRegisteredTool(readPluginSkill, { packageId: plugin.packageId, path: "references/style.md", offset: first.output.nextOffset }, { trigger: "auto" });
@@ -70,7 +74,7 @@ test("marketplace snapshots retain full instructions and references, install ina
   assert.equal(calls, 1);
   const disabled = await setPluginState(plugin.id, { revision: active.revision, enabled: false });
   await assert.rejects(() => executeRegisteredTool(readPluginSkill, { packageId: plugin.packageId, path: "SKILL.md" }, { trigger: "auto" }));
-  await uninstallPlugin(plugin.id, disabled.revision); assert.equal(await formatPluginSkills(), "");
+  await uninstallPlugin(plugin.id, disabled.revision); assert.deepEqual(await activeSkillPackages(), []);
 });
 
 test("snapshots reject unsafe paths, duplicate files, missing entrypoint, invalid metadata and wrong identities without writes", async t => {

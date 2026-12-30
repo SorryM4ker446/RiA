@@ -268,7 +268,7 @@ Normal chat builds a catalog for the selected assistant, model and current permi
 
 A user message can carry `metadata.invocation` with one tool and selected Skills. The service checks the chosen tool against the template, model support and current availability before saving the message. If a model call is needed, only the selected tool is offered on the first step. Text from an attached document can already be present in the message. Later steps use normal tool selection. A skipped selection can be recorded as `skippedTool`. An approval continuation does not repeat that selection.
 
-Selected Skills contribute their saved instructions to the message. Their instructions cannot grant tool access or bypass approval. See [plugin packages](plugin-packages.md).
+When tools are available, selected Skills supply lookup keys for `readPluginSkill`, including entries outside the catalog budget. Without tools, only the Skills selected for this message supply inline instructions. Community Skills use the installed `SKILL.md`. Their instructions cannot grant tool access or bypass approval. See [plugin packages](plugin-packages.md).
 
 The stream can send transient `data-context-status` parts with `organizing: true` during context preparation and `organizing: false` when that phase ends. Once the stream has started, a later refusal arrives as a stream error.
 

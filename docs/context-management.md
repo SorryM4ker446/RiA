@@ -12,7 +12,7 @@ The library saves capacity when you add a model. For OpenRouter, RiA uses a smal
 
 ## Prompt layout
 
-The system prompt includes instructions, tool rules, preferences and the assistant template. Ordinary chat can include an index of enabled Skills for on-demand reading, or inline instructions when the reader is unavailable. RiA adds relevant references to the user message they belong to. These can include older excerpts, file changes and memory. A conversation summary, when available, precedes the recent exchanges and includes a task record with selected file and skill references.
+The system prompt includes instructions, tool rules, preferences and the assistant template. In ordinary chat, models with tools receive a size-limited index of enabled skills and can read instructions on demand. For models without tools, RiA adds instructions only for skills you select for the current message. RiA attaches older excerpts, file changes and memory to the messages they belong to. A conversation summary, when available, precedes recent exchanges and includes a task record with selected file references.
 
 The model can receive a different view of the conversation from the one you see. RiA keeps recent messages and paired tool calls and results when they fit. Older exchanges may be represented by a summary or excerpts. A model switch can change the available space, image input and compatible reasoning history. Reopening the chat still shows the saved conversation.
 
@@ -227,25 +227,24 @@ is cleared only if it does not provably end before the rewritten message.
 After a fold, the restored content stays stable for the provider's prompt cache while
 the workspace grant and input budget match. A budget change, workspace switch or revocation triggers a fresh restore
 from the current grant. Snapshots saved under earlier restore rules are rebuilt from the
-saved file and skill references. A queued or retried request checks the grant again before
+saved file references. A queued or retried request checks the grant again before
 submitting a prompt with restored file references. The restore lists up to five
 previously read or edited paths in the current workspace, ordered by modification
 time with the newest first. Each entry includes the last recorded content hash
-when available. Current contents require a file read. RiA also restores the skills it used, up
-to 5,000 tokens each and 25,000 in all, keeping the start of each and dropping the
-oldest first. Headings, file references and truncation notices count toward
-the combined 15% limit. The same token estimator checks each retained skill
-prefix, including mixed-language text and emoji. When building this snapshot, RiA skips
+when available. Current contents require a file read. The references and their
+heading share a limit of 15% of the input budget. When building this snapshot, RiA skips
 files already visible through a successful read or write, including individual writes
 in a partial batch. Later reads do not rewrite that historical snapshot. A fold during
 a turn builds it immediately. Other folds build it on the next request.
 
-For new calls, a skill read must return the requested package and, when
-applicable, the requested reference file. A checklist update must return
-progress matching its items. A failed, skipped or unanswered call leaves the
-previous confirmed state intact. Earlier summaries can retain references
-without individual call receipts. Restoring a reference still requires an
-enabled skill and available space.
+RiA drops inline skill instructions from earlier request context and rebuilds
+older snapshots that could contain them. User messages, tool selections and
+historical tool results remain intact. A model with tools can read an enabled
+skill again when it needs the instructions. A model without tools receives
+only the skills selected for the current message.
+
+A checklist update must return progress matching its items. A failed,
+skipped or unanswered call leaves the previous confirmed state intact.
 
 Each request checks the filesystem metadata of up to twenty previously seen files
 without opening their contents. Changes to file identity, size or timestamps can

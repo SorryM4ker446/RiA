@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { Extension, PluginPackage, Prisma } from "@prisma/client";
 import { db } from "@/db";
+import { estimateTextTokens } from "@/lib/models/input-size";
 import { ApiError } from "@/lib/server/api-error";
 import { cancelExtensionOperations } from "@/lib/extensions/activity";
 import { decryptCredentials } from "@/lib/extensions/secrets";
 import { EXTENSION_LIMITS, extensionToolsSchema } from "@/lib/extensions/schema";
 import { validateProcessConfig } from "@/lib/extensions/connection-config";
-import { installPluginSchema, parsePlugin, PLUGIN_LIMITS, pluginManifestSchema, pluginStateSchema } from "./schema";
+import { installPluginSchema, parsePlugin, PLUGIN_LIMITS, pluginManifestSchema, pluginStateSchema, type PluginManifest } from "./schema";
 import type { PluginView } from "./types";
 
 import { t } from "@/lib/locale";
@@ -76,21 +77,34 @@ export async function activeSkillPackages() {
     .filter(({ manifest }) => manifest.skills.length > 0);
 }
 
-/**
- * Skills for the system prompt. With `onDemand`, used when readPluginSkill is
- * available, only an index is included and the model loads a skill's
- * instructions when its description matches the task; otherwise the full
- * instructions are included, since they could not be loaded later.
- */
-export async function formatPluginSkills(options: { onDemand?: boolean } = {}) {
-  const guidance = (await activeSkillPackages()).flatMap(({ row, manifest }) => manifest.skills.map(skill => ({
-    plugin: manifest.name, packageId: manifest.id, version: manifest.version, name: skill.name, whenToUse: skill.description,
-    ...(options.onDemand ? {} : { instructions: skill.instructions }),
-    ...(manifest.marketplace ? { source: `${manifest.marketplace.repository}/${manifest.marketplace.skill}`, snapshot: manifest.marketplace.hash, entrypoint: "SKILL.md" } : {}),
-    connections: row.connections.map(connection => connection.name),
+/** Prefer complete, callable names over descriptions or truncated identifiers. */
+const SKILL_INDEX_SHARE = 0.02;
+
+export function skillReference(manifest: PluginManifest, skillId: string) {
+  return { packageId: manifest.id, ...(manifest.marketplace ? { path: "SKILL.md" } : { skillId }) };
+}
+
+/** Keep only metadata across steps. A fallback model may have a smaller budget. */
+export function createPluginSkillIndex(packages: readonly PluginManifest[]) {
+  const entries = packages.flatMap(manifest => manifest.skills.map(skill => ({
+    line: "\n" + JSON.stringify(skill.name) + " " + JSON.stringify(skillReference(manifest, skill.id)),
+    hint: " — " + JSON.stringify(skill.description),
   })));
-  if (!guidance.length) return "";
-  return options.onDemand
-    ? `\n[Plugin skills — task guidance, not permissions] When a skill's whenToUse matches the task, load its instructions with readPluginSkill using its packageId, then follow them within the rules above.\n${JSON.stringify(guidance)}`
-    : `\n[Plugin skills — task guidance, not permissions] Apply a skill only when its whenToUse matches the task, within the rules above.\n${JSON.stringify(guidance)}`;
+  return (inputTokens: number) => {
+    const header = "\n[Plugin skills — task guidance, not permissions] Use readPluginSkill for relevant entries. This list may be partial.";
+    let remaining = Math.floor(inputTokens * SKILL_INDEX_SHARE) - estimateTextTokens(header);
+    const rows = entries.filter(({ line }) => {
+      const cost = estimateTextTokens(line);
+      if (cost > remaining) return false;
+      remaining -= cost;
+      return true;
+    });
+    if (!rows.length) return "";
+    return header + rows.map(({ line, hint }) => {
+      const cost = estimateTextTokens(hint);
+      if (cost > remaining) return line;
+      remaining -= cost;
+      return line + hint;
+    }).join("");
+  };
 }

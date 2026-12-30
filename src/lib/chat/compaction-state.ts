@@ -24,7 +24,9 @@ const terminalRecordSchema = terminalObservationSchema.extend({
 });
 type TerminalRecord = z.infer<typeof terminalRecordSchema>;
 
-const restoredContextSchema = z.object({ version: z.literal(2), workspaceId: z.string().nullable(), text: z.string(),
+// Earlier snapshots can include skill instructions alongside file references.
+export const RESTORED_CONTEXT_VERSION = 3;
+const restoredContextSchema = z.object({ version: z.literal(RESTORED_CONTEXT_VERSION), workspaceId: z.string().nullable(), text: z.string(),
   inputTokens: z.number().int().nonnegative().optional(),
   /** The path excluded when its full text was supplied as AGENTS.md. */
   projectInstructionsPath: z.string().optional() });
@@ -61,23 +63,18 @@ const summaryStateSchema = z.object({
   reportSearches: reportSearchesSchema.optional().catch(undefined),
   calls: z.array(z.string()).default([]),
   files: z.array(z.object({ grantId: z.string(), path: z.string(), hash: z.string().optional(), version: z.string().optional() })).default([]),
-  skills: z.array(z.string()).default([]),
   log: z.array(z.union([z.string(), terminalRecordSchema])).default([]),
-  /**
-   * The file references and skills put back under this summary.
-   * Reused while the file grant still matches. Snapshots from earlier restore
-   * rules are rebuilt from the recorded files and skills.
-   */
+  /** Rebuild obsolete snapshots from the recorded file references. */
   restored: restoredContextSchema.optional().catch(undefined),
   /** The task checklist as the model last stated it, so a long task keeps its plan after a fold. */
   plan: z.array(z.object({ content: z.string(), status: z.string() })).optional(),
   planFiles: planFiles.optional().catch(undefined),
 });
 export type SummaryState = z.infer<typeof summaryStateSchema>;
-export const EMPTY_SUMMARY_STATE: SummaryState = { calls: [], files: [], skills: [], log: [] };
+export const EMPTY_SUMMARY_STATE: SummaryState = { calls: [], files: [], log: [] };
 
 /** Bounds on what is remembered; older entries are the first to go. */
-const MAX_CALLS = 1000, MAX_FILES = 20, MAX_SKILLS = 20, MAX_LOG = 40, LOG_LINE_CHARACTERS = 240;
+const MAX_CALLS = 1000, MAX_FILES = 20, MAX_LOG = 40, LOG_LINE_CHARACTERS = 240;
 
 export function readSummaryState(stored: string | null | undefined): SummaryState {
   if (!stored) return EMPTY_SUMMARY_STATE;
@@ -194,7 +191,7 @@ function terminalRecord(call: ToolCall): TerminalRecord | undefined {
 
 /** Adds what these calls worked with and did, and the calls now folded. What was put back goes, as it belonged to the summary before. */
 export function foldIntoState(state: SummaryState, change: { calls?: string[]; toolCalls?: ToolCall[]; retiredCalls?: ReadonlySet<string> }): SummaryState {
-  const files: SummaryState["files"] = [], skills: string[] = [];
+  const files: SummaryState["files"] = [];
   const log = new Map<string | symbol, SummaryState["log"][number]>(state.log.map(entry => [typeof entry === "string" ? Symbol() : entry.id, entry]));
   let plan = state.plan;
   let deliverables = state.planFiles;
@@ -210,7 +207,7 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
       }
       continue;
     }
-    if (call.toolName === "updatePlan" || call.toolName === "readPluginSkill") {
+    if (call.toolName === "updatePlan") {
       // Legacy references have no call identity or receipt. An actual call
       // with a missing, failed or mismatched result supplies no new fact.
       if (call.state !== undefined && call.state !== "output-available") continue;
@@ -218,16 +215,10 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
       const result = call.output as Record<string, unknown> | undefined;
       if (!legacy && (!result || typeof result !== "object" || result.error ||
         failedOperation(call.toolName, result, reportedOutcome(call.toolName, result)))) continue;
-      if (call.toolName === "updatePlan") {
-        const confirmed = legacy ? updatePlanInput.safeParse(call.input).data : confirmedPlan(call.input, result, deliverables);
-        if (confirmed) {
-          plan = confirmed.items;
-          deliverables = confirmed.deliverables ?? undefined;
-        }
-      } else {
-        const { packageId, path } = (call.input ?? {}) as { packageId?: unknown; path?: unknown };
-        if (typeof packageId === "string" && packageId && (legacy || (result?.packageId === packageId &&
-          (path ? path === result.path && typeof result.contents === "string" : Array.isArray(result.skills))))) skills.push(packageId);
+      const confirmed = legacy ? updatePlanInput.safeParse(call.input).data : confirmedPlan(call.input, result, deliverables);
+      if (confirmed) {
+        plan = confirmed.items;
+        deliverables = confirmed.deliverables ?? undefined;
       }
       continue;
     }
@@ -270,7 +261,6 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
     ...(deliverables ? { planFiles: deliverables } : {}),
     calls: [...new Set([...state.calls, ...(change.calls ?? [])])].filter(id => !change.retiredCalls?.has(id)).slice(-MAX_CALLS),
     files: latestFirstSeen([...state.files, ...files], file => `${file.grantId}\n${file.path}`, MAX_FILES),
-    skills: latestFirstSeen([...state.skills, ...skills], skill => skill, MAX_SKILLS),
     log: [...log.values()].slice(-MAX_LOG),
   };
 }

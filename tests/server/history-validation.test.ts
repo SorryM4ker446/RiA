@@ -58,6 +58,22 @@ test("interrupted history keeps replayable pairs and presents obsolete and incom
   assert.equal((await parseChatRequest({ messages: [ask, reply({ type: "text", text: "x".repeat(100001) }), next] })).messages.length, 3);
 });
 
+test("recovering old skill parts and history lookups keeps receipts without replaying guidance", async () => {
+  const skill = { packageId: "draft", path: "SKILL.md", offset: 0, contents: "OLD_GUIDANCE" };
+  const answer = reply(
+    { ...valid, type: "dynamic-tool", toolName: "readPluginSkill", toolCallId: "dynamic", output: skill },
+    { ...valid, type: "tool-readPluginSkill", toolCallId: "legacy", input: undefined, output: skill },
+    { ...valid, type: "tool-readConversationHistory", toolCallId: "page", input: { toolCallId: "original" },
+      output: { found: true, toolName: "readPluginSkill", toolCallId: "original", text: "PAGE_GUIDANCE" } },
+    { ...valid, type: "tool-readConversationHistory", toolCallId: "search", input: { query: "draft" },
+      output: { matches: [{ toolName: "readPluginSkill", snippet: "SEARCH_GUIDANCE" }, { role: "user", snippet: "USER_TEXT" }] } },
+  );
+  const request = await parseChatRequest({ messages: [ask, answer, next] });
+  const prompt = JSON.stringify((await prepareModelContext(request)).modelMessages);
+  assert.doesNotMatch(prompt, /OLD_GUIDANCE|PAGE_GUIDANCE|SEARCH_GUIDANCE/);
+  for (const fact of ["dynamic", "legacy", "original", "USER_TEXT"]) assert.ok(prompt.includes(fact), fact);
+});
+
 test("obsolete file reads with malformed rows remain readable as historical data", async () => {
   const read = { ...valid, type: "tool-readProjectFile", input: { oldPath: "notes.txt" } };
   for (const row of [null, "legacy row", { line: 2, text: { toString: null } }]) {

@@ -93,12 +93,12 @@ test("a partial batch carries only published versions through history replay and
     assert.doesNotMatch(changes, /new\.txt|other\.txt|later\.txt/);
   }
   const restored = await restoredContext({ state: summary.state, inUse: new Set(), workspaceId: grantId,
-    allowFiles: true, allowSkills: false, inputTokens: 100_000 });
+    allowFiles: true, inputTokens: 100_000 });
   assert.match(restored, /code\.txt/);
   assert.ok(restored.includes(expected.get("code.txt")!.hash));
   assert.doesNotMatch(restored, /later user save/);
   assert.ok(await keepRestoredContext({ chatId: chat.id, expected: summary.summary,
-    restored: { version: 2, workspaceId: grantId, text: restored } }));
+    restored: { version: 3, workspaceId: grantId, text: restored } }));
   const current = filesSeen((await storedSummary(chat.id))?.state, messages, grantId);
   assert.deepEqual(current, expected, "restoring references does not count as observing a user's later save");
   assert.match(await changedFiles({ seen: current, grantId }), /code\.txt \(changed\)/);
@@ -135,7 +135,7 @@ test("change hints after reads and single edits use metadata without reopening c
     await rename(file, join(root, "previous.txt"));
     await writeFile(file, "other");
     assert.match(await changedFiles({ seen, grantId }), /notes\.txt \(changed\)/);
-    const reference = await restoredContext({ state, inUse: new Set(), workspaceId: grantId, allowFiles: true, allowSkills: false, inputTokens: 100_000 });
+    const reference = await restoredContext({ state, inUse: new Set(), workspaceId: grantId, allowFiles: true, inputTokens: 100_000 });
     assert.match(reference, /notes\.txt/);
     assert.doesNotMatch(reference, /other/);
     assert.equal(opened.mock.calls.some(call => call.arguments[0] === file), false);

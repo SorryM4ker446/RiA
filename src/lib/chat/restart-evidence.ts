@@ -17,7 +17,7 @@ import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { EXTERNAL_FILE_TOOLS, TERMINAL_COMPANION_TOOLS, TERMINAL_FOLDER_TOOLS, WORKSPACE_FILE_TOOLS } from "@/tools/terminal-companions";
 import { REQUEST_CONTEXT_HEADER } from "./context-report";
-import { historyTextExcerpt } from "./tool-history";
+import { historyTextExcerpt, previousToolOutput } from "./tool-history";
 
 type Reference = { kind: "step" | "command" | "launch"; id: string };
 type RunIndex = {
@@ -512,7 +512,7 @@ async function describeStep(step: Step, history: RestartHistory, signal?: AbortS
   const result = changes
     ? historyTextExcerpt(JSON.stringify({ status: output?.status, runId: history.runId,
       items: changes.map(({ outcome, path }) => ({ outcome, path })) }), 800)
-    : excerpt(terminal ? stripLegacyTerminalFields(step.output) : step.output, 400);
+    : excerpt(terminal ? stripLegacyTerminalFields(step.output) : previousToolOutput(name, step.output), 400);
   const log = terminal ? terminalLogReferenceSchema.safeParse(output?.log).data : undefined;
   const pieces = [label, directory && `Delegated directory: ${historyTextExcerpt(JSON.stringify(directory), 200)}.`,
     request && `Input excerpt: ${request}`, result && `Recorded result excerpt: ${result}`,

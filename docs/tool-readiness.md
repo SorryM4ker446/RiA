@@ -38,7 +38,7 @@ A tool can be enabled but absent from the initial model input. Specialized tools
 | External tools | Configure a Streamable HTTP or desktop stdio MCP server or an HTTP connector. Detect, select and enable its tools. | Calls follow the conversation's approval rule. Large catalogs support [on-demand loading](extensions.md#loading-tools-on-demand). |
 | Sub-agents: `runSubagent`, `checkSubagents` | Delegate foreground or background work with a brief, summary or scoped snapshot. Read reports and check progress. | Read-only by default. Tool inheritance, directory limits and context are independent. A child cannot grant itself approval. [Sub-agents](subagents.md#choosing-context) |
 | Pictures: `generateImage` | Makes a picture with the default image model and displays it in the answer. The media ID lets the model edit it later. A visual inspection requires an actual image in the tool result. | Requires a default image model and its provider's API key. Runs under full access or when the reviewer confirms the user's latest message asks for a picture. Otherwise it waits for approval. Scheduled calls use the background cost allowance. Available only to the main chat model. [Pictures made in chat](media-library.md#pictures-made-in-chat) |
-| Skills: `readPluginSkill` | Load enabled Skill instructions and reference files from saved text. A selected Skill can also supply its instructions directly. | Without the reader, ordinary chat can receive enabled instructions inline. Installation runs no scripts and grants no file permissions. [Plugin packages](plugin-packages.md) |
+| Skills: `readPluginSkill` | Read instructions and reference files on demand using a bounded catalog or a selection from the slash menu. | Without tools, ordinary chat receives only instructions from Skills selected for that message. Installation runs no scripts and grants no file permissions. [Plugin packages](plugin-packages.md) |
 
 ## Shared execution contract
 
@@ -87,9 +87,10 @@ Before release, validate representative configured Skills/connectors with their 
 A chat model without tool calling can answer directly. It cannot search your knowledge base, run commands, edit files, create tasks or invoke extensions. The chat page explains these limits and asks whether to continue or change models. Confirmation applies to that model until the app closes. A tool-enabled assistant template can require a separate confirmation.
 
 The composer can still offer direct operations such as context compaction,
-which can use an internal model. Enabled Skill instructions can be included
-inline. Loading reference files on demand requires the Skill reader. The
-workspace picker is hidden when the model cannot call tools. A request already waiting for approval cannot
+which can use an internal model. Use the slash menu to select one or more
+Skills for the current message. Only selected instructions are included.
+Community Skills supply their installed `SKILL.md`. Additional reference
+files and steps requiring tools remain unavailable. The workspace picker is hidden when the model cannot call tools. A request already waiting for approval cannot
 be approved, because either answer continues the turn. Its card offers to change the model, after
 which it is answered as usual, or to give the request up: that records it as rejected without
 running it or calling the model, and the conversation goes on from the next message.

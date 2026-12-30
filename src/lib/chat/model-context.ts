@@ -2,6 +2,7 @@ import { appliedInstructions, type SteeringRecord } from "./steering";
 import { deliveryNote } from "./finish-reason";
 import { buildChatContext, withSteps } from "@/lib/chat/context";
 import { historyPart } from "./history-validation";
+import { replayRequestChoices } from "./invocation";
 import { historicalToolText } from "./tool-history";
 import { decodePersistedAssistantToolMessage, getLatestUserMessage } from "@/lib/ai/ui-message";
 import { withoutReasoningReplay } from "@/lib/models/reasoning-replay";
@@ -318,7 +319,7 @@ export function withoutRetiredContext(text: string) {
 const MAX_KEPT_REQUEST_CONTEXT = 64_000;
 
 /** What the user messages of a conversation were sent with, by every id the browser may use. */
-async function sentRequestContexts(chatId: string, ephemeral: boolean | undefined) {
+async function sentRequestContexts(chatId: string, ephemeral: boolean | undefined, approvalUserId?: string) {
   const chat = await db.chat.findUnique({ where: { id: chatId }, select: { ephemeral: true } });
   const memoryOn = !(ephemeral ?? chat?.ephemeral ?? false);
   const rows = await db.message.findMany({ where: { chatId, requestContext: { not: null } }, select: { id: true, clientMessageId: true, requestContext: true } });
@@ -328,7 +329,8 @@ async function sentRequestContexts(chatId: string, ephemeral: boolean | undefine
     let texts: unknown;
     try { texts = JSON.parse(row.requestContext!); } catch { continue; }
     if (!Array.isArray(texts) || !texts.every(text => typeof text === "string")) continue;
-    const allowed = (texts as string[]).map(text => withoutWithheldMemory(withoutRetiredContext(text), { memoryOn, deletedRevision }));
+    const continuing = approvalUserId === row.id || approvalUserId === row.clientMessageId;
+    const allowed = replayRequestChoices(texts, continuing).map(text => withoutWithheldMemory(withoutRetiredContext(text), { memoryOn, deletedRevision }));
     contexts.set(row.id, allowed);
     if (row.clientMessageId) contexts.set(row.clientMessageId, allowed);
   }
@@ -393,12 +395,13 @@ export async function prepareModelContext(input: ChatRequest, signal?: AbortSign
     ? messages
     : stripFilePartsForTextOnlyModel(messages);
   const summary = input.requestedChatId && !input.regenerationSnapshot ? await storedSummary(input.requestedChatId) : null;
-  const requestContexts = !input.body.chatOnly && input.requestedChatId ? await sentRequestContexts(input.requestedChatId, input.conversationPolicy?.ephemeral) : undefined;
   const approvalMessage = input.isApprovalResume ? stored.messages.at(-1) : undefined;
-  if (requestContexts && currentWorkspaceText && approvalMessage?.parts.some(part =>
+  const approvalUserId = stored.originalUser?.id;
+  const requestContexts = !input.body.chatOnly && input.requestedChatId
+    ? await sentRequestContexts(input.requestedChatId, input.conversationPolicy?.ephemeral, approvalUserId) : undefined;
+  if (requestContexts && currentWorkspaceText && approvalUserId && approvalMessage?.parts.some(part =>
     part.type === "tool-findExternalProjectFiles" || part.type === "tool-readExternalProjectFile" || part.type === "tool-editExternalProjectFile" || part.type === "tool-organizeExternalProjectFile")) {
-    const user = effectiveMessages.filter(message => message.role === "user").at(-1);
-    if (user) requestContexts.set(user.id, refreshWorkspace(requestContexts.get(user.id) ?? [], await currentWorkspaceText()));
+    requestContexts.set(approvalUserId, refreshWorkspace(requestContexts.get(approvalUserId) ?? [], await currentWorkspaceText()));
   }
   // Keep the full stored reply for persistence. Unfinished calls have no
   // result to pair with, even when another call is waiting for a decision.

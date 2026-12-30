@@ -500,6 +500,17 @@ test("a shortened path or a command cut off at a space still matches the unresol
   assert.equal(await matchesUnconfirmedOperation(evidence?.history, "runTerminalCommand", { grantId, command }), true);
 });
 
+test("restart evidence identifies an earlier skill page without inserting its instructions", async () => {
+  const { chatId, runId, grantId } = await workspace();
+  const input = { packageId: "sample", path: "SKILL.md" };
+  await db.agentStep.create({ data: { runId, position: 1, kind: "tool", toolName: "readPluginSkill",
+    state: "done", input, output: { ...input, offset: 0, contents: "STALE_GUIDANCE" } } });
+  const evidence = await readRestartEvidence(chatId, undefined, grantId, [], { runId, visibleHistory: [] });
+  assert.ok(evidence);
+  assert.match(evidence.text, /readPluginSkill.*SKILL\.md/);
+  assert.doesNotMatch(evidence.text, /STALE_GUIDANCE/);
+});
+
 test("restart evidence identifies each delegated directory even when a long query fills the input excerpt", async () => {
   const { chatId, runId, grantId } = await workspace();
   for (const [index, directory] of ["alpha", "beta"].entries()) {

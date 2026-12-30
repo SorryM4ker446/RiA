@@ -127,7 +127,7 @@ test("fixed records retain skipped actions without trusting a free-form reason o
   assert.doesNotMatch(facts, /no result recorded|outcome unknown|completed/);
   assert.doesNotMatch(JSON.stringify(state), /private-/);
   assert.deepEqual(state.files, [original]);
-  assert.deepEqual(state.skills, []);
+  assert.ok(!("skills" in state));
   assert.deepEqual(state.plan, [{ content: "Check", status: "pending" }]);
 });
 
@@ -148,7 +148,7 @@ test("folds preserve all declared files but replay only a bounded preview", () =
   assert.equal(receipt.deliverables.length, 100);
 });
 
-test("folds retain confirmed plans and skills across failed, skipped and missing receipts", async () => {
+test("folds retain confirmed plans without turning skill reads into standing instructions", async () => {
   const plan = { items: [{ content: "Inspect", status: "pending" }], deliverables: { grantId: "project", paths: ["review.txt"] } };
   const proposed = { items: [{ content: "Publish", status: "completed" }] };
   const calls = toolCallsIn(await convertToModelMessages([{ role: "assistant", parts: [
@@ -160,8 +160,10 @@ test("folds retain confirmed plans and skills across failed, skipped and missing
   ] }]));
   const before = foldIntoState(EMPTY_SUMMARY_STATE, { toolCalls: calls });
   assert.deepEqual(before.plan, plan.items);
-  assert.deepEqual(before.skills, ["one"]);
-  const legacy = readSummaryState(JSON.stringify(before));
+  assert.deepEqual(calls.find(call => call.toolCallId === "2")?.output, { packageId: "one", skills: [{ instructions: "Read." }] });
+  assert.ok(!("skills" in before));
+  const legacy = readSummaryState(JSON.stringify({ ...before, skills: ["one"] }));
+  assert.deepEqual(legacy, before);
   const after = foldIntoState(legacy, { toolCalls: [
     ...[undefined, { skipped: true }, { notRun: true }, { status: "failed" }, { error: "missing" }].flatMap(output => [
       { toolName: "readPluginSkill", toolCallId: "skill", input: { packageId: "two" }, output },
@@ -173,7 +175,7 @@ test("folds retain confirmed plans and skills across failed, skipped and missing
     { toolName: "readPluginSkill", input: { packageId: "two", path: "a" }, output: { packageId: "two", path: "b", contents: "" } },
     { toolName: "readPluginSkill", input: { packageId: "three", path: "b" }, output: { packageId: "three", path: "b", contents: "" } },
   ] });
-  assert.deepEqual(after.skills, ["one", "three"]);
+  assert.ok(!("skills" in after));
   assert.deepEqual(after.plan, plan.items);
   assert.match(recordedFacts(after), /Inspect/);
   assert.doesNotMatch(recordedFacts(after), /Publish/);
@@ -237,6 +239,25 @@ test("small history budgets retain the latest tool outcome instead of an earlier
   const excerpt = history.historyGap().text;
   assert.match(excerpt, /"exitCode":2/);
   assert.match(excerpt, /missing symbol/);
+});
+
+test("skill bodies stay out of earlier excerpts even outside the message window", () => {
+  const chat: UIMessage[] = [
+    { id: "first", role: "user", parts: [{ type: "text", text: "Label the sample." }] },
+    { id: "reply", role: "assistant", parts: [
+      { type: "dynamic-tool", toolName: "readPluginSkill", toolCallId: "read", input: { packageId: "botany", path: "SKILL.md" },
+        state: "output-available", output: { packageId: "botany", path: "SKILL.md", offset: 0, contents: "PRIVATE_SKILL_BODY" } },
+      { type: "text", text: "Label supplied." },
+    ] },
+    { id: "next", role: "user", parts: [{ type: "text", text: "New topic." }] },
+  ];
+  for (const toolRecords of [undefined, {}]) {
+    const gap = buildChatContext(chat, { maxMessages: 2, toolRecords }).historyGap();
+    assert.match(gap.text, /Label supplied/);
+    assert.match(gap.text, /guidanceOmitted/);
+    assert.doesNotMatch(gap.text, /PRIVATE_SKILL_BODY/);
+  }
+  assert.match(JSON.stringify(chat), /PRIVATE_SKILL_BODY/);
 });
 
 test("Unicode and escaping survive bounded excerpts without splitting surrogate pairs", () => {

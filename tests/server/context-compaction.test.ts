@@ -236,7 +236,10 @@ test("older-turn summaries receive every tool result of a long assistant message
   const rows = [];
   rows.push(await db.message.create({ data: { chatId: chat.id, role: "user", content: "Build and fix the project", createdAt: new Date(0) } }));
   rows.push(await db.message.create({ data: { chatId: chat.id, role: "assistant", createdAt: new Date(1000),
-    content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "Investigated the build. ".repeat(100) + "final-answer-marker", tools }) } }));
+    content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "Investigated the build. ".repeat(100) + "final-answer-marker", tools: [
+      ...tools, { toolName: "readPluginSkill", toolCallId: "skill-check", state: "output-available", input: { packageId: "build" },
+        output: { packageId: "build", skills: [{ instructions: "PAST_SKILL_BODY" }] } },
+    ] }) } }));
   for (let i = 2; i < 6; i++) rows.push(await db.message.create({ data: { chatId: chat.id, role: i % 2 ? "assistant" : "user", content: `later-${i}`, createdAt: new Date(i * 1000) } }));
   const inputs: string[] = [];
   t.mock.method(languageModel, "doGenerate", async options => { inputs.push(JSON.stringify(options.prompt)); return summaryAnswer("Build failed early with TS2304; later steps passed."); });
@@ -244,6 +247,8 @@ test("older-turn summaries receive every tool result of a long assistant message
   const folded = inputs.join("\n");
   assert.match(folded, /early-failure-marker/);
   assert.match(folded, /final-answer-marker/);
+  assert.match(folded, /skill-check/);
+  assert.doesNotMatch(folded, /PAST_SKILL_BODY/);
   for (let index = 0; index < 6; index++) assert.match(folded, new RegExp(`step-${index}`));
   assert.doesNotMatch(folded, /earlier tool calls omitted/);
 });

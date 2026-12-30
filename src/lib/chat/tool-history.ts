@@ -24,6 +24,38 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
+/** Keep evidence of an earlier read without reattaching the skill to future turns.
+ * Explicit lookups and active results still use the original, stored output. */
+export function previousToolOutput(name: string, output: unknown): unknown {
+  const result = record(output);
+  if (!result) return output;
+  if (name === "readPluginSkill" && (Array.isArray(result.skills) || typeof result.contents === "string")) {
+    const { packageId, skillId, path, offset, hash } = result;
+    return { packageId, skillId, path, offset, hash, guidanceOmitted: true };
+  }
+  if (name === "readConversationHistory") {
+    if (result.toolName === "readPluginSkill") {
+      const { text: _text, ...receipt } = result;
+      return { ...receipt, guidanceOmitted: true };
+    }
+    if (Array.isArray(result.matches)) {
+      return { ...result, matches: result.matches.map(match => {
+        const entry = record(match);
+        if (entry?.toolName !== "readPluginSkill") return match;
+        const { snippet: _snippet, ...receipt } = entry;
+        return { ...receipt, guidanceOmitted: true };
+      }) };
+    }
+  }
+  return output;
+}
+
+export function previousToolPart(part: UIMessage["parts"][number]): UIMessage["parts"][number] {
+  if (!("state" in part) || part.state !== "output-available") return part;
+  const output = previousToolOutput(part.type === "dynamic-tool" ? part.toolName : part.type.slice(5), part.output);
+  return output === part.output ? part : { ...part, output };
+}
+
 // Bound traversal before serialization: inputs may contain multi-megabyte scripts.
 function preview(value: unknown, depth = 0, nodes = { remaining: 64 }): unknown {
   if (--nodes.remaining < 0) return "[data omitted]";
@@ -198,6 +230,21 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
     text += prefix + historyTextExcerpt(describe(value, scale > 1), available);
   }
   add("error", "errorText" in part ? part.errorText : undefined, 400);
+  // If a skill page itself does not fit the step, resume at the first
+  // character actually omitted, not at the end of the original response.
+  if (tool === "readPluginSkill" && result && typeof result.offset === "number") {
+    const { packageId, skillId, path, offset } = result;
+    const body = result.contents ?? (Array.isArray(result.skills) && record(result.skills[0])?.instructions);
+    if (typeof body === "string" && (path || skillId)) {
+      const start = text + "\n" + JSON.stringify({ packageId, skillId, path, offset });
+      const page = start + "\nnextOffset=" + (result.nextOffset ?? null) + "\n" + body;
+      if (page.length <= limit) return page;
+      const room = limit - start.length - ("\nnextOffset=" + (offset + body.length) + "\n").length;
+      if (room <= 1) return historyTextExcerpt(text, limit);
+      const shown = body.slice(0, room).replace(/[\uD800-\uDBFF]$/, "");
+      return start + "\nnextOffset=" + (offset + shown.length) + "\n" + shown;
+    }
+  }
   if (tool === "analyzeReport" && result && typeof result.id === "string") {
     const { id, status, notRunCount, operation, answer, verification, scope, note } = result;
     const criteria = analyzeReportInput.safeParse("input" in part ? part.input : undefined).data;
