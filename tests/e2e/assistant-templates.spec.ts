@@ -2,6 +2,7 @@ import { openExecutionDetails } from "../helpers/execution-records";
 import { useLightTheme } from "../helpers/theme";
 import { test as base, expect, type Page } from "@playwright/test";
 import { chatTitle, openChatMenu, closeChatMenu, chooseTemplate } from "../helpers/chat-header";
+import { openRecentConversations } from "../helpers/conversations";
 import { openDocumentImport, previewImportButton } from "../helpers/knowledge";
 import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -220,6 +221,37 @@ test("template instructions copy to the clipboard while creating a copy opens an
   await page.getByRole("button", { name: "新建模板", exact: true }).click();
   await expect(drawer).toHaveCSS("animation-name", "none");
   expect(errors).toEqual([]);
+});
+
+test("a delayed template creation keeps later chat selections after returning to templates", async ({ page, app }) => {
+  await openWorkspace(page, app.origin);
+  await browserApi(page, "/api/conversations", "POST", { title: "第一次选择" });
+  const chosen = (await browserApi(page, "/api/conversations", "POST", { title: "最终选择" })).body.data;
+  await page.goto(`${app.origin}/assistants`);
+  const sidebar = await openRecentConversations(page);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/conversations", async route => {
+    if (route.request().method() === "POST") await gate;
+    await route.continue();
+  });
+  const created = page.waitForResponse(response => response.url().endsWith("/api/conversations") && response.request().method() === "POST");
+  const card = page.getByTestId("assistant-template-builtin_knowledge");
+  try {
+    const create = card.getByRole("button", { name: "使用模板新建会话" });
+    await create.click();
+    await expect(create).toBeDisabled();
+    for (const title of ["第一次选择", "最终选择"]) {
+      await sidebar.getByRole("button", { name: title, exact: true }).click();
+      await expect(chatTitle(page)).toHaveText(title);
+    }
+    await page.getByRole("link", { name: "助理模板", exact: true }).click();
+    await expect(card).toBeVisible();
+  } finally { release(); }
+  expect((await created).status()).toBe(201);
+  await expect(sidebar.locator(".sidebar-chat-open").filter({ hasText: "知识问答助理" })).toBeVisible();
+  await expect(page).toHaveURL(`${app.origin}/assistants`);
+  expect(await page.evaluate(() => localStorage.getItem("chat:last-active-id"))).toBe(chosen.id);
 });
 
 test("switching templates refreshes the default title immediately and persists independently named titles", async ({ page, app }) => {

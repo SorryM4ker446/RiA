@@ -4,7 +4,6 @@ import { useRefreshOnReturn } from "@/lib/use-refresh-on-return";
 
 import { ChevronRight } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
-import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
@@ -18,7 +17,7 @@ import { AssetDetailPanel } from "@/features/media/asset-detail";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { StoragePanel } from "@/features/media/storage-panel";
 import { mediaApi, MediaRequestError, assetKind, formatBytes, type Asset, type AssetDetail, type Filters, type SourceChat } from "@/features/media/api-client";
-import { lastActiveChatKey } from "@/features/chat/open-conversation";
+import { useOpenConversation } from "@/features/chat/use-open-conversation";
 import { conversationsApi } from "@/features/conversations/api-client";
 import { t, localizeMessage } from "@/lib/locale";
 import { animateRemoval, removalKey } from "@/lib/ui/removal";
@@ -28,7 +27,7 @@ const sameFilters = (a: Filters, b: Filters) => a.type === b.type && a.kind === 
 export default function MediaPage() {
   useLocale();
   const toast = useToast();
-  const router = useRouter();
+  const openConversation = useOpenConversation();
   const [filters, setFilters] = useState(defaults);
   const [assets, setAssets] = useState<Asset[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -98,7 +97,10 @@ export default function MediaPage() {
     setDetail({ asset: (await mediaApi.detail(id)).data, revision: listRevision, open: true });
   }
   function openChat(chat: SourceChat) {
-    void act(async () => { if (chat.archived) await conversationsApi.update(chat.id, { archived: false }); localStorage.setItem(lastActiveChatKey(), chat.id); router.push("/chat"); });
+    void act(() => openConversation(async () => {
+      if (chat.archived) await conversationsApi.update(chat.id, { archived: false });
+      return chat.id;
+    }));
   }
   function confirm() {
     if (!selected) return;

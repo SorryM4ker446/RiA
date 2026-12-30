@@ -5,7 +5,6 @@ import { t, tf, localizeMessage } from "@/lib/locale";
 import { workspaceFetch } from "@/lib/workspace-client";
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { useRouter } from "next/navigation";
 import { Copy, CopyPlus, MessageSquarePlus, MoreHorizontal, Pencil, Plus, RotateCcw, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { PageHeader } from "@/components/layout/page-header";
@@ -22,7 +21,7 @@ import { assistantText, DEFAULT_ASSISTANTS } from "@/lib/assistants/defaults";
 import type { ModelLibraryItem } from "@/lib/models/preferences-schema";
 import { chatApi } from "@/features/chat/api-client";
 import type { ToolCatalogItem } from "@/features/chat/types";
-import { lastActiveChatKey } from "@/features/chat/open-conversation";
+import { useOpenConversation } from "@/features/chat/use-open-conversation";
 import { animateRemoval, removalKey } from "@/lib/ui/removal";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import { useConfirmDiscard } from "@/components/ui/discard-guard";
@@ -41,7 +40,7 @@ export default function AssistantsPage() {
   const confirm = useConfirm();
   const mayDiscard = useConfirmDiscard();
   const toast = useToast();
-  const router = useRouter();
+  const openConversation = useOpenConversation();
   const [templates, setTemplates] = useState<AssistantTemplate[]>([]);
   const [models, setModels] = useState<ModelLibraryItem[]>([]);
   const [tools, setTools] = useState<ToolCatalogItem[]>([]);
@@ -142,7 +141,10 @@ export default function AssistantsPage() {
             <p className="line-clamp-1 text-sm text-muted-foreground">{description || t("ui.assistants.customWorkflow")}</p>
             <p className="truncate text-xs text-muted-foreground">{template.config.tools.length} {t("ui.assistants.tools")}{template.config.usesMemory ? t("ui.assistants.memoryEnabled") : t("ui.assistants.memoryDisabled")} · {template.config.collections.length ? tf("ui.assistants.knowledgeCollections", { v0: template.config.collections.length }) : t("ui.assistants.allKnowledgeCollections")}{!template.builtin ? ` · v${template.revision}` : ""}</p>
           </div>
-          <Button size="sm" variant="ghost" aria-label={t("ui.assistants.newConversationFromTemplate")} disabled={busy || loading} onClick={() => void run(async () => { const created = await chatApi.createConversation(undefined, template.id); window.localStorage.setItem(lastActiveChatKey(), created.data.id); router.push("/chat"); })}><MessageSquarePlus data-icon="inline-start" />{t("ui.assistants.newConversation")}</Button>
+          <Button size="sm" variant="ghost" aria-label={t("ui.assistants.newConversationFromTemplate")} disabled={busy || loading}
+            onClick={() => void run(() => openConversation(async () => (await chatApi.createConversation(undefined, template.id)).data.id))}>
+            <MessageSquarePlus data-icon="inline-start" />{t("ui.assistants.newConversation")}
+          </Button>
           <DropdownMenu modal={false}>
             <DropdownMenuTrigger asChild><Button size="icon-sm" variant="ghost" aria-label={tf("ui.assistants.moreActionsFor", { v0: name })} disabled={busy} onPointerDown={event => { editorTrigger.current = event.currentTarget; }} onKeyDown={event => { editorTrigger.current = event.currentTarget; }}><MoreHorizontal aria-hidden="true" /></Button></DropdownMenuTrigger>
             <DropdownMenuContent align="end" onCloseAutoFocus={event => { if (editorOpen) event.preventDefault(); }}>

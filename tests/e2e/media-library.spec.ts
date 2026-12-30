@@ -8,6 +8,8 @@ import { configureOfflineModels } from "../helpers/model-fixture";
 import { seedHistoricalVideo } from "../helpers/historical-video";
 import { chooseOption } from "../helpers/select";
 import { openMenu } from "../helpers/row-menu";
+import { openRecentConversations } from "../helpers/conversations";
+import { chatTitle } from "../helpers/chat-header";
 
 const test = base.extend<{ app: Awaited<ReturnType<typeof startStandaloneServer>> }>({
   app: async ({}, runTest) => { const app = await startStandaloneServer({ modelFixture: true }); try { await runTest(app); } finally { await app.close(); } },
@@ -88,6 +90,40 @@ test("media library shows real generation provenance and the full prompt, and do
   await detail.getByRole("button", { name: "打开会话", exact: true }).click();
   await expect(page).toHaveURL(`${app.origin}/chat`);
   await expect(page.getByText("媒体来源会话", { exact: true }).first()).toBeVisible();
+});
+
+test("a delayed media restore keeps the chat selected after leaving the library", { tag: "@integration" }, async ({ page, app }) => {
+  await register(page, app.origin);
+  await configureOfflineModels(page, { image: "google/gemini-3.1-flash-image-preview" });
+  const source = (await browserApi(page, "/api/conversations", "POST", { title: "归档的图片来源" })).body.data;
+  const picture = await browserApi(page, "/api/image", "POST", { prompt: "离线月光图片", chatId: source.id });
+  expect(picture.status).toBe(200);
+  const path = `/api/conversations/${source.id}`;
+  expect((await browserApi(page, path, "PATCH", { archived: true })).status).toBe(200);
+  const chosen = (await browserApi(page, "/api/conversations", "POST", { title: "另一个会话" })).body.data;
+  await page.getByRole("link", { name: "媒体资源库", exact: true }).click();
+  const detail = await inspect(page, picture.body.asset.assetId);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route(`**${path}`, async route => {
+    if (route.request().method() === "PATCH") await gate;
+    await route.continue();
+  });
+  const restored = page.waitForResponse(response => response.url().endsWith(path) && response.request().method() === "PATCH");
+  try {
+    const restore = detail.getByRole("button", { name: "恢复并打开会话", exact: true });
+    await restore.click();
+    await expect(restore).toBeDisabled();
+    await page.goBack();
+    await expect(page).toHaveURL(`${app.origin}/chat`);
+    await (await openRecentConversations(page)).getByRole("button", { name: "另一个会话", exact: true }).click();
+    await expect(chatTitle(page)).toHaveText("另一个会话");
+  } finally { release(); }
+  expect((await restored).ok()).toBe(true);
+  await expect((await openRecentConversations(page)).getByRole("button", { name: "归档的图片来源", exact: true })).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem("chat:last-active-id"))).toBe(chosen.id);
+  await page.reload();
+  await expect(chatTitle(page)).toHaveText("另一个会话");
 });
 
 test("historical videos keep their options, filters, downloads and credentials with generation disabled", { tag: "@integration" }, async ({ page, browser, app }, info) => {
