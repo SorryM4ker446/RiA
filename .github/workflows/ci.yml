@@ -104,6 +104,8 @@ jobs:
         run: npm ci
       - name: Generate Prisma client
         run: npm run db:generate
+      - name: Build the Store PowerShell supervisor
+        run: npm run terminal:build
       - name: Test server behavior with isolated SQLite
         run: node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 --test-shard=${{ matrix.shard }}/${{ strategy.job-total }} tests/server/*.test.ts
 

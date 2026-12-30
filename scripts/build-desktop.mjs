@@ -17,6 +17,7 @@ function runNode(args, extraEnvironment = {}) {
 // The migrator loads its runtime from electron-dist, so the Electron compile
 // must exist before the first migration runs on a clean checkout.
 runNode(["node_modules/typescript/bin/tsc", "-p", "electron/tsconfig.json"]);
+runNode(["scripts/build-terminal-supervisor.mjs"]);
 runNode(
   ["scripts/run-with-local-db.mjs", "--migrate", "next", "build"],
   {

@@ -25,6 +25,7 @@ test("browser suites that own their servers build once without starting a shared
       if (env.FAIL_STAGE === "${name}") process.exit(9);
     `;
     writeFileSync(join(root, "node_modules/typescript/bin/tsc"), step("migrator"));
+    writeFileSync(join(root, "scripts/build-terminal-supervisor.mjs"), step("supervisor"));
     writeFileSync(join(root, "scripts/run-with-local-db.mjs"), step("build"));
     writeFileSync(join(root, "scripts/prepare-desktop.mjs"), step("prepare"));
     const probe = `
@@ -46,7 +47,7 @@ test("browser suites that own their servers build once without starting a shared
     });
     const shared = run("");
     assert.equal(shared.status, 0, shared.stderr);
-    const preparation = ["stage migrator", "stage build", "stage prepare"];
+    const preparation = ["stage migrator", "stage supervisor", "stage build", "stage prepare"];
     assert.deepEqual(shared.stdout.trim().split(/\r?\n/), ["shared service", ...preparation, "stage service"]);
     for (const suite of ["visual", "perf", "real"]) {
       const isolated = run(suite);

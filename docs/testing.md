@@ -6,6 +6,8 @@ Use Electron to verify the shipped Windows experience and Chromium to exercise s
 
 On a clean checkout, run `npm ci`, `npm run db:generate` and `npx playwright install chromium`. Provision Electron with `node node_modules/electron/install.js` if its executable is missing. `npm test` runs type checking, lint, schema drift checks, server tests, desktop module tests, browser diagnostics and Chromium tests in order. Run `npm run test:db` separately for migration verification. The Electron window, smoke and installer commands below have their own build requirements.
 
+On Windows, the development servers, production builds and `test:server` prepare the Store PowerShell supervisor with the .NET Framework compiler used by the Windows packaging tools. If you run terminal tests directly with `node --test`, run `npm run terminal:build` first on a clean checkout and after editing [StorePowerShell.cs](../scripts/StorePowerShell.cs). The standalone runtime and its packaged copy must come from the same build.
+
 | Command | What it runs | Against |
 | --- | --- | --- |
 | `npm run test:server` | `tests/server/*.test.ts` — route handlers, persistence, the model and tool layers, scheduling, retrieval, security boundaries, and client-side modules that do not need a browser | Real Next.js handlers called with `NextRequest`, a temporary SQLite database per file, deterministic model doubles and loopback fixtures |

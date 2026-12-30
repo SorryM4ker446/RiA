@@ -56,8 +56,9 @@ const nextConfig: NextConfig = {
   allowedDevOrigins: ["127.0.0.1", "[::1]"],
   serverExternalPackages: ["pdfjs-dist", "mammoth", "jszip", "tesseract.js"],
   outputFileTracingIncludes: {
-    // The shared workspace search tool starts this executable directly at runtime.
     "/*": [
+      // These resources are opened outside the Node.js module loader.
+      ...(process.platform === "win32" ? ["dist/terminal/RiA.Terminal.json"] : []),
       `node_modules/@vscode/ripgrep-${process.platform}-${process.arch}/package.json`,
       `node_modules/@vscode/ripgrep-${process.platform}-${process.arch}/LICENSE`,
       `node_modules/@vscode/ripgrep-${process.platform}-${process.arch}/bin/${process.platform === "win32" ? "rg.exe" : "rg"}`,

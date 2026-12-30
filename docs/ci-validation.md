@@ -49,6 +49,8 @@ round-robin, so adding a file can change which suites share a runner. When
 adjusting the matrix, check the slowest shard including installation time.
 
 ```powershell
+npm run terminal:build
+if ($LASTEXITCODE) { throw "Terminal supervisor build failed" }
 foreach ($shard in 1..5) {
   node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=2 --test-shard="$shard/5" tests/server/*.test.ts
   if ($LASTEXITCODE) { throw "Server shard $shard failed" }
