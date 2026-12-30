@@ -10,18 +10,35 @@ const { startRun } = await import("@/lib/agent/runs");
 const { executeRegisteredTool, getToolDescriptor } = await import("@/tools/catalog");
 const { acquireSlot, activeAttemptIds, runInTurn, setSlotCapacity, slotUsage } = await import("@/lib/models/call-slots");
 const { withUsageStage } = await import("@/lib/models/call-context");
+const { indexDocument, deleteDocument } = await import("@/lib/documents/store");
+const { documentEmbeddingText } = await import("@/lib/documents/lexical");
+const { hashDocumentContent } = await import("@/lib/documents/chunks");
+const { encodeDocumentVector } = await import("@/lib/documents/vectors");
+const embeddingRef = { providerId: "openrouter", modelId: "openai/text-embedding-3-small" } as const;
 
 beforeEach(async (t: TestContext) => {
   t.mock.method(console, "info", () => {});
   process.env.OPENROUTER_API_KEY = "offline-provider-key";
   const prefs = await seedTestModelPreferences(db);
-  const ref = { providerId: "openrouter", modelId: "openai/text-embedding-3-small" } as const;
-  prefs.embedding = ref;
-  prefs.library = [...prefs.library, { ...prefs.library[0], ...ref, modes: ["embedding"], supportsTools: false, supportsImageInput: false }];
+  prefs.embedding = embeddingRef;
+  prefs.library = [...prefs.library, { ...prefs.library[0], ...embeddingRef, modes: ["embedding"], supportsTools: false, supportsImageInput: false }];
   await db.workspacePreference.update({ where: { id: "local" }, data: { settings: prefs } });
   setSlotCapacity(async () => 1);
 });
 after(async () => { await db.$disconnect(); cleanup(); });
+
+// Only a query with a comparable vector needs a provider slot. Seed the
+// index locally so setup never consumes a request or writes a memory.
+async function seedIndexedDocument(t: TestContext) {
+  const text = "An entry for reference";
+  const { document } = await indexDocument({ filename: "reference.txt", format: "txt", byteSize: Buffer.byteLength(text), pages: [{ pageNumber: null, text }] });
+  t.after(async () => { await deleteDocument(document.id); });
+  const chunk = await db.documentChunk.findFirstOrThrow({ where: { documentId: document.id } });
+  await db.documentChunk.update({ where: { id: chunk.id }, data: {
+    embeddingModelProvider: embeddingRef.providerId, embeddingModelId: embeddingRef.modelId, vector: encodeDocumentVector([1, 2]),
+    embeddingContextHash: hashDocumentContent(documentEmbeddingText(chunk, document)),
+  } });
+}
 
 for (const [label, name, input] of [
   ["search plan", "webSearch", { query: "Check the news" }],
@@ -31,6 +48,7 @@ for (const [label, name, input] of [
   ["knowledge write", "saveKnowledgeEntry", { key: "Reference", value: "A value", binding: { replaces: null } }],
 ] as const) {
   test(`an admitted ${label} checks the reserved step again after waiting for a provider slot`, async t => {
+    if (name === "searchKnowledge") await seedIndexedDocument(t);
     const { id: chatId } = await db.chat.create({ data: { title: label, approvalRule: "full" } });
     const { id: runId } = await startRun({ chatId, goal: label, budget: { maxSteps: 1, maxCostUsd: 1 } });
     let sent = 0;
@@ -134,6 +152,7 @@ test("one reserved final step can both plan and perform a search", async t => {
 });
 
 test("a scheduled chat limits nested embeddings without changing their usage source or the next chat", async t => {
+  await seedIndexedDocument(t);
   const { runUnattendedTurn } = await import("@/lib/chat/unattended");
   const { compactionsSettled } = await import("@/lib/chat/compaction");
   t.after(compactionsSettled);
