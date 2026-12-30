@@ -240,6 +240,13 @@ files already visible through a successful read or write, including individual w
 in a partial batch. Later reads do not rewrite that historical snapshot. A fold during
 a turn builds it immediately. Other folds build it on the next request.
 
+For new calls, a skill read must return the requested package and, when
+applicable, the requested reference file. A checklist update must return
+progress matching its items. A failed, skipped or unanswered call leaves the
+previous confirmed state intact. Earlier summaries can retain references
+without individual call receipts. Restoring a reference still requires an
+enabled skill and available space.
+
 Each request checks the filesystem metadata of up to twenty previously seen files
 without opening their contents. Changes to file identity, size or timestamps can
 trigger a reminder, even if the bytes stayed the same. A missing file or an older
@@ -299,7 +306,10 @@ Completed tools do not run again.
 
 RiA recognizes context length errors in HTTP 400 and 413 responses, explicit
 `context_length_exceeded` codes and equivalent stream errors without an HTTP
-status. These errors skip ordinary network retries and fallback. The saved
+status. RiA checks the provider's error code, type and affected parameter
+before considering the wording of a refusal. An unsupported parameter or
+an invalid tool definition does not trigger compaction, even if the error
+quotes a context limit. Context errors skip ordinary network retries and fallback. The saved
 context report records recoveries. A [task sub-agent](subagents.md#choosing-context)
 can also shorten inherited context to fit its own model.
 

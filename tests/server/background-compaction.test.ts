@@ -1000,6 +1000,28 @@ test("the skills used before a fold come back within their limits, and only whil
   await db.pluginPackage.create({ data: { id: "p1", packageId: "pkg.small", manifest: manifest("pkg.small", 20), digest: "a", enabled: true } });
   await db.pluginPackage.create({ data: { id: "p2", packageId: "pkg.large", manifest: manifest("pkg.large", 350), digest: "b", enabled: true } });
   await db.pluginPackage.create({ data: { id: "p3", packageId: "pkg.disabled", manifest: manifest("pkg.disabled", 20), digest: "c", enabled: false } });
+  const request = { type: "tool-call" as const, toolName: "readPluginSkill", toolCallId: "missing",
+    input: { packageId: "pkg.large", path: "missing.txt" } };
+  const plan = { items: [{ content: "Inspect the draft", status: "pending" }] };
+  const confirmed = foldIntoState(EMPTY_SUMMARY_STATE, { toolCalls: [
+    { toolName: "updatePlan", input: plan, output: { total: 1, completed: 0 } },
+    { toolName: "readPluginSkill", input: { packageId: "pkg.small" }, output: { packageId: "pkg.small", skills: [{ instructions: "Inspect" }] } },
+    ...toolCallsIn([
+      { role: "assistant", content: [request, { ...request, toolCallId: "no-result" },
+        { type: "tool-call", toolName: "updatePlan", toolCallId: "missing-plan", input: { items: [{ content: "Not accepted", status: "completed" }] } }] },
+      { role: "tool", content: [{ type: "tool-result", toolName: request.toolName, toolCallId: request.toolCallId,
+        output: { type: "error-text", value: "File missing" } }] },
+    ]),
+  ] });
+  const context = createStepContext({ budget: contextBudget({ contextLength: 32_000 }), system: "system",
+    handoff: { state: "Earlier", calls: [] }, summarize: async () => "Earlier", recorded: async () => recordedFacts(confirmed),
+    restoreAfterFold: (inUse, workspaceId, inputTokens) =>
+      restoredContext({ state: confirmed, inUse, workspaceId, inputTokens, allowFiles: false, allowSkills: true }),
+  });
+  const prompt = JSON.stringify((await context.prepare([{ role: "user", content: "Continue" }])).messages);
+  assert.match(prompt, /START-OF-pkg\.small/);
+  assert.match(prompt, /Inspect the draft/);
+  assert.doesNotMatch(prompt, /START-OF-pkg\.large|Not accepted/);
   const state = foldIntoState(EMPTY_SUMMARY_STATE, { toolCalls: ["pkg.small", "pkg.large", "pkg.disabled", "pkg.missing"].map(packageId => ({ toolName: "readPluginSkill", input: { packageId } })) });
   const restore = (inputTokens: number) => restoredContext({ state, inUse: new Set(), workspaceId: null, allowFiles: true, allowSkills: true, inputTokens });
   const text = await restore(181_000);

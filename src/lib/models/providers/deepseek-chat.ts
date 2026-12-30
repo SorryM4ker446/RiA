@@ -337,7 +337,7 @@ function createDeepSeekChatModel(options: { modelId: string; getApiKey: () => st
         const checkContext = response.status === 400 || response.status === 413;
         const body = checkContext ? await response.text().catch(() => "") : "";
         if (!checkContext) await response.body?.cancel().catch(() => console.error("deepseek.response.cancel_failed"));
-        const contextOverflow = isContextOverflow({ statusCode: response.status, message: body });
+        const contextOverflow = isContextOverflow({ statusCode: response.status, responseBody: body });
         return {
           value: new APICallError({
             message: `DeepSeek request failed with status ${response.status}`,

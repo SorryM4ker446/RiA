@@ -1,11 +1,11 @@
-import type { ModelMessage } from "ai";
 import { z } from "zod";
+import { confirmedPlan, planFilePreview, planFiles, updatePlanInput } from "@/tools/definitions/update-plan";
 import { projectChangeItemsSchema } from "@/lib/project-files/changes";
 import { workspacePathKey } from "@/lib/project-files/relative-name";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { terminalFileChangesSchema, terminalLogReferenceSchema, type BackgroundTerminalOutcome } from "@/lib/terminal/schema";
 import { historyTextExcerpt, unexecutedReceipt } from "./tool-history";
-import { failedOperation, reportedOutcome } from "./tool-outcome";
+import { failedOperation, reportedOutcome, type ToolCall } from "./tool-outcome";
 import { reportSearchProgress, reportSearchesSchema } from "./compaction-report-search";
 
 const terminalObservationSchema = z.object({
@@ -71,6 +71,7 @@ const summaryStateSchema = z.object({
   restored: restoredContextSchema.optional().catch(undefined),
   /** The task checklist as the model last stated it, so a long task keeps its plan after a fold. */
   plan: z.array(z.object({ content: z.string(), status: z.string() })).optional(),
+  planFiles: planFiles.optional().catch(undefined),
 });
 export type SummaryState = z.infer<typeof summaryStateSchema>;
 export const EMPTY_SUMMARY_STATE: SummaryState = { calls: [], files: [], skills: [], log: [] };
@@ -83,7 +84,7 @@ export function readSummaryState(stored: string | null | undefined): SummaryStat
   try { return summaryStateSchema.parse(JSON.parse(stored)); } catch { return EMPTY_SUMMARY_STATE; }
 }
 
-type ToolCall = { toolCallId?: string; toolName: string; input?: unknown; output?: unknown; state?: string; shownReportMatches?: number };
+export { toolCallsIn } from "./tool-outcome";
 
 /** Only a completed file operation puts a file in view. Older summary
  * references without a call ID or state can still name a file to restore. */
@@ -108,29 +109,6 @@ export function workspaceFileObservation(call: ToolCall) {
     ...(typeof result?.hash === "string" ? { hash: result.hash } : {}),
     ...(typeof result?.version === "string" ? { version: result.version } : {}),
   } };
-}
-
-/** The tool calls in model messages, in order, each with its result when it has one. */
-export function toolCallsIn(messages: ModelMessage[], shownReportMatches?: (id: string) => number | undefined) {
-  const calls: (ToolCall & { batch: number })[] = [];
-  const pending = new Map<string, ToolCall>();
-  for (const [batch, message] of messages.entries()) if (typeof message.content !== "string") for (const part of message.content) {
-    if (part.type === "tool-call") {
-      const call = { batch, toolCallId: part.toolCallId, toolName: part.toolName, input: part.input };
-      calls.push(call);
-      pending.set(part.toolCallId, call);
-    }
-    if (part.type !== "tool-result") continue;
-    const call = pending.get(part.toolCallId);
-    if (!call || call.toolName !== part.toolName) continue;
-    pending.delete(part.toolCallId);
-    if (part.toolName === "checkSubagents" && shownReportMatches) call.shownReportMatches = shownReportMatches(part.toolCallId);
-    if (part.output.type === "json" || part.output.type === "text" || part.output.type === "error-text") call.output = part.output.value;
-    // Projected image receipts become content parts even when the pixels
-    // cannot be sent. Retain their kind without carrying any image bytes.
-    if (part.toolName === "readProjectFile" && part.output.type === "content") call.output = { kind: "local-file-image" };
-  }
-  return calls;
 }
 
 /** Newest last, each entry once. */
@@ -217,7 +195,8 @@ function terminalRecord(call: ToolCall): TerminalRecord | undefined {
 export function foldIntoState(state: SummaryState, change: { calls?: string[]; toolCalls?: ToolCall[]; retiredCalls?: ReadonlySet<string> }): SummaryState {
   const files: SummaryState["files"] = [], skills: string[] = [];
   const log = new Map<string | symbol, SummaryState["log"][number]>(state.log.map(entry => [typeof entry === "string" ? Symbol() : entry.id, entry]));
-  let planCall: ToolCall | undefined;
+  let plan = state.plan;
+  let deliverables = state.planFiles;
   for (const call of change.toolCalls ?? []) {
     const receipt = unexecutedReceipt(call.output);
     if (receipt) {
@@ -230,13 +209,31 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
       }
       continue;
     }
-    if (call.toolName === "updatePlan") planCall = call;
-    const fields = (call.input ?? {}) as { packageId?: unknown };
+    if (call.toolName === "updatePlan" || call.toolName === "readPluginSkill") {
+      // Legacy references have no call identity or receipt. An actual call
+      // with a missing, failed or mismatched result supplies no new fact.
+      if (call.state !== undefined && call.state !== "output-available") continue;
+      const legacy = call.toolCallId === undefined && call.state === undefined && call.output === undefined;
+      const result = call.output as Record<string, unknown> | undefined;
+      if (!legacy && (!result || typeof result !== "object" || result.error ||
+        failedOperation(call.toolName, result, reportedOutcome(call.toolName, result)))) continue;
+      if (call.toolName === "updatePlan") {
+        const confirmed = legacy ? updatePlanInput.safeParse(call.input).data : confirmedPlan(call.input, result, deliverables);
+        if (confirmed) {
+          plan = confirmed.items;
+          deliverables = confirmed.deliverables ?? undefined;
+        }
+      } else {
+        const { packageId, path } = (call.input ?? {}) as { packageId?: unknown; path?: unknown };
+        if (typeof packageId === "string" && packageId && (legacy || (result?.packageId === packageId &&
+          (path ? path === result.path && typeof result.contents === "string" : Array.isArray(result.skills))))) skills.push(packageId);
+      }
+      continue;
+    }
     const observation = workspaceFileObservation(call);
     if (observation && typeof observation.grantId === "string") {
       files.push({ grantId: observation.grantId, ...observation.file });
     }
-    if (call.toolName === "readPluginSkill" && typeof fields.packageId === "string") skills.push(fields.packageId);
     const terminal = terminalRecord(call);
     if (terminal) {
       const previous = log.get(terminal.id);
@@ -264,15 +261,12 @@ export function foldIntoState(state: SummaryState, change: { calls?: string[]; t
       if (line) log.set(Symbol(), line);
     }
   }
-  const planItems = (planCall?.input as { items?: unknown } | undefined)?.items;
-  const plan = Array.isArray(planItems)
-    ? planItems.flatMap(item => typeof item?.content === "string" && typeof item?.status === "string" ? [{ content: item.content.slice(0, 200), status: item.status }] : []).slice(0, 20)
-    : state.plan;
   const { searches: reportSearches } = reportSearchProgress(state.reportSearches, change.toolCalls);
   return {
     ...(state.userHistory ? { userHistory: state.userHistory } : {}),
     ...(reportSearches.length ? { reportSearches } : {}),
     ...(plan?.length ? { plan } : {}),
+    ...(deliverables ? { planFiles: deliverables } : {}),
     calls: [...new Set([...state.calls, ...(change.calls ?? [])])].filter(id => !change.retiredCalls?.has(id)).slice(-MAX_CALLS),
     files: latestFirstSeen([...state.files, ...files], file => `${file.grantId}\n${file.path}`, MAX_FILES),
     skills: latestFirstSeen([...state.skills, ...skills], skill => skill, MAX_SKILLS),
@@ -298,12 +292,13 @@ function terminalLine(entry: TerminalRecord, outcome: BackgroundTerminalOutcome 
 }
 
 /** The exact record that travels under a summary. */
-export function recordedFacts(state: Pick<SummaryState, "log"> & Partial<Pick<SummaryState, "plan">>,
+export function recordedFacts(state: Pick<SummaryState, "log" | "plan" | "planFiles">,
   outcomes?: ReadonlyMap<string, BackgroundTerminalOutcome>, processStartedAt = 0): string {
   const mark = { completed: "x", in_progress: ">", pending: " " } as Record<string, string>;
   return [
     state.log.length ? `Recorded by the application as it happened, not written by a model:\n${state.log.map(entry =>
       `- ${typeof entry === "string" ? entry : terminalLine(entry, outcomes?.get(entry.id), processStartedAt)}`).join("\n")}` : "",
     state.plan?.length ? `Your task checklist as you last stated it (updatePlan):\n${state.plan.map(item => `- [${mark[item.status] ?? " "}] ${item.content}`).join("\n")}` : "",
+    state.planFiles ? "Files listed for writing in that plan (not proof of a write): " + planFilePreview(state.planFiles) : "",
   ].filter(Boolean).join("\n\n");
 }

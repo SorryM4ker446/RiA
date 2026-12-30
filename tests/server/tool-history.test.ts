@@ -5,6 +5,7 @@ import { historicalToolText, historyTextExcerpt, TOOL_HISTORY_CHARACTERS } from 
 import { buildChatContext, historicalText } from "@/lib/chat/context";
 import { modelHistoryRecords, withoutToolRecords } from "@/lib/chat/step-context";
 import { projectTerminalInputs } from "@/lib/terminal/model-input";
+import { terminalResultForModel } from "@/lib/terminal/model-output";
 import { EMPTY_SUMMARY_STATE, foldIntoState, readSummaryState, recordedFacts, toolCallsIn } from "@/lib/chat/compaction-state";
 
 function terminal(overrides: Record<string, unknown> = {}): UIMessage["parts"][number] {
@@ -110,6 +111,57 @@ test("fixed records retain skipped actions without trusting a free-form reason o
   assert.deepEqual(state.files, [original]);
   assert.deepEqual(state.skills, []);
   assert.deepEqual(state.plan, [{ content: "Check", status: "pending" }]);
+});
+
+test("folds preserve all declared files but replay only a bounded preview", () => {
+  const paths = ["first.txt", ...Array.from({ length: 99 }, (_, i) => "b".repeat(3900) + i)];
+  const input = { items: [{ content: "Write files", status: "pending" }], deliverables: { grantId: "workspace", paths } };
+  const state = foldIntoState(EMPTY_SUMMARY_STATE, { toolCalls: [
+    { toolName: "updatePlan", input, output: { completed: 0, total: 1 } },
+  ] });
+  const restored = readSummaryState(JSON.stringify(state));
+  assert.deepEqual(restored.planFiles?.paths, paths);
+  const facts = recordedFacts(restored);
+  assert.ok(facts.length < 5000);
+  assert.match(facts, /workspace.*first\.txt.*"omitted":98/);
+  assert.doesNotMatch(facts, /bbb1/);
+  const receipt = { status: "completed", deliverables: paths };
+  assert.deepEqual(terminalResultForModel(receipt), { ...receipt, deliverables: paths.slice(0, 2), omittedDeliverables: 98 });
+  assert.equal(receipt.deliverables.length, 100);
+});
+
+test("folds retain confirmed plans and skills across failed, skipped and missing receipts", async () => {
+  const plan = { items: [{ content: "Inspect", status: "pending" }], deliverables: { grantId: "project", paths: ["review.txt"] } };
+  const proposed = { items: [{ content: "Publish", status: "completed" }] };
+  const calls = toolCallsIn(await convertToModelMessages([{ role: "assistant", parts: [
+    { type: "tool-updatePlan", toolCallId: "1", state: "output-available", input: plan, output: { total: 1, completed: 0 } },
+    { type: "tool-readPluginSkill", toolCallId: "2", state: "output-available", input: { packageId: "one" },
+      output: { packageId: "one", skills: [{ instructions: "Read." }] } },
+    { type: "tool-updatePlan", toolCallId: "3", state: "output-error", input: proposed, errorText: "failed" },
+    { type: "tool-readPluginSkill", toolCallId: "4", state: "output-error", input: { packageId: "two", path: "absent" }, errorText: "missing" },
+  ] }]));
+  const before = foldIntoState(EMPTY_SUMMARY_STATE, { toolCalls: calls });
+  assert.deepEqual(before.plan, plan.items);
+  assert.deepEqual(before.skills, ["one"]);
+  const legacy = readSummaryState(JSON.stringify(before));
+  const after = foldIntoState(legacy, { toolCalls: [
+    ...[undefined, { skipped: true }, { notRun: true }, { status: "failed" }, { error: "missing" }].flatMap(output => [
+      { toolName: "readPluginSkill", toolCallId: "skill", input: { packageId: "two" }, output },
+      { toolName: "updatePlan", toolCallId: "plan", input: proposed, output },
+    ]),
+    { toolName: "updatePlan", state: "output-error", input: proposed, output: { total: 1, completed: 1 } },
+    { toolName: "updatePlan", state: "output-available", input: proposed, output: { total: 1, completed: 0 } },
+    { toolName: "readPluginSkill", input: { packageId: "two" }, output: { packageId: "other", skills: [] } },
+    { toolName: "readPluginSkill", input: { packageId: "two", path: "a" }, output: { packageId: "two", path: "b", contents: "" } },
+    { toolName: "readPluginSkill", input: { packageId: "three", path: "b" }, output: { packageId: "three", path: "b", contents: "" } },
+  ] });
+  assert.deepEqual(after.skills, ["one", "three"]);
+  assert.deepEqual(after.plan, plan.items);
+  assert.match(recordedFacts(after), /Inspect/);
+  assert.doesNotMatch(recordedFacts(after), /Publish/);
+  const done = foldIntoState(after, { toolCalls: [{ toolName: "updatePlan", input: proposed, output: { total: 1, completed: 1 } }] });
+  assert.match(recordedFacts(done), /review\.txt/);
+  assert.deepEqual(done.plan, proposed.items);
 });
 
 test("edit timing stays out of history excerpts while terminal and extension times survive projection", async () => {

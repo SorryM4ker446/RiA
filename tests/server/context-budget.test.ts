@@ -579,6 +579,69 @@ test("only a provider's own window refusal counts as a context overflow", async 
   assert.equal(isContextOverflow(new ApiError({ code: "CONTEXT_LIMIT", message: "maximum context length" })), false, "a planned refusal is not recovered from");
 });
 
+test("only an explicit context refusal refits a request and changes its calibration", async () => {
+  const { createModelRuntime } = await import("@/lib/agent/model-runtime");
+  const invalid: unknown[] = [
+    { statusCode: 400, message: "Unsupported parameter context_window" },
+    { statusCode: 400, message: "Unknown field maximum context length" },
+    { statusCode: 400, message: "Invalid tool schema", responseBody: JSON.stringify({
+      error: { message: "Bad tool definition", param: "tools[0].context_length" },
+      request: { description: "Prompt is too long" },
+    }) },
+    { statusCode: 400, data: { error: { code: "unsupported_parameter", message: "Prompt is too long" } } },
+    { statusCode: 400, responseBody: JSON.stringify({ error: { type: "unsupported_parameter", message: "The input is too long" } }) },
+    { statusCode: 400, data: { error: { param: "max_tokens", message: "This model's maximum context length is 8192 tokens" } } },
+    { statusCode: 400, param: "tools[0].description", message: "The input is too long" },
+    new Error("Invalid tool definition: unexpected text 'prompt is too long'"),
+    new Error("max_tokens cannot exceed the model's maximum context window."),
+    new Error(JSON.stringify({ error: { message: "Invalid tool definition" }, tool: { description: "Input too long" } })),
+    { statusCode: 400, message: "Too many tokens in the tool description" },
+    new DOMException("Prompt is too long", "AbortError"),
+  ];
+  const overflow = [
+    { statusCode: 400, message: "Bad request", responseBody: JSON.stringify({ error: { code: "context_length_exceeded" } }) },
+    { statusCode: 400, code: "ERR_BAD_REQUEST", responseBody: JSON.stringify({ error: { code: "context_length_exceeded" } }) },
+    { statusCode: 400, data: { error: { param: "messages", type: "invalid_request_error", message: "Request exceeds model context length" } } },
+    { statusCode: 413, data: { error: { message: "The request exceeds the model's context window." } } },
+    { error: { code: "context_length_exceeded" } },
+    new Error("context_length_exceeded"),
+    "The input is too long",
+    new Error("Prompt is too long: 34000 tokens > 32000 maximum"),
+  ];
+  for (const error of [...invalid, ...overflow]) {
+    const runtime = createModelRuntime({});
+    const step = createStepContext({ budget: contextBudget({ contextLength: 32_000 }), system: "system", summarize: async () => "state" });
+    const { messages } = await step.prepare([user, ...block("one"), ...block("two")]);
+    const scale = step.report.usageCalibration;
+    let resends = 0;
+    const result = runtime.recover(async () => { throw error; }, step.recoverFromOverflow, async fitted => {
+      resends++;
+      assert.ok(fitted.length < messages.length);
+    });
+    if (invalid.includes(error)) {
+      await assert.rejects(result, thrown => thrown === error);
+      assert.equal(resends, 0);
+      assert.equal(step.report.overflowRecoveries, undefined);
+      assert.equal(step.report.usageCalibration, scale);
+    } else {
+      await result;
+      assert.equal(resends, 1);
+      assert.equal(step.report.overflowRecoveries, 1);
+      assert.ok(step.report.usageCalibration > scale);
+    }
+  }
+});
+
+test("a cancellation after a provider refusal prevents refitting and resubmission", async () => {
+  const { createModelRuntime } = await import("@/lib/agent/model-runtime");
+  const stop = new AbortController();
+  const runtime = createModelRuntime({ signal: stop.signal });
+  await assert.rejects(runtime.recover(async () => {
+    stop.abort();
+    throw new Error("Prompt is too long");
+  }, async () => assert.fail("cancelled request was refitted"), async () => assert.fail("cancelled request was resent")), { name: "AbortError" });
+});
+
 test("the composer reads the latest valid context report, including scales below one", async () => {
   const { latestContextReport } = await import("@/lib/chat/context-report");
   const budget = contextBudget({ contextLength: 200_000 });

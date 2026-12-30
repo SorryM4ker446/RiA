@@ -676,9 +676,23 @@ test("a context-window refusal is classified for recovery without keeping the pr
       return true;
     },
   );
-  handler = () => ({ status: 400, json: { error: { message: "Invalid tool schema", type: "invalid_request_error" } } });
-  await assert.rejects(
-    async () => model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "问题" }] }] }),
-    (error: unknown) => isContextOverflow(error) === false,
-  );
+  for (const [error, expected] of [
+    [{ message: "Invalid tool schema", type: "invalid_request_error" }, false],
+    [{ message: "Unsupported parameter context_window", type: "invalid_request_error" }, false],
+    [{ message: "The input is too long", type: "unsupported_parameter" }, false],
+    [{ message: "Prompt is too long", param: "tools[0].description" }, false],
+    [{ message: "Bad tool", metadata: { description: "Maximum context length exceeded" } }, false],
+    [{ message: "Bad request", code: "context_length_exceeded" }, true],
+  ] as const) {
+    handler = () => ({ status: 400, json: { error } });
+    await assert.rejects(
+      async () => model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "问题" }] }] }),
+      (failure: { message: string; responseBody: unknown }) => {
+        assert.equal(isContextOverflow(failure), expected);
+        assert.equal(failure.responseBody, undefined);
+        assert.ok(!failure.message.includes(error.message));
+        return true;
+      },
+    );
+  }
 });
