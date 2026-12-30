@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { autoReviewSchema } from "@/lib/approvals/auto-review-schema";
-import { inspectionCommand, inspectionName, inspectionVariables } from "./inspect-command";
+import { inspectionCommand, inspectionTarget, inspectionVariables } from "./inspect-command";
 import { artifactPath, requiredFiles } from "@/lib/project-files/inputs/file";
 
 // outputBytes bounds the in-memory capture; tailBytes of it keep each stream's latest output.
@@ -50,7 +50,7 @@ const terminalFields = z.strictObject({
     .describe("For a program that needs non-secret user input from a pipe. Runs in the background. Only the user can send lines or EOF on its terminal card. No TTY or Read-Host. Unavailable in unattended tasks."),
   runInBackground: z.boolean().optional()
     .describe("Optional. Start the command and return at once with its id while it keeps running: for a server, a watcher, or a long build or test run you want to keep working beside. Read what it printed with checkTerminalCommand (it can wait for the command to end), stop it with stopTerminalCommand; the next turn is told when it ends. Leave it out for commands whose result you need before going on."),
-  inspectTool: inspectionName.optional(),
+  inspectTool: inspectionTarget.optional(),
   inspectVariables: inspectionVariables,
   alternativeTo: z.uuid().optional().describe("Failed session ID when another read-only probe can answer the same question. Explain the limitation. Never for repairs or uncertain effects."),
   deliverables: requiredFiles.optional().describe("All workspace-relative files this command must produce. Check their contents. Report unexpected changes separately."),
@@ -63,7 +63,7 @@ export const terminalModelInput = terminalFields.omit({ binding: true, autoRevie
 export const terminalInputSchema = terminalFields.refine(input => !input.verifyFile ||
   (!input.inspectTool && !input.interactive && !input.runInBackground), "File checks require a foreground validation command.")
   .refine(input => input.inspectTool === undefined ? input.inspectVariables === undefined :
-    !input.interactive && !input.runInBackground && input.command === inspectionCommand(input.inspectTool, input.inspectVariables),
+    !input.interactive && !input.runInBackground && !input.deliverables && input.command === inspectionCommand(input.inspectTool, input.inspectVariables),
   "A tool inspection requires its exact foreground discovery command.");
 export const terminalLineLimit = 4096;
 export const terminalWriteSchema = z.strictObject({
@@ -109,9 +109,12 @@ type ToolResolutionMatch = {
   /** Older inspections inferred a version manager from the path. */
   possibleManagerEntry?: boolean;
 };
-export type ToolResolution = {
-  name: string; scope: string; runtimeVersion: "not probed";
+type CommandLookup = {
+  name: string;
   selected: ToolResolutionMatch | null; shadowed: ToolResolutionMatch[]; moreMatches: boolean;
+};
+export type ToolResolution = (CommandLookup | { tools: CommandLookup[] }) & {
+  scope: string; runtimeVersion: "not probed";
   configuration: "read" | "unavailable";
   variables: Record<string, TerminalVariableSource>;
   /** Older inspections also looked up project version declarations. */

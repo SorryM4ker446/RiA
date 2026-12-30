@@ -237,13 +237,18 @@ shell, and a running background command keeps the environment it started with.
 ### Checking which tool PowerShell will use
 
 Ask RiA which program a command such as `node` or `python` resolves to in the
-selected folder. The `inspectTool` option of `runTerminalCommand` takes a single
-name in place of a script, including names with non-English letters. It uses the
-same approval rules and starts a fresh foreground PowerShell. The command
-preview shows the lookup it will run. A lookup cannot declare output files.
+selected folder. In place of a script, `runTerminalCommand` accepts
+`inspectTool: "node"` or up to eight distinct bare names such as
+`inspectTool: ["node", "npm", "打包"]`. The same approval rules apply. The
+preview lists all names in order. One fresh foreground PowerShell looks up
+each name separately, even when several names resolve to the same program.
+A lookup cannot declare output files.
 
-The result lists the first match and up to seven alternatives among loaded
-commands and executables on the search path. It identifies whether a matching
+For each name the result lists the first match and up to seven alternatives
+among loaded commands and executables on the search path. A list request
+returns one entry per name in `toolResolution.tools`, with a null `selected`
+for a miss. A single string keeps the fields directly on `toolResolution`.
+The result identifies whether a matching
 directory came from the launch environment or Windows system or user settings
 when that source is known. Relative search paths use the approved working
 directory. A missing match is limited to this lookup. An unloaded module
@@ -251,10 +256,19 @@ or a different shell can give a different result.
 
 To investigate a specific setting, include up to eight distinct non-sensitive
 names in `inspectVariables` alongside `inspectTool`. The preview lists the
-requested names. The result reports their sources without values or the full
-search path. A location match means the entry lies under the requested
+requested names. PATH is already covered by each executable's `pathSource`.
+Including `PATH` in the list is optional and gives the same per-entry evidence.
+RiA shares the other settings' sources across the lookup without returning
+their values or the full search path. A location match means the entry lies under the requested
 directory. It cannot establish which program a wrapper starts. Asking for a
 setting leaves the environment unchanged.
+
+RiA keeps the original output on the terminal card and in history. When the
+structured result already contains the same discovery lines, the model
+receives one copy. A large batch prioritizes the first match for each name
+and marks omitted alternatives. If even those exceed the preview budget,
+RiA falls back to the regular output preview. Unexpected output and errors
+remain available.
 
 RiA can read relevant project declarations separately with `readProjectFile`
 when permitted. The lookup skips that step and does not run the candidate or

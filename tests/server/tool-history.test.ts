@@ -5,6 +5,7 @@ import { historicalToolText, historyTextExcerpt, TOOL_HISTORY_CHARACTERS } from 
 import { buildChatContext, historicalText } from "@/lib/chat/context";
 import { modelHistoryRecords, withoutToolRecords } from "@/lib/chat/step-context";
 import { projectTerminalInputs } from "@/lib/terminal/model-input";
+import { inspectionCommand } from "@/lib/terminal/inspect-command";
 import { terminalResultForModel } from "@/lib/terminal/model-output";
 import { EMPTY_SUMMARY_STATE, foldIntoState, readSummaryState, recordedFacts, toolCallsIn } from "@/lib/chat/compaction-state";
 
@@ -50,6 +51,22 @@ test("long commands cannot displace terminal outcomes, middle diagnostics, test 
   assert.match(text, /modified: src\/main\.cpp/);
   assert.match(text, /\[truncated\]/);
   assert.deepEqual(part, before);
+});
+
+test("only exact inspection previews fold to the reviewed lookup scope", () => {
+  const inspectTool = ["pack", "pack.exe"];
+  const command = inspectionCommand(inspectTool)!;
+  for (const extra of ["", "\nWrite-Output 'other'"]) {
+    const input = { inspectTool, command: command + extra };
+    for (const output of [{ exitCode: 0 }, { id: "session", status: "completed", exitCode: 0 }]) {
+      const history = historicalToolText(terminal({ input, output }));
+      const state = foldIntoState(EMPTY_SUMMARY_STATE, { toolCalls: [{ toolName: "runTerminalCommand", input, output }] });
+      for (const text of [history, recordedFacts(state)]) {
+        assert.match(text, /pack\.exe/);
+        assert.equal(text.includes("PSModuleAutoLoadingPreference"), !!extra);
+      }
+    }
+  }
 });
 
 test("terminal excerpts retain captured stream ends and declare incomplete file observations", () => {

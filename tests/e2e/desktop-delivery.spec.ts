@@ -383,7 +383,8 @@ if (!baseline) test("PowerShell inspection uses the approved shell and retains o
     process.env.RIA_EVAL_OUT = resolve("test-results", process.env.RIA_E2E_RUN_ID!, "delivery.jsonl");
     try {
       const outcome = await measure(database, "desktop", "tool-resolution", 1, async () => {
-        const inspect = { grantId, inspectTool: tool, inspectVariables: ["PACKAGER_ROOT"] };
+        const missing = "missing-local-packager.cmd";
+        const inspect = { grantId, inspectTool: [tool, missing], inspectVariables: ["PATH", "PACKAGER_ROOT"] };
         const command = "& " + tool + " --version";
         await submit(session, id, { prompt, stage: "final", grantId, responses: [
           [{ name: "runTerminalCommand", input: inspect }],
@@ -393,6 +394,7 @@ if (!baseline) test("PowerShell inspection uses the approved shell and retains o
         const preview = session.page.getByLabel("PowerShell 命令", { exact: true });
         const approve = session.page.getByRole("button", { name: "批准", exact: true });
         await expect(preview).toContainText("PACKAGER_ROOT");
+        await expect(preview).toContainText(tool + ", " + missing);
         await expect(preview).toContainText("Get-Command");
         await approve.click();
         expect(await waitForChatStream(session.page, 2)).toBeUndefined();
@@ -407,14 +409,21 @@ if (!baseline) test("PowerShell inspection uses the approved shell and retains o
         const turn = submittedTurn(database, id);
         expect(turn.calls).toMatchObject([
           { state: "output-available", input: { ...inspect, binding: { grantId } },
-            output: { status: "completed", toolResolution: { name: tool, runtimeVersion: "not probed",
-              selected: { kind: "Application", target: join(bin, tool), pathSource: "launch" } } } },
+            output: { status: "completed", stdout: expect.stringContaining("Application|" + tool), toolResolution: {
+              runtimeVersion: "not probed", tools: [
+                { name: tool, selected: { kind: "Application", target: join(bin, tool), pathSource: "launch" } },
+                { name: missing, selected: null },
+              ],
+            } } },
           { toolName: "readProjectFile", state: "output-available", input: { path: "toolchain.toml" } },
           { state: "output-available", input: { command }, output: { status: "completed", stdout: expect.stringContaining("packager 1.6.4") } },
         ]);
         const results = received(session.server.providerCalls, turn);
         const lookup = results.find(item => item.includes("toolResolution"));
         expect(lookup).toContain("PACKAGER_ROOT");
+        expect(lookup).toContain(missing);
+        expect(lookup).toContain("pathSource");
+        expect(lookup).not.toContain("Application|");
         expect(lookup).not.toMatch(/requirements|toolchain\.toml|2\.7\.1|1\.6\.4/);
         expect(results.some(item => item.includes("2.7.1"))).toBe(true);
         expect(results.some(item => item.includes("packager 1.6.4"))).toBe(true);

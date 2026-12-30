@@ -1,5 +1,6 @@
 import { fileListPreview } from "@/lib/project-files/inputs/file";
-import { TERMINAL_LIMITS } from "./schema";
+import { moreMatchesLine, unresolvedLine } from "./inspect-command";
+import { TERMINAL_LIMITS, type TerminalCommandResult } from "./schema";
 
 /*
  * What the model is sent of a command's output: all of it when it is short,
@@ -55,11 +56,47 @@ export function stripLegacyTerminalFields(output: unknown) {
   return result;
 }
 
+// Only omit a verbatim copy of the discovery rows. Unexpected diagnostics,
+// incomplete captures and older receipts with different output stay readable.
+function inspectionForModel(result: Partial<TerminalCommandResult>) {
+  const { stdout, toolResolution, ...receipt } = result;
+  if (result.status !== "completed" || result.exitCode !== 0 || result.truncated || !stdout || typeof stdout !== "string"
+    || !toolResolution || typeof toolResolution !== "object") return result;
+  const batch = "tools" in toolResolution;
+  const tools = batch ? toolResolution.tools : [toolResolution];
+  if (!Array.isArray(tools) || !tools.length) return result;
+  const lines = [];
+  for (const tool of tools) {
+    if (typeof tool?.name !== "string" || !Array.isArray(tool.shadowed)) return result;
+    if (batch) lines.push(`[${tool.name}]`);
+    if (tool.selected === null) lines.push(unresolvedLine);
+    else for (const match of [tool.selected, ...tool.shadowed]) {
+      if (typeof match?.kind !== "string" || typeof match.command !== "string"
+        || (match.target !== undefined && typeof match.target !== "string")) return result;
+      lines.push(`${match.kind}|${match.command}|${match.target ?? ""}`);
+    }
+    if (tool.moreMatches) lines.push(moreMatchesLine);
+  }
+  const duplicate = stdout.trimEnd().replaceAll("\r\n", "\n") === lines.join("\n");
+  if (batch && Buffer.byteLength(JSON.stringify(toolResolution)) > TERMINAL_LIMITS.modelOutputBytes) {
+    // Keep each first match before spending the whole preview on alternatives.
+    const summary = { ...toolResolution, tools: tools.map(tool => ({
+      ...tool, shadowed: [], moreMatches: tool.moreMatches || tool.shadowed.length > 0,
+    })) };
+    if (duplicate && Buffer.byteLength(JSON.stringify(summary)) <= TERMINAL_LIMITS.modelOutputBytes) {
+      return { ...receipt, toolResolution: summary, modelOutputOmitted: true };
+    }
+    return { ...receipt, stdout, modelOutputOmitted: true };
+  }
+  return duplicate ? { ...receipt, toolResolution } : result;
+}
+
 /** The command result as the model reads it. */
 export function terminalResultForModel(output: unknown) {
   const raw = stripLegacyTerminalFields(output);
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
-  let captured = raw;
+  let captured = "toolResolution" in raw && "stdout" in raw && !("newStdout" in raw)
+    ? inspectionForModel(raw as Partial<TerminalCommandResult>) : raw;
   if ("deliverables" in captured && Array.isArray(captured.deliverables) && captured.deliverables.every(path => typeof path === "string")) {
     const { paths, omitted } = fileListPreview(captured.deliverables);
     if (omitted) captured = { ...captured, deliverables: paths, omittedDeliverables: omitted };

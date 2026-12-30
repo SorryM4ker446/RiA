@@ -16,8 +16,15 @@ const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
 const { mergeConfiguredTerminalEnvironment, resolveTerminalEnvironment } = await import("@/lib/terminal/environment");
 const { getTerminalSession, runTerminalCommand, stopTerminalSession, verifyTerminalApproval } = await import("@/lib/terminal/runtime");
 const { projectTerminalInputs, sanitizeTerminalToolCall } = await import("@/lib/terminal/model-input");
+const { terminalResultForModel } = await import("@/lib/terminal/model-output");
+const { historicalToolText } = await import("@/lib/chat/tool-history");
 const { captureFileSnapshot } = await import("@/lib/terminal/file-changes");
-const { toolResolution } = await import("@/lib/terminal/tool-resolution");
+const { toolResolution: resolveTools } = await import("@/lib/terminal/tool-resolution");
+async function toolResolution(...args: Parameters<typeof resolveTools>) {
+  const result = await resolveTools(...args);
+  assert.ok(result && "selected" in result);
+  return result;
+}
 const { readProjectFile } = await import("@/lib/project-files/service");
 const { toolPart } = await import("@/lib/server/request-schemas");
 const { terminalForTurn, terminalTool } = await import("@/tools/terminal");
@@ -63,7 +70,7 @@ async function workspace(t: TestContext) {
     if (!result.success) assert.fail("An ordinary foreground inspection should validate");
     return result.value;
   }
-  async function inspect(inspectTool: string, inspectVariables?: string[]) {
+  async function lookup(inspectTool: string | string[], inspectVariables?: string[]) {
     const input = await bind({ inspectTool, ...(inspectVariables && { inspectVariables }) });
     const result = await runTerminalCommand(input);
     assert.equal(result.status, "completed", result.stderr);
@@ -74,7 +81,12 @@ async function workspace(t: TestContext) {
     assert.equal(result.toolResolution.runtimeVersion, "not probed");
     return result;
   }
-  return { root, grant, project: grant.realPath, bind, validate, inspect };
+  async function inspect(name: string, variables?: string[]) {
+    const result = await lookup(name, variables);
+    assert.ok(result.toolResolution && "selected" in result.toolResolution);
+    return { ...result, toolResolution: result.toolResolution };
+  }
+  return { root, grant, project: grant.realPath, bind, validate, inspect, lookup };
 }
 
 test("PowerShell reports shadowing and only requested variable origins without starting a candidate", onWindows, async t => {
@@ -245,15 +257,101 @@ test("only bounded, distinct non-sensitive names may accompany an inspection", a
     { inspectTool: "node", runInBackground: true }]) {
     assert.equal((await validate(fields)).success, false);
   }
-  for (const inspectVariables of [[], ["PATH"], ["HOME\nexit"], ["env:NAME"], ["JAVA_HOME", "java_home"],
+  for (const inspectTool of [[], ["node", "NODE"], ["ok", "../cmd"], ["node", "Get-*"], ["ok", "exit'"], ["ok", "a,b"],
+    Array.from({ length: 9 }, (_, i) => "tool" + i)]) {
+    assert.equal((await validate({ inspectTool })).success, false);
+  }
+  for (const inspectVariables of [[], ["PATH", "path"], ["HOME\nexit"], ["env:NAME"], ["JAVA_HOME", "java_home"],
     ["JAVA_HOME", "ACCESS_TOKEN"], ["app_runtime"], ["RIA_CONFIG"], ["NODE_OPTIONS"], ["Database_Url"],
     ["OPENAI_BASE_URL"], ["local_handshake_code"], ["MEDIA_DIRECTORY"], ["EMBEDDING_MODEL_ID"], ["LEGACY_VIDEO_DIRECTORY"],
     ["custom_secret"], ["Z".repeat(81)], Array.from({ length: 9 }, (_, i) => "SDK_" + i)]) {
     assert.equal((await validate({ inspectTool: "node", inspectVariables })).success, false);
   }
   assert.equal((await validate({ command: "Get-Command node", inspectVariables: ["JAVA_HOME"] })).success, false);
+  assert.equal((await validate({ command: "Get-Command node", inspectVariables: ["PATH"] })).success, false);
+  assert.equal((await bind({ inspectTool: "node", inspectVariables: ["pAtH"] })).command, preview.command);
+  assert.equal((await validate({ ...preview, deliverables: ["file"] })).success, false);
   const valid = await validate({ inspectTool: "node", inspectVariables: Array.from({ length: 8 }, (_, i) => "SDK_" + i) });
   assert.equal(valid.success, true);
+});
+
+test("one foreground lookup keeps overlapping names, misses and PATH sources separate", onWindows, async t => {
+  const { root, project, lookup, bind, inspect } = await workspace(t);
+  const name = "打包+local";
+  const dirs = [join(root, "tools"), join(root, "other")];
+  for (const dir of dirs) {
+    mkdirSync(dir);
+    writeFileSync(join(dir, name + ".cmd"), "@echo started>started.txt\r\n");
+  }
+  environment(t, { PATH: [...dirs, process.env.PATH].join(";"), JAVA_HOME: dirs[0] });
+  const names = [name, "Get-RiaMissingCommand", name + ".cmd", "gcm"];
+  const input = await bind({ inspectTool: names, inspectVariables: ["pAtH", "java_home"] });
+  assert.ok(input.command.startsWith(`# Inspect ${names.join(", ")} resolution and PATH sources and variable sources for JAVA_HOME\n`));
+  for (const inspectTool of [[...names].reverse(), names.slice(1), [...names, "other"]]) {
+    await assert.rejects(verifyTerminalApproval({ ...input, inspectTool }));
+  }
+  const result = await lookup(names, ["pAtH", "java_home"]);
+  const info = result.toolResolution;
+  assert.ok(info && "tools" in info);
+  assert.deepEqual(Object.keys(info.variables), ["JAVA_HOME"]);
+  assert.equal(info.variables.JAVA_HOME.effective, "launch");
+  assert.deepEqual(info.tools.map(item => item.name), names);
+  assert.equal(info.tools[0].selected?.pathSource, "launch");
+  assert.deepEqual(info.tools[0].selected?.locations, ["JAVA_HOME"]);
+  assert.equal(info.tools[0].shadowed[0].target, join(dirs[1], name + ".cmd"));
+  assert.equal(info.tools[1].selected, null);
+  assert.deepEqual(info.tools[2].selected, info.tools[0].selected);
+  assert.equal(info.tools[3].selected?.kind, "Alias");
+  const single = await inspect(name, ["JAVA_HOME"]);
+  assert.deepEqual(single.toolResolution.selected, info.tools[0].selected);
+  assert.deepEqual(single.toolResolution.shadowed, info.tools[0].shadowed);
+  assert.equal(existsSync(join(project, "service", "started.txt")), false);
+  for (const output of [single, result]) {
+    assert.match(output.stdout, /Application\|/);
+    const { stdout, ...receipt } = output;
+    const projected = terminalResultForModel(output);
+    assert.deepEqual(projected, receipt);
+    assert.equal(getTerminalSession(output.id).stdout, stdout);
+    for (const saved of [output, projected]) {
+      const history = historicalToolText({ type: "tool-runTerminalCommand", toolCallId: "lookup",
+        state: "output-available", input: { inspectTool: name }, output: saved });
+      assert.ok(history.includes(name));
+      assert.match(history, /pathSource/);
+      assert.doesNotMatch(history, /Application\|/);
+    }
+  }
+});
+
+test("incomplete lookups never invent a miss or remove unrelated output", async () => {
+  const sources = { ...mergeConfiguredTerminalEnvironment({}, {}), configuration: "read" as const };
+  const row = "Alias|gcm|Get-Command";
+  const query = { name: ["gcm", "missing"], cwd: "C:\\project" };
+  for (const stdout of ["[gcm]\n" + row, "[gcm]\n" + row + "\n[missing]", "[missing]\n" + row + "\n[gcm]\n" + row]) {
+    assert.equal(await resolveTools(query, stdout, sources.env, sources), undefined);
+  }
+  const info = await toolResolution({ name: "gcm", cwd: query.cwd }, row, sources.env, sources);
+  const saved = { status: "completed", exitCode: 0, stdout: row, stderr: "warning", toolResolution: info };
+  assert.deepEqual(terminalResultForModel(saved), { status: "completed", exitCode: 0, stderr: "warning", toolResolution: info });
+  for (const extra of [{ status: "stopped" }, { exitCode: 1 }, { truncated: true }, { stdout: row + "\nother output" },
+    { toolResolution: { tools: [null] } }, { toolResolution: undefined }]) {
+    const raw = { ...saved, ...extra };
+    assert.deepEqual(terminalResultForModel(raw), "truncated" in extra ? { ...raw, modelOutputOmitted: true } : raw);
+  }
+});
+
+test("a large batch keeps the first match per name within the model preview", async () => {
+  const { TERMINAL_LIMITS } = await import("@/lib/terminal/schema");
+  const dirs = Array.from({ length: 8 }, (_, i) => "C:\\" + "kits\\".repeat(42) + i);
+  const names = Array.from({ length: 8 }, (_, i) => "compiler-" + i);
+  const sources = { ...mergeConfiguredTerminalEnvironment({ PATH: dirs.join(";") }, {}), configuration: "read" as const };
+  const stdout = names.flatMap(name => [`[${name}]`, ...dirs.map(dir => `Application|${name}.exe|${dir}\\${name}.exe`)]).join("\n");
+  const info = await resolveTools({ name: names, cwd: "C:\\project" }, stdout, sources.env, sources);
+  assert.ok(info && "tools" in info && Buffer.byteLength(JSON.stringify(info)) > TERMINAL_LIMITS.modelOutputBytes);
+  const shown = terminalResultForModel({ status: "completed", exitCode: 0, stdout, toolResolution: info });
+  assert.deepEqual(shown, { status: "completed", exitCode: 0, modelOutputOmitted: true,
+    toolResolution: { ...info, tools: info.tools.map(item => ({ ...item, shadowed: [], moreMatches: true })) } });
+  assert.equal(info.tools[0].shadowed.length, 7);
+  assert.ok(Buffer.byteLength(JSON.stringify(shown)) < TERMINAL_LIMITS.modelOutputBytes);
 });
 
 test("a proposed inspection retains the reviewed command, shell and directory until approval", onWindows, async t => {
@@ -298,6 +396,7 @@ test("a fresh preview for different variables cannot reuse the original approval
   const { claimToolApproval } = await import("@/lib/chat/store");
   const input = await bind({ inspectTool: "build.cmd" });
   const expanded = await bind({ inspectTool: "build.cmd", inspectVariables: ["SDK_HOME"] });
+  const batch = await bind({ inspectTool: ["build.cmd", "build.exe"] });
   const chat = await db.chat.create({ data: { title: "Inspection scope" } });
   const part = { type: "tool-runTerminalCommand" as const, toolCallId: "lookup", state: "approval-requested" as const,
     input, approval: { id: "lookup-approval" } };
@@ -307,6 +406,7 @@ test("a fresh preview for different variables cannot reuse the original approval
     id: "pending", role: "assistant", parts: [{ ...part, input: request, state: "approval-responded", approval: { ...part.approval, approved: true } }],
   });
   await assert.rejects(approve({ ...expanded, binding: input.binding }), { code: "VALIDATION_ERROR" });
+  await assert.rejects(approve({ ...batch, binding: input.binding }), { code: "VALIDATION_ERROR" });
   await approve(input);
 });
 
@@ -386,6 +486,11 @@ test("relative launch entries precede an equivalent machine path for relative an
     assert.deepEqual(info.selected?.locations, ["SDK"]);
   }
   assert.equal(env.PATH, ";tools;" + bin);
+  const info = await toolResolution({ name: "run", cwd },
+    ["Application|run.cmd|tools\\run.cmd", "Application|run.cmd|" + bin + "\\run.cmd", "Application|run.exe|" + bin + "\\run.exe"].join("\n"),
+    env, { ...merged, configuration: "read" });
+  assert.equal(info.selected?.target, "tools\\run.cmd");
+  assert.deepEqual(info.shadowed.map(match => match.target), [bin + "\\run.exe"]);
 });
 
 test("relative search entries use the approved cwd for both lookup and attribution", onWindows, async t => {

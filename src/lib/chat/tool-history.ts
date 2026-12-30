@@ -2,8 +2,8 @@ import type { UIMessage } from "ai";
 import { analyzeReportInput } from "@/tools/definitions/analyze-report";
 import { reportWithHeldActions } from "@/lib/agents/report-status";
 import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
-import { isTerminalOutputTool } from "@/lib/terminal/model-output";
-import { workspaceResultForModel } from "@/lib/terminal/model-input";
+import { isTerminalOutputTool, terminalResultForModel } from "@/lib/terminal/model-output";
+import { withoutApprovalState, workspaceResultForModel } from "@/lib/terminal/model-input";
 import { isTerminalDiagnosticLine } from "@/lib/terminal/diagnostic-lines";
 
 const TRUNCATED = "\n… [truncated] …\n";
@@ -188,7 +188,8 @@ export function unexecutedReceipt(output: unknown) {
 export function historicalToolText(part: UIMessage["parts"][number], limit = TOOL_HISTORY_CHARACTERS,
   onShortenedSearch?: (matches: number) => void): string {
   const tool = part.type === "dynamic-tool" ? (typeof part.toolName === "string" ? part.toolName : part.type) : part.type.slice(5);
-  const output = "output" in part ? part.output : undefined;
+  const raw = "output" in part ? part.output : undefined;
+  const output = tool === "runTerminalCommand" && record(raw)?.toolResolution ? terminalResultForModel(raw) : raw;
   const result = record(output);
   const terminal = isTerminalOutputTool(tool);
   const logPage = tool === "readTerminalLog";
@@ -322,6 +323,8 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
     add("stderr", stderr, 600);
     if (result.fileCheck) add("file version check", result.fileCheck, 400);
     add("file changes", fileChangesText(result.fileChanges), 600);
+    // Command lists are bounded and their per-match evidence is deeper than a generic preview.
+    if (result.toolResolution && stdout === undefined) add("tool resolution", JSON.stringify(result.toolResolution), 1600);
     add("captured stdout", stdout, 650);
   } else if (logPage && result) {
     add("numbered log lines", result.lines, 2200);
@@ -336,6 +339,7 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
     const { instructions: _instructions, ...data } = result;
     add("output", data, 2200);
   } else add("output", result ? workspaceResultForModel(tool, result) : output, 2200);
-  add("input", "input" in part ? part.input : undefined, 600);
+  const input = "input" in part ? part.input : undefined;
+  add("input", tool === "runTerminalCommand" && record(input)?.inspectTool ? withoutApprovalState(input, true) : input, 600);
   return historyTextExcerpt(text, limit);
 }

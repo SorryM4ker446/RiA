@@ -3,6 +3,7 @@ import { confirmedPlan, planFilePreview, planFiles, updatePlanInput } from "@/to
 import { projectChangeItemsSchema } from "@/lib/project-files/changes";
 import { workspacePathKey } from "@/lib/project-files/relative-name";
 import { isTerminalOutputTool } from "@/lib/terminal/model-output";
+import { inspectionSummary } from "@/lib/terminal/inspect-command";
 import { terminalFileChangesSchema, terminalLogReferenceSchema, type BackgroundTerminalOutcome } from "@/lib/terminal/schema";
 import { historyTextExcerpt, unexecutedReceipt } from "./tool-history";
 import { failedOperation, reportedOutcome, type ToolCall } from "./tool-outcome";
@@ -145,7 +146,8 @@ function logLine({ toolCallId, toolName, input, output }: ToolCall, files: Summa
     const outcome = typeof result.exitCode === "number" ? `exit ${result.exitCode}` : typeof result.status === "string" ? result.status.slice(0, 80) : "no result recorded";
     const prefix = typeof result.exitCode === "number" || typeof result.status === "string" ? "ran: " : "requested: ";
     const suffix = ` -> ${outcome}${toolCallId && toolCallId.length <= 128 ? `; toolCallId=${toolCallId}` : ""}`;
-    return prefix + fields.command.slice(0, LOG_LINE_CHARACTERS - prefix.length - suffix.length) + suffix;
+    const command = inspectionSummary(fields) ?? fields.command;
+    return prefix + command.slice(0, LOG_LINE_CHARACTERS - prefix.length - suffix.length) + suffix;
   }
   if (toolName === "organizeExternalProjectFile" || toolName === "organizeProjectFile" || toolName === "editProjectFiles") {
     const batch = toolName === "editProjectFiles";
@@ -183,7 +185,7 @@ function terminalRecord(call: ToolCall): TerminalRecord | undefined {
   return {
     ...result,
     background: result.background ?? (input?.runInBackground === true || result.status === "running" ? true : undefined),
-    command: launch && typeof input?.command === "string" ? input.command.slice(0, LOG_LINE_CHARACTERS) : undefined,
+    command: launch && typeof input?.command === "string" ? (inspectionSummary(input) ?? input.command).slice(0, LOG_LINE_CHARACTERS) : undefined,
     toolCallId,
     outputToolCallId: hasOutput ? toolCallId : undefined,
   };

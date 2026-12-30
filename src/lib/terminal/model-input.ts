@@ -1,13 +1,12 @@
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
-import { inspectionCommand, isLegacyInspection } from "./inspect-command";
+import { inspectionSummary } from "./inspect-command";
 
-function withoutApprovalState(input: unknown, history = false): unknown {
+export function withoutApprovalState(input: unknown, history = false): unknown {
   if (!input || typeof input !== "object" || Array.isArray(input)) return input;
   const savedInspection = history && "inspectTool" in input && "command" in input;
   if (!savedInspection && !Object.hasOwn(input, "binding") && !Object.hasOwn(input, "autoReview")) return input;
   const { binding, autoReview: _autoReview, ...command } = input as Record<string, unknown>;
-  if ((savedInspection || binding) && command.inspectTool && (isLegacyInspection(command) ||
-    command.command === inspectionCommand(command.inspectTool, command.inspectVariables))) delete command.command;
+  if ((savedInspection || binding) && inspectionSummary(command)) delete command.command;
   return command;
 }
 
