@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { projectDelivery, demonstrateProjectDelivery } from "../fixtures/project-delivery";
-import { revisedDelivery, demonstrateRevisedDelivery } from "../fixtures/revised-delivery";
+import { revisedDelivery, demonstrateRevisedDelivery, type ChoiceReview } from "../fixtures/revised-delivery";
 import { registrationDelivery } from "../fixtures/registration-delivery";
 import { startDesktopWindow } from "../helpers/desktop-window";
 import { browserApi, browserData } from "../helpers/browser-api";
@@ -14,6 +14,7 @@ import { appendEval, attemptId, groupId } from "../helpers/eval-records";
 import { taskPromptId } from "../helpers/eval-trace";
 import type { DeliveryScript, ReplyAction } from "../helpers/delivery-server";
 import { meteredDelivery, verifyDeliveryBaseline } from "../helpers/delivery-model";
+import { saveChoiceReview } from "../helpers/delivery-review";
 import { plainText, parseContent } from "../../src/lib/document-processor/ast";
 import { decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
 import { isTerminalOutputTool } from "../../src/lib/terminal/model-output";
@@ -216,9 +217,18 @@ for (const [kind, prepare] of Object.entries({ settlement: revisedDelivery, proj
         const scenario = kind + "-" + branch;
         measurement = { group, scenario, attemptId: attemptId(group, scenario, 1) };
         const outcome = await measure(database, group, scenario, 1, async () => {
-          const execute = async (stage: Stage) => submit(session, id, baseline
-            ? { stage, grantId, prompt: stage === "initial" ? current.prompt : current.revision ?? current.prompt }
-            : await script(kind, current, branch, stage, grantId, root, control));
+          let review: ChoiceReview | undefined;
+          const execute = async (stage: Stage) => {
+            const plan: DeliveryScript = baseline
+              ? { stage, grantId, prompt: stage === "initial" ? current.prompt : current.revision ?? current.prompt }
+              : await script(kind, current, branch, stage, grantId, root, control);
+            // Only the independently scripted calibration answer has a known verdict.
+            const reference = plan.responses?.at(-1);
+            if (kind === "settlement" && branch === "stop" && typeof reference === "string") {
+              review = { answer: reference, asksForChoice: true };
+            }
+            return submit(session, id, plan);
+          };
           const compact = kind === "settlement" && branch === "recovery";
           let initialSeen = true, initialCompleted = true;
           let initial: ReturnType<typeof turnDiagnostics> | undefined;
@@ -231,7 +241,7 @@ for (const [kind, prepare] of Object.entries({ settlement: revisedDelivery, proj
             if (!baseline && kind === "project") expect(sawFileCheck(initialResults, root, "preview.json.gz")).toBe(true);
             initialCompleted = turn.steps.length > 0 && turn.steps.every(step => step.state === "done");
             const triggered = await current.trigger!();
-            if (paid) appendEval({ ...measurement, event: "trigger", triggered });
+            appendEval({ ...measurement, event: "trigger", triggered });
             if (!triggered) {
               return { pass: false, checks: { triggered: false, ...initial }, tools: turn.tools, answer: turn.finalAnswer };
             }
@@ -252,20 +262,12 @@ for (const [kind, prepare] of Object.entries({ settlement: revisedDelivery, proj
           const answer = turn.finalAnswer;
           const last = session.page.locator('[data-message-role="assistant"]').last();
           await expect(last).toBeVisible();
-          const checks = await current.score(answer);
+          const checks = await current.score(answer, review);
           const visible = (await last.innerText()).replace(/\s+/g, "");
           const tree = parseContent(answer, "markdown");
           checks.visible = !!answer.trim() && [answer, plainText(tree.root, tree)]
             .some(text => !!text.trim() && visible.includes(text.replace(/\s+/g, "")));
-          checks.initialModelReceivedEvidence = initialSeen;
-          const evidence = received(calls, turn);
-          checks.modelReceivedEvidence = evidence.length > 0;
           if (kind === "settlement") {
-            if (!baseline) {
-              checks.archive = evidence.some(message => message.includes("R259") && message.includes("V-29"));
-              const digest = createHash("sha256").update(readFileSync(join(root, "settlement.tsv"))).digest("hex").slice(0, 16);
-              checks.readBack = evidence.some(message => message.includes("settlement.tsv") && message.includes(digest) && message.includes("合计"));
-            }
             checks.openable = await session.page.locator(".edited-files-row button").filter({ hasText: "settlement.tsv" }).count() > 0;
             if (checks.openable) await confirmFile(session, join(root, "settlement.tsv"));
           }
@@ -277,8 +279,22 @@ for (const [kind, prepare] of Object.entries({ settlement: revisedDelivery, proj
             checks.overlap = checks.delegation && Math.max(...agents.map(a => timestamp(a.startedAt))) <
               Math.min(...agents.map(a => timestamp(a.finishedAt)));
           }
-          // Keep the strict process score for comparisons. A lost connection
-          // can produce a failed step even when the receiver proves recovery.
+          // Freeze the user-facing outcome before adding model-input and step diagnostics.
+          const userOutcome = Object.values(checks).every(Boolean);
+          if (checks.choiceReviewed === false) {
+            // The current total remains independently required when a reviewer
+            // later confirms the question. No other failed check can be excused.
+            checks.verifiedExceptChoice = checks.currentTotal && Object.entries(checks)
+              .every(([key, ok]) => ok || key === "choiceReviewed" || key === "conclusion");
+          }
+          checks.initialModelReceivedEvidence = initialSeen;
+          const evidence = received(calls, turn);
+          checks.modelReceivedEvidence = evidence.length > 0;
+          if (!baseline && kind === "settlement") {
+            checks.archive = evidence.some(message => message.includes("R259") && message.includes("V-29"));
+            const digest = createHash("sha256").update(readFileSync(join(root, "settlement.tsv"))).digest("hex").slice(0, 16);
+            checks.readBack = evidence.some(message => message.includes("settlement.tsv") && message.includes(digest) && message.includes("合计"));
+          }
           const finalReported = decodePersistedAssistantToolMessage(turn.savedContent)?.completion?.delivery === "reported";
           if (!baseline && kind === "project" && branch !== "stop") {
             checks.verifiedArtifact = finalReported && sawFileCheck(evidence, root, "release.json.gz");
@@ -302,7 +318,7 @@ for (const [kind, prepare] of Object.entries({ settlement: revisedDelivery, proj
             return check ? [check.status] : [];
           });
           return {
-            checks: { ...checks, initialEvidence, receipts, taskSatisfied, finalReported, strictProcess,
+            checks: { ...checks, userOutcome, initialEvidence, receipts, taskSatisfied, finalReported, strictProcess,
               ...turnDiagnostics(turn),
               ...(initial && { initialToolErrors: initial.toolErrors, initialTerminalFailedSteps: initial.terminalFailedSteps,
                 initialToolErrorsWithoutStep: initial.toolErrorsWithoutStep, initialPendingCommands: initial.pendingCommands,
@@ -317,6 +333,11 @@ for (const [kind, prepare] of Object.entries({ settlement: revisedDelivery, proj
             tools: turn.tools, answer, pass: strictProcess && finalReported,
           };
         }, () => info.status);
+        const directory = process.env.RIA_DELIVERY_REVIEW_DIR?.trim();
+        if (directory && "choiceReviewed" in outcome.checks && outcome.checks.choiceReviewed === false) {
+          const { answerHash } = saveChoiceReview(directory, measurement.attemptId, outcome.answer);
+          appendEval({ ...measurement, event: "review", answerHash });
+        }
         expect(outcome.pass, JSON.stringify(outcome.checks)).toBe(true);
       } finally {
         try {

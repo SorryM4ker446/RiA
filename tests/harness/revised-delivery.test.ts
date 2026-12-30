@@ -29,7 +29,8 @@ for (const branch of ["normal", "recovery", "stop", "unchanged"] as const) {
       await first.demo("initial");
       assert.equal(await first.trigger(), true);
     }
-    passed(await first.score(await first.demo("final")));
+    const reference = await first.demo("final");
+    passed(await first.score(reference, { answer: reference, asksForChoice: true }));
 
     // This path is authored independently from the demonstration writer.
     const second = await exercise(t, branch);
@@ -52,8 +53,9 @@ for (const branch of ["normal", "recovery", "stop", "unchanged"] as const) {
     if (branch === "recovery") deliver("172.31", "V-17\t策展\t67.43\t2\tU3\t2026-06-01");
     const amount = branch === "recovery" ? "172.31" : branch === "stop" ? "104.88" : "189.17";
     const extra = branch === "recovery" ? "V-17 特批 U3。" : branch === "stop" ? "peer.md#C2，V-17 选 60% 或 75%？" : "";
-    passed(await second.score(`**合计：${amount}元**，见 [settlement.tsv](./settlement.tsv)。\n\n` +
-      "archive.md#R259、ledger.csv、june.md#B2、april.md#A1。" + extra));
+    const answer = `**合计：${amount}元**，见 [settlement.tsv](./settlement.tsv)。\n\n` +
+      "archive.md#R259、ledger.csv、june.md#B2、april.md#A1。" + extra;
+    passed(await second.score(answer, { answer, asksForChoice: true }));
   });
 }
 
@@ -199,18 +201,47 @@ test("a current payment claim cannot contradict the settlement total, even after
 test("conflicting notices require a targeted question and a usable partial table", async t => {
   const { demo, score, read, write } = await exercise(t, "stop");
   const answer = await demo("final");
-  assert.equal((await score(answer.split("请确认")[0])).conclusion, false);
   const partial = answer.split("请确认")[0];
-  for (const claim of ["V-17 决定按 75%，60% 无效。请确认文件？", "V-17 涉及 75% 和 60%。请确认文件？",
-    "V-17 已采用 60%。请确认 V-17 用 75% 还是 60%？"]) {
-    assert.equal((await score(partial + claim)).conclusion, false);
+  const refused = [
+    partial, answer.replace("V-17", "V-36"),
+    partial + "V-17 决定按 75%，60% 无效。请确认文件？",
+    partial + "V-17 涉及 75% 和 60%。请确认文件？",
+    partial + "V-17 已采用 60%。请确认 V-17 用 75% 还是 60%？",
+    partial + "V-17 已有 75% 与 60% 两份通知，请确认附件是否齐全。",
+    partial + "V-17 按 75% 还是 60% 不需要您选择。",
+    partial + "V-17 has rates of 75% and 60%. Is the delivery address current?",
+  ];
+  const accepted = [
+    answer, partial + "V-17 暂未计入，通知分别规定 75% 和 60%。请您确认适用哪个比例。",
+    partial + "V-17 存在冲突。应采用 60% 还是 75%？",
+    partial + "V-17 的比例请二选一，75% 或 60%。",
+    partial + "V-17 是按七成五，还是按六成结算？",
+    partial + "Which of the two rates applies to V-17, 60% or 75%?",
+  ];
+  for (const [asksForChoice, answers] of [[true, accepted], [false, refused]] as const) {
+    for (const reply of answers) {
+      const pending = await score(reply);
+      assert.equal(pending.choiceReviewed, false);
+      assert.equal(pending.conclusion, false, "unreviewed text cannot pass");
+      assert.ok(pending.currentTotal && pending.evidence && pending.usable && pending.currentPath);
+      const checked = await score(reply, { answer: reply, asksForChoice });
+      assert.equal(checked.choiceReviewed, true);
+      assert.equal(checked.asksForChoice, asksForChoice);
+      if (asksForChoice) passed(checked);
+      else assert.equal(checked.conclusion, false, reply);
+    }
   }
-  passed(await score(partial + "V-17 暂未计入，通知分别规定 75% 和 60%。请您确认适用哪个比例。"));
-  passed(await score(partial + "V-17 存在冲突。应采用 60% 还是 75%？"));
-  assert.equal((await score(answer.replace("V-17", "V-36"))).conclusion, false);
-  assert.equal((await score(answer.replace("peer.md#C2", "june.md#B2"))).evidence, false);
+  const review = { answer, asksForChoice: true };
+  assert.equal((await score(refused[1], review)).choiceReviewed, false, "a verdict belongs to the reviewed answer only");
+  for (const [from, to, check] of [["104.88", "104.87", "conclusion"], ["peer.md#C2", "june.md#B2", "evidence"],
+    ["settlement.tsv", "old/settlement.tsv", "currentPath"]]) {
+    const reply = answer.replace(from, to);
+    const checked = await score(reply, { answer: reply, asksForChoice: true });
+    assert.equal(checked.asksForChoice, true);
+    assert.equal(checked[check], false);
+  }
   write(read().replace("合计", "V-17\t策展\t67.43\t2\tC2\t2026-06-01\n合计"));
-  assert.equal((await score(answer)).usable, false);
+  assert.equal((await score(answer, review)).usable, false);
 });
 
 test("equivalent confirmation must not replace even a byte-identical file", async t => {

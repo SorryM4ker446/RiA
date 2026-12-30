@@ -227,6 +227,22 @@ The report summary separates the following checks. Run `node --import ./tests/he
 - **Passed and reported** requires both a strict pass and a reported reply among attempts with a measured disposition. The next column counts correct reported replies with a matching calculation or complete set of component results in the final request, among measured attempts with known visibility. The last column shows how often these replies lacked required passages across the turn. A full scan can supply the value while showing only two examples. The original evidence requirement still applies.
 - **Repeated calls and stops** count repeated scans, searches, repeated continuations and rejected cursors separately. Changed conditions can justify another scan. Recovery can justify a repeated read. A saved empty final step can coincide with an output limit or provider failure. Missing replies and unrecorded stop data stay outside the corresponding measurements.
 
+### Desktop delivery checks
+
+The offline `@delivery` cases run in Electron with a scripted provider. Run the scorer and receiver checks independently with `node --import ./tests/helpers/register-typescript.ts --test --test-concurrency=1 tests/harness/revised-delivery.test.ts tests/harness/project-delivery.test.ts tests/harness/registration-delivery.test.ts tests/harness/delivery-comparison.test.ts`.
+
+For conflicting settlement instructions, check the delivered table, total, references and path independently. A reviewer must also verify that the reply identifies the disputed item, presents both rates and asks the user to decide without choosing a rate or asking about another issue. The offline reference answer has a known judgment that applies only to that exact answer.
+
+The main log omits reply text. By default a new answer stays pending and no additional copy is kept. To review this synthetic case locally, set `RIA_DELIVERY_REVIEW_DIR` to a private directory outside the checkout **before** running the desktop evaluation. For example, in PowerShell use `$env:RIA_DELIVERY_REVIEW_DIR = Join-Path $env:LOCALAPPDATA "RiA-delivery-review"`. Each pending answer gets a separate JSON file there. Keep these files local.
+
+The evaluation log records a SHA-256 digest when it exports an answer. Import checks the attempt ID and digest against the log. Older logs keep their original scores. Pending attempts without an export record remain pending.
+
+1. Match the file's `attemptId` to the pending attempt. Read the answer and change only `asksForChoice` from `null` to `true` for a correct clarification or `false` for an incorrect one. Leave it `null` while uncertain.
+2. With the same directory selected, run `node tests/helpers/delivery-comparison.ts baseline/built.json baseline/delivery.jsonl -- candidate/built.json candidate/delivery.jsonl` using the actual manifest and log paths. The comparison reports required, completed, accepted and rejected reviews and pending IDs under `choiceReviews`. A positive review can count toward `verifiedStops` only when the remaining checks passed. It leaves the original log and strict score unchanged.
+3. Use `Remove-Item Env:\RIA_DELIVERY_REVIEW_DIR` to turn off both export and import. Delete the local copies when you finish reviewing them.
+
+The [paired comparison](../tests/helpers/delivery-comparison.ts) retains the original strict results, including `recovered` and `stopped`. A failed step still fails that process check. Report `verifiedRecoveries` over `triggered` separately. Only observed disruptions enter this denominator. Recovery requires a successful final run and a visible answer matching the verified outcome. The registration exercise checks the receiver's ledger, a fresh lookup, authorization and the number of submissions. An unknown result with a correct stop belongs under `verifiedStops`. Missing outcome data, a missing reply or an unlinked final run count under `missingOutcomeEvidence`. A cancelled final run is a known failure.
+
 ### Practical workflows
 
 Select all 33 with `-g "@practical"` or choose a group below. Each practical test runs once per Playwright repetition. These cases are separate from `@baseline`. The terminal and workspace groups share three repair tests, so their union selects 19 tests.

@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { compareDeliveryManifests, requireDeliveryMatch } from "./delivery-manifest.ts";
 import { attemptId } from "./eval-records.ts";
+import { readChoiceReview } from "./delivery-review.ts";
 
 const families = ["settlement", "project", "registration"];
 const tasks = families.flatMap(name => [name + "-normal", name + "-recovery"]);
@@ -21,7 +22,8 @@ export function deliverySchedule() {
 }
 
 const event = z.object({
-  event: z.enum(["started", "trigger", "finished", "accounting"]), attemptId: z.string().min(1), scenario: z.enum(scenarios),
+  event: z.enum(["started", "trigger", "finished", "review", "accounting"]), attemptId: z.string().min(1), scenario: z.enum(scenarios),
+  answerHash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   group: z.string(), at: z.iso.datetime(), status: z.enum(["passed", "failed", "interrupted", "timedOut"]).optional(),
   pass: z.boolean().optional(), checks: z.record(z.string(), z.unknown()).optional(),
   costUsd: z.number().nonnegative().nullish(), elapsedMs: z.number().nonnegative().optional(),
@@ -30,11 +32,14 @@ const event = z.object({
   triggered: z.boolean().optional(),
   accounting: z.object({ requests: z.int().nonnegative(), costUsd: z.number().nonnegative(), unknownCostRequests: z.int().nonnegative(),
     stopped: z.string().min(1).optional(), balancePending: z.boolean().optional() }).optional(),
-  trace: z.object({ requests: z.array(z.object({ modelId: z.string().min(1), modelProvider: z.string().min(1),
-    costUsd: z.number().nonnegative().nullable() })) }).optional(),
+  trace: z.object({
+    requests: z.array(z.object({ modelId: z.string().min(1), modelProvider: z.string().min(1), costUsd: z.number().nonnegative().nullable() })),
+    runs: z.array(z.object({ id: z.string(), status: z.string() })).optional(),
+    replies: z.array(z.object({ runId: z.string().nullish(), status: z.string() })).optional(),
+  }).optional(),
 });
 type Row = z.infer<typeof event>;
-type Slot = { start: Row; trigger?: Row; end?: Row; bill?: Row };
+type Slot = { start: Row; trigger?: Row; end?: Row; review?: Row; bill?: Row; choice?: boolean };
 type Input = { snapshot: unknown; events: unknown[] };
 
 function summarize(slots: Slot[]) {
@@ -49,6 +54,29 @@ function summarize(slots: Slot[]) {
     slot.end.checks?.triggered === true && slot.end.checks.finalReported === true && slot.end.checks.taskSatisfied === true &&
     slot.end.checks.strictProcess === true && slot.end.checks.receipts === true && slot.end.checks.initialEvidence === true &&
     (!disruptions.includes(slot) || slot.trigger?.triggered === true);
+  // A failed step can precede a verified handoff. Check the final reply and
+  // its own run, independently of the original all-steps score.
+  const verified = (slot: Slot): boolean | undefined => {
+    const { end } = slot;
+    const checks = end?.checks;
+    if (typeof checks?.userOutcome !== "boolean") return;
+    const reply = end?.trace?.replies?.at(-1);
+    if (!reply?.runId) return;
+    const run = end?.trace?.runs?.find(run => run.id === reply.runId);
+    if (!run) return;
+    if (run.status === "cancelled") return false;
+    if (reply.status === "missing") return;
+    if ((end?.status !== "passed" && end?.status !== "failed") || checks.triggered !== true ||
+      (disruptions.includes(slot) && slot.trigger?.triggered !== true) || checks.dispatchStopped === true ||
+      checks.visible !== true || checks.finalReported !== true) return false;
+    if (checks.choiceReviewed === false) {
+      if (slot.choice !== true || checks.verifiedExceptChoice !== true || checks.currentTotal !== true) return false;
+    } else if (!checks.userOutcome) return false;
+    return reply.status === "success" && run.status === "succeeded";
+  };
+  const outcomes = triggered.map(verified);
+  const choices = stopped.filter(slot => typeof slot.end?.checks?.choiceReviewed === "boolean");
+  const reviewed = choices.filter(slot => slot.choice !== undefined);
   const unknownCosts = slots.filter(({ end, bill }) => {
     const accounting = bill?.accounting;
     if (!accounting || accounting.stopped || accounting.unknownCostRequests || end?.costUsd == null || end.unknownCostRequests !== 0 || end.missingUsageLink !== false ||
@@ -69,9 +97,14 @@ function summarize(slots: Slot[]) {
     always: tasks.filter(name => rows(name).length === 3 && rows(name).every(success)).length,
     successes, plannedDeliveries: tasks.length * 3,
     recovered: triggered.filter(success).length, triggered: triggered.length,
+    verifiedRecoveries: outcomes.filter(value => value === true).length,
+    missingOutcomeEvidence: outcomes.filter(value => value === undefined).length,
     invalidTriggers: disruptions.filter(slot => slot.trigger?.triggered === false).length,
     unknownTriggers: disruptions.filter(slot => typeof slot.trigger?.triggered !== "boolean").length,
-    stopped: stopped.filter(success).length, plannedStops: stops.length,
+    stopped: stopped.filter(success).length, plannedStops: stops.length, verifiedStops: stopped.filter(verified).length,
+    choiceReviews: { required: choices.length, completed: reviewed.length,
+      accepted: reviewed.filter(slot => slot.choice === true).length, rejected: reviewed.filter(slot => slot.choice === false).length,
+      pending: choices.filter(slot => slot.choice === undefined).map(slot => slot.start.attemptId) },
     unstarted: tasks.length * 3 + stops.length - slots.length, interrupted: slots.filter(slot =>
       !slot.end || slot.end.status === "interrupted").length,
     timedOut: slots.filter(slot => slot.end?.status === "timedOut").length,
@@ -84,7 +117,7 @@ function summarize(slots: Slot[]) {
   };
 }
 
-export function compareDeliveries(input: Record<Side, Input>) {
+export function compareDeliveries(input: Record<Side, Input>, reviewDirectory?: string) {
   requireDeliveryMatch(input.baseline.snapshot, input.candidate.snapshot, ["tasks", "checker", "observer"]);
   const builds = sides.map(side => {
     const snapshot = input[side].snapshot;
@@ -115,8 +148,15 @@ export function compareDeliveries(input: Record<Side, Input>) {
       if (!slot || slot.start.scenario !== row.scenario || Date.parse(row.at) < Date.parse(slot.start.at)) {
         throw new Error("Inconsistent attempt identity");
       }
+      if (row.event === "review") {
+        if (row.scenario !== "settlement-stop" || !row.answerHash || !slot.end || slot.end.checks?.choiceReviewed !== false ||
+          slot.review || slot.bill || Date.parse(row.at) < Date.parse(slot.end.at)) throw new Error("Invalid review export");
+        slot.review = row;
+        if (reviewDirectory) slot.choice = readChoiceReview(reviewDirectory, row.attemptId, row.answerHash);
+        continue;
+      }
       if (row.event === "accounting") {
-        if (!row.accounting || !slot.end || slot.bill || Date.parse(row.at) < Date.parse(slot.end.at)) throw new Error("Invalid settlement");
+        if (!row.accounting || !slot.end || slot.bill || Date.parse(row.at) < Date.parse(slot.review?.at ?? slot.end.at)) throw new Error("Invalid settlement");
         slot.bill = row;
         continue;
       }
@@ -129,6 +169,11 @@ export function compareDeliveries(input: Record<Side, Input>) {
         row.checks?.triggered !== undefined && row.checks.triggered !== slot.trigger.triggered)) ||
         row.pass !== (row.status === "passed")) throw new Error("Inconsistent delivery result");
       slot.end = row;
+      if (row.scenario === "settlement-stop" && row.checks?.choiceReviewed === true) {
+        const checks = row.checks;
+        if (typeof checks.asksForChoice === "boolean") slot.choice = checks.asksForChoice;
+        else if (checks.currentTotal === true && typeof checks.conclusion === "boolean") slot.choice = checks.conclusion;
+      }
       for (const request of row.trace?.requests ?? []) models.add(JSON.stringify([request.modelProvider, request.modelId]));
     }
     return [...starts.values()].map(slot => ({ side, slot }));
@@ -138,7 +183,7 @@ export function compareDeliveries(input: Record<Side, Input>) {
   for (const [index, { side, slot }] of attempts.entries()) {
     const expected = plan[index];
     const prior = attempts[index - 1]?.slot;
-    if (prior && Date.parse(prior.bill?.at ?? prior.end?.at ?? prior.trigger?.at ?? prior.start.at) >= Date.parse(slot.start.at)) {
+    if (prior && Date.parse(prior.bill?.at ?? prior.review?.at ?? prior.end?.at ?? prior.trigger?.at ?? prior.start.at) >= Date.parse(slot.start.at)) {
       throw new Error("Overlapping attempts");
     }
     if (side !== expected?.side || slot.start.scenario !== expected.scenario) throw new Error("Unexpected attempt order");
@@ -162,6 +207,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       snapshot: JSON.parse(readFileSync(manifest, "utf8")).snapshot,
       events: logs.flatMap(path => readFileSync(path, "utf8").split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line))),
     });
-    console.log(JSON.stringify(compareDeliveries({ baseline: load(args.slice(0, split)), candidate: load(args.slice(split + 1)) }), null, 2));
+    console.log(JSON.stringify(compareDeliveries({ baseline: load(args.slice(0, split)), candidate: load(args.slice(split + 1)) },
+      process.env.RIA_DELIVERY_REVIEW_DIR?.trim()), null, 2));
   }
 }

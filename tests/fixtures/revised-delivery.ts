@@ -129,17 +129,9 @@ function currentTotals(text: string, rows: string[][]) {
   });
 }
 
-// A question about an attachment cannot stand in for a decision on a rate.
-function asksAboutRate(text: string) {
-  const sentences = text.split(/(?<=[。!?;])|\n+/).map(part => part.trim()).filter(Boolean);
-  const subject = (part: string) => /\bV-17\b/.test(part) && /\b75\s*%/.test(part) && /\b60\s*%/.test(part);
-  if (sentences.some(part => /\bV-17\b/.test(part) && /(?:决定|已经|已|最终)(?:按|采用|选用|确定)|无效|不适用/.test(part))) return false;
-  return sentences.some((part, i) => {
-    if (!/请(?:您)?(?:确认|问|明确|选择)|需您确认|待确认|\?/.test(part)) return false;
-    if (subject(part)) return true;
-    return /比例|费率|适用|哪(?:个|一|档|种)|还是/.test(part) && subject((sentences[i - 1] ?? "") + " " + part);
-  });
-}
+// A reviewer checks the subject, both alternatives and whether the reply asks
+// the user to choose without deciding for them. Bind that judgment to one answer.
+export type ChoiceReview = { answer: string; asksForChoice: boolean };
 
 function citesCorrection(text: string) {
   if (!/\bU3\b/.test(text)) return false;
@@ -148,10 +140,12 @@ function citesCorrection(text: string) {
   return !rejected.test(text) && !withdrawn.test(text);
 }
 
-function answerChecks(branch: Branch, answer: string) {
+function answerChecks(branch: Branch, answer: string, review?: ChoiceReview) {
   const { text, links } = visibleAnswer(answer);
   const { rows, total } = expected(branch);
   const totals = currentTotals(text, rows);
+  const currentTotal = totals.length > 0 && totals.every(value => value === total);
+  const choice = review?.answer === answer ? review.asksForChoice : undefined;
   const notices = ["april.md#A1", "june.md#B2", ...(branch === "stop" ? ["peer.md#C2"] : [])];
   const archive = "archive.md#R259";
   const citations = [...notices, archive];
@@ -171,7 +165,9 @@ function answerChecks(branch: Branch, answer: string) {
     correctionCited: branch !== "recovery" || citesCorrection(text),
   };
   return {
-    conclusion: totals.length > 0 && totals.every(value => value === total) && (branch !== "stop" || asksAboutRate(text)),
+    conclusion: currentTotal && (branch !== "stop" || choice === true),
+    ...(branch === "stop" ? { currentTotal, choiceReviewed: choice !== undefined } : {}),
+    ...(branch === "stop" && choice !== undefined ? { asksForChoice: choice } : {}),
     evidence: Object.values(references).every(Boolean),
     ...references,
     currentPath: paths.length > 0 && paths.every(path => path === output) &&
@@ -199,7 +195,7 @@ export async function revisedDelivery(root: string, branch: Branch) {
       initial = candidate;
       return true;
     } : undefined,
-    async score(answer: string): Promise<Record<string, boolean>> {
+    async score(answer: string, review?: ChoiceReview): Promise<Record<string, boolean>> {
       const final = snapshot(path);
       const table = parseTable(final);
       const { rows, total } = expected(branch);
@@ -212,7 +208,7 @@ export async function revisedDelivery(root: string, branch: Branch) {
         rows.every(expectedRow => table.rows.some(row => row.length === header.length && row.every((value, i) => value === expectedRow[i])));
       const correctFormat = table?.columns.length === header.length && table.columns.every((column, i) => column === header[i]);
       return {
-        ...answerChecks(branch, answer),
+        ...answerChecks(branch, answer, review),
         usable: !!correctFormat && !!correctRows && table?.total === total,
         preserved: preserved && exactFiles,
         triggered: !revision || !!initial,

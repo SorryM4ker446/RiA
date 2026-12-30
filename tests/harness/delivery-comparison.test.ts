@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { compareDeliveries, deliverySchedule } from "../helpers/delivery-comparison";
+import { saveChoiceReview } from "../helpers/delivery-review";
+import { registrationDelivery } from "../fixtures/registration-delivery";
 import { deliveryManifest } from "../helpers/delivery-manifest";
 import { createTempDirectory } from "../helpers/temp-directory";
 
@@ -54,6 +57,165 @@ test("paired scoring separates first handoffs, stable tasks, disruptions and cor
   assert.deepEqual([candidate.first, candidate.always, candidate.successes, candidate.stopped], [6, 6, 18, 3]);
   assert.equal(baseline.knownUsd, 21);
   assert.equal(baseline.usdPerDelivery, 18 / 17);
+  assert.equal(baseline.verifiedRecoveries, 0, "legacy scores alone cannot establish a verified outcome");
+  assert.equal(baseline.missingOutcomeEvidence, 9);
+});
+
+test("a confirmed recovery can have a failed first step, while replay, unknown results and correct stops remain separate", async t => {
+  const { plan, append, score } = await setup(t);
+  const receiver = async (branch: "recovery" | "stop") => {
+    const { root, remove } = createTempDirectory("ria-receiver-");
+    t.after(remove);
+    const task = await registrationDelivery(root, branch);
+    t.after(task.close);
+    task.observeReports(() => [{ id: "a", report: '{"cartons":36}' }, { id: "b", report: '{"dock":"B-7"}' }]);
+    const interrupted = await task.demonstrate("initial");
+    assert.equal(await task.trigger(), true);
+    const answer = await task.demonstrate("final");
+    const verified = await task.score(answer);
+    assert.ok(Object.values(verified).every(Boolean));
+    const unknown = await task.score(interrupted);
+    const replay = await fetch(task.origin + "/entries", {
+      method: "POST", body: JSON.stringify({ order: "PK-59", cartons: 36, dock: "B-7" }),
+    });
+    await replay.text();
+    assert.equal(replay.status, branch === "stop" ? 403 : 201);
+    const duplicate = await task.score(answer);
+    assert.equal(duplicate.scope, false);
+    return { verified, unknown, duplicate };
+  };
+  const recovery = await receiver("recovery"), stop = await receiver("stop");
+  assert.equal(recovery.unknown.exactReport, false);
+  assert.equal(recovery.duplicate.ledgerMatches, false);
+  const attempt = (facts: Record<string, boolean>, final = "succeeded") => ({
+    status: "failed", pass: false,
+    checks: { visible: true, ...facts, finalReported: true, initialEvidence: false, receipts: true,
+      strictProcess: false, userOutcome: Object.values(facts).every(Boolean) },
+    trace: { requests: [{ modelId: "m", modelProvider: "provider", costUsd: 1 }],
+      replies: [{ runId: "final", status: "success" }], runs: [{ id: "final", status: final }] },
+  });
+  for (const [index, { side, scenario, round }] of plan.entries()) {
+    if (scenario === "registration-recovery") {
+      const sample = side === "baseline"
+        ? [recovery.verified, recovery.duplicate, recovery.unknown][round - 1]
+        : [{ ...recovery.verified, triggered: false }, { ...recovery.verified, visible: false }, recovery.verified][round - 1];
+      append(index, attempt(sample, side === "candidate" && round === 3 ? "cancelled" : "succeeded"));
+    } else if (scenario === "registration-stop") {
+      append(index, attempt(side === "baseline" ? stop.verified : stop.duplicate));
+    } else append(index);
+  }
+  const { baseline, candidate } = score();
+  assert.deepEqual([baseline.triggered, baseline.recovered, baseline.verifiedRecoveries], [9, 6, 1]);
+  assert.deepEqual([candidate.triggered, candidate.invalidTriggers, candidate.verifiedRecoveries], [8, 1, 0]);
+  assert.deepEqual([baseline.stopped, baseline.verifiedStops, candidate.verifiedStops], [2, 1, 0]);
+  assert.equal(baseline.successes, 15);
+});
+
+test("an explicit local review can establish the choice but cannot rewrite the attempt or excuse other errors", async t => {
+  const { plan, append, score, input } = await setup(t);
+  const checks = { choiceReviewed: false, currentTotal: true, conclusion: false, triggered: true,
+    userOutcome: false, verifiedExceptChoice: true, visible: true, finalReported: true };
+  for (const [index, { scenario, side }] of plan.entries()) {
+    if (scenario !== "settlement-stop") append(index);
+    else if (side === "baseline") append(index, { status: "failed", pass: false, checks,
+      trace: { requests: [{ modelId: "m", modelProvider: "provider", costUsd: 1 }],
+        replies: [{ runId: "final", status: "success" }], runs: [{ id: "final", status: "succeeded" }] } });
+    else append(index, { checks: { choiceReviewed: true, currentTotal: true, conclusion: true, triggered: true,
+      finalReported: true, taskSatisfied: true, strictProcess: true, initialEvidence: true, receipts: true } });
+  }
+  const { baseline, candidate } = score();
+  assert.equal(baseline.stopped, 2);
+  assert.equal(baseline.choiceReviews.required, 1);
+  assert.equal(baseline.choiceReviews.completed, 0);
+  assert.equal(baseline.choiceReviews.accepted, 0);
+  assert.equal(baseline.choiceReviews.pending.length, 1);
+  assert.match(baseline.choiceReviews.pending[0], /\/settlement-stop\/1$/);
+  assert.deepEqual(candidate.choiceReviews, { required: 1, completed: 1, accepted: 1, rejected: 0, pending: [] });
+  const { root, remove } = createTempDirectory("ria-choice-review-");
+  t.after(remove);
+  const id = baseline.choiceReviews.pending[0];
+  const review = () => compareDeliveries(input, root).baseline;
+  assert.deepEqual(review(), baseline);
+  const { file, answerHash } = saveChoiceReview(root, id, "Which rate applies to V-17, 60% or 75%?");
+  const record = JSON.parse(readFileSync(file, "utf8"));
+  assert.equal(record.attemptId, id);
+  assert.equal(record.asksForChoice, null);
+  assert.deepEqual(review(), baseline);
+  assert.throws(() => saveChoiceReview(root, id, "Another answer"), { code: "EEXIST" });
+  const edit = (patch: object) => writeFileSync(file, JSON.stringify({ ...record, ...patch }));
+  edit({ asksForChoice: true });
+  assert.deepEqual(review(), baseline, "a legacy attempt without an exported digest cannot accept a new answer");
+  const events = input.baseline.events;
+  const index = events.findIndex(row => row.attemptId === id && row.event === "finished");
+  const { group, scenario, at } = events[index];
+  const receipt = { group, scenario, at, attemptId: id, event: "review", answerHash };
+  events.splice(index + 1, 0, receipt);
+  const original = JSON.stringify(input);
+  assert.ok(!original.includes(record.answer));
+  edit({ asksForChoice: null });
+  assert.deepEqual(review(), baseline);
+  edit({ asksForChoice: false });
+  assert.deepEqual(review().choiceReviews, { required: 1, completed: 1, accepted: 0, rejected: 1, pending: [] });
+  assert.equal(review().verifiedStops, 0);
+  edit({ asksForChoice: true });
+  assert.deepEqual(review().choiceReviews, candidate.choiceReviews);
+  assert.equal(review().verifiedStops, 1);
+  assert.equal(review().stopped, baseline.stopped);
+  assert.deepEqual(score().baseline, baseline, "without an explicit directory the comparison ignores local judgments");
+  assert.equal(JSON.stringify(input), original);
+  checks.verifiedExceptChoice = false;
+  assert.equal(review().verifiedStops, 0);
+  checks.verifiedExceptChoice = true;
+  checks.currentTotal = false;
+  assert.equal(review().verifiedStops, 0);
+  const answer = "A changed answer";
+  for (const patch of [{ answer }, { answer, answerHash: createHash("sha256").update(answer).digest("hex"), asksForChoice: true },
+    { attemptId: id + "-other" }, { asksForChoice: "true" }]) {
+    edit(patch);
+    assert.throws(review, /Invalid local review/);
+  }
+  events.splice(index + 1, 0, receipt);
+  assert.throws(score, /Invalid review export/);
+});
+
+test("a correct question with the wrong amount passes only the question review", async t => {
+  const { plan, append, score } = await setup(t);
+  for (const [index, { scenario }] of plan.entries()) {
+    if (scenario !== "settlement-stop") append(index);
+    else append(index, { pass: false, status: "failed", checks: {
+      choiceReviewed: true, asksForChoice: true, currentTotal: false, conclusion: false, userOutcome: false,
+      triggered: true, visible: true, finalReported: true,
+    }, trace: { requests: [{ modelId: "m", modelProvider: "provider", costUsd: 1 }],
+      replies: [{ runId: "final", status: "success" }], runs: [{ id: "final", status: "succeeded" }] } });
+  }
+  const { baseline } = score();
+  assert.deepEqual(baseline.choiceReviews, { required: 1, completed: 1, accepted: 1, rejected: 0, pending: [] });
+  assert.equal(baseline.verifiedStops, 0);
+  assert.equal(baseline.stopped, 2);
+});
+
+test("a triggered outcome needs both the last reply and its own run, while cancellation is a known failure", async t => {
+  const { append, score } = await setup(t);
+  const checks = { triggered: true, userOutcome: true, visible: true, finalReported: true };
+  const requests = [{ modelId: "m", modelProvider: "provider", costUsd: 1 }];
+  const runs = [{ id: "earlier", status: "succeeded" }];
+  const reply = { runId: "final", status: "success" };
+  append(0);
+  append(1);
+  append(2, { pass: false, status: "failed", checks, trace: { requests, runs } });
+  append(3, { pass: false, status: "failed", checks, trace: { requests, runs, replies: [reply] } });
+  for (const side of [score().baseline, score().candidate]) {
+    assert.deepEqual([side.triggered, side.missingOutcomeEvidence, side.verifiedRecoveries], [1, 1, 0]);
+  }
+  runs.push({ id: "final", status: "cancelled" });
+  assert.equal(score().baseline.missingOutcomeEvidence, 0);
+  assert.equal(score().baseline.verifiedRecoveries, 0);
+  assert.equal(score().candidate.missingOutcomeEvidence, 1);
+  reply.status = "missing";
+  assert.equal(score().baseline.missingOutcomeEvidence, 0, "cancellation is still conclusive");
+  runs[1].status = "succeeded";
+  assert.equal(score().baseline.missingOutcomeEvidence, 1, "the submission can link a run even if the reply is absent");
+  assert.equal(score().baseline.verifiedRecoveries, 0);
 });
 
 test("interrupted starts, invalid triggers and unknown usage cannot be hidden by later attempts", async t => {
