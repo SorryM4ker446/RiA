@@ -63,7 +63,13 @@ Run the complete desktop development stack with:
 npm run desktop:dev
 ```
 
-The main process chooses an available loopback port, applies SQLite migrations, starts Next.js, waits for `/api/health`, sets a random HttpOnly desktop-session cookie, and then opens the window. Closing the application stops the child service. If the child service exits on its own, the exit code is written to the desktop log, the task reminder checks stop, and the window is replaced with the same page a failed launch shows. It is not restarted automatically, so a crash stays visible instead of being hidden behind a restart loop.
+The [main process](../electron/main.ts) resolves the data location, applies any workspace upgrade and SQLite migrations, then initializes [desktop chat storage](project-structure.md#two-stores-for-a-desktop-conversation). It chooses an available loopback port and starts Next.js. Once [`/api/health` reports success](../electron/next-server.ts), Electron sets a random HttpOnly desktop-session cookie and [opens the window](../electron/main-window.ts).
+
+Quitting the application stops the child service. Recovery depends on when the service fails.
+
+- **Initial launch.** If startup fails, the [main process](../electron/main.ts) shows a native error dialog and quits.
+- **Unexpected exit during use.** Electron logs the exit. The [service supervisor](../electron/local-service.ts) stops reminder and conversation checks and shows the service stopped page in the existing window. It does not automatically restart the crashed service.
+- **Resume from sleep.** If the service fails its health check and Electron still owns that same instance, [resume recovery](../electron/resume-recovery.ts) restarts it. See [offline use, proxies and resume](#offline-use-proxies-and-resume).
 
 The development terminal stays attached while Electron runs. Next.js startup and request output goes to `.desktop-data/dev/logs/desktop.log`, so a quiet terminal after TypeScript compilation does not by itself indicate a stall. The launcher must allow Electron's window to show on Windows; only background services and intentionally hidden smoke tests use hidden process startup.
 

@@ -6,9 +6,25 @@ RiA is a local-first Windows desktop agent for one person. Electron owns the nat
 
 A local session credential protects a single workspace. There are no user accounts or tenant boundaries. See [local access and security](api-security.md) and the [documentation index](README.md).
 
+### Desktop processes and data paths
+
+When you send a chat message, the renderer asks Electron to keep a pending copy and submits the message to the local service over HTTP. The two writes go to separate databases.
+
+```mermaid
+flowchart TD
+    ui["Chat renderer"] -->|Preload and IPC| main["Electron main process"]
+    ui -->|Local HTTP| service["Local Next.js service"]
+    main --> drafts[("chat-storage.db")]
+    service --> app[("app.db")]
+    service --> providers["Model providers"]
+    service --> tools["Tools and extensions"]
+```
+
+The [main process](../electron/main.ts) resolves the data location and runs migrations before starting the [local service](../electron/local-service.ts). The service runs the agent loop, calls [model providers](model-catalog.md#provider-integration) and dispatches [tools](tool-trigger-unified-pipeline.md). The renderer can reconnect to a live turn after a reload. Restarting the service ends in-memory execution.
+
 ## 2. Three runtimes
 
-The desktop app, browser development server and automated tests share application code.
+`APP_RUNTIME` identifies the environment hosting the application. The [agent Runtime](agent-architecture.md) drives model and tool execution inside the service. The desktop app, browser development server and automated tests share this code.
 
 | Runtime | `APP_RUNTIME` | Started by | Data location |
 | --- | --- | --- | --- |
@@ -38,7 +54,7 @@ src/features/       Client modules grouped by feature: assistants, chat, command
                     use-composer and use-message-actions; composer.tsx and message-renderer.tsx draw it
 src/lib/            Shared infrastructure
   activity/         Workspace events and local fact reviews
-  agent/            Execution records, delegated scope, tool scheduling and progress checks
+  agent/            Shared model and tool execution, step policy, run budgets and execution records
   agents/           Internal model jobs, task sub-agents, context handoff and report delivery
   ai/               AI SDK client and message encoding
   approvals/        Per-conversation action rules and model review
@@ -73,6 +89,7 @@ electron/           Desktop main process: window, service lifecycle, encrypted s
   runtime-state.ts  What the main process's parts share while it runs (the window, the service, the logger, the tray)
   local-service.ts  Launching, supervising and restarting the local Next.js service
   main-window.ts    The application window: where it opens, how it closes, what it reports
+  preload.ts        The desktop operations exposed to the renderer
   chat-storage.ts, chat-storage-worker.ts  Durable drafts, queues and pending submissions
   legacy-chat-storage.ts  Recovery from previous local storage origins
   desktop-handoff.ts  Coordination of desktop operations that require restart or exit
@@ -100,16 +117,25 @@ The [Prisma schema](../src/db/schema.prisma) describes the application database,
 | `media_assets`, `message_media`, `media_generation_inputs` | Private media metadata and references. Media bytes live on disk. |
 | `scheduled_jobs`, `scheduled_runs`, `app_notices`, `workspace_events`, `workspace_reviews` | Schedules, results, notifications and local activity evidence. |
 
-Desktop drafts, queued messages and unconfirmed submissions live in `config/chat-storage.db`, managed by the Electron main process. The renderer uses a browser storage adapter during web development. A data move carries the desktop database. A portable restore changes the workspace version, keeping old unsent work separate. See [data location](data-location.md) and [backup contents](workspace-backups.md).
+### Two stores for a desktop conversation
+
+| Question | Write path | What a successful write establishes |
+| --- | --- | --- |
+| Can the window recover unsent work? | [Renderer storage adapter](../src/features/chat/chat-storage.ts) → [preload bridge](../electron/preload.ts) → [IPC handlers](../electron/ipc-handlers.ts) → [desktop store](../electron/chat-storage.ts) | Electron keeps drafts, queued messages and pending submissions in `config/chat-storage.db` across window reloads and service port changes. |
+| Has the service saved the message? | [Chat client](../src/features/chat/api-client.ts) → [`POST /api/chat`](../src/app/api/chat/route.ts) → [chat persistence](../src/lib/chat/persistence.ts) → [message store](../src/lib/chat/store.ts) | The user message is in `app.db`. The assistant reply has a separate write and can still fail. |
+
+Browser development uses a browser storage adapter for unsent work. On desktop, a [data move](data-location.md) carries both databases. A [portable restore](workspace-backups.md) changes the workspace version and keeps older unsent work in the desktop store for separate review.
 
 ## 5. From a submission to a saved reply
 
-1. The renderer tracks each conversation independently in [conversation-session.ts](../src/features/chat/conversation-session.ts). It keeps the pending submission until a write receipt or saved-history check resolves it. Reconnecting to a stream and confirming a write are separate operations.
-2. [Proxy](../src/proxy.ts) checks local API requests and blocks the retired public video path. `POST /api/chat` bypasses the proxy body clone. The protected handler checks request security and workspace ownership before parsing. [API security](api-security.md) lists byte limits and exceptions.
-3. [Live turns](../src/lib/chat/live-turns.ts) owns the active turn for a conversation. It handles attachment, steering and targeted cancellation. Closing a reader can leave the service working. A service restart ends in-memory execution.
-4. The model request fits instructions, history, available tools and output space to the selected model. See [context management](context-management.md), [tool execution](tool-trigger-unified-pipeline.md) and [sub-agent handoffs](subagents.md#choosing-context).
-5. [Chat persistence](../src/lib/chat/store.ts) protects changes to saved history and approval decisions. Successful report delivery is recorded with the message that carries it. The service uses a single Prisma connection for the application database. Long-running model and tool work happens outside the final database transaction.
-6. The renderer reconciles saved messages with the stream and conversation events. A failure after streaming starts can arrive in the stream. Check [local API contracts](local-api.md#running-turns-and-conversation-events) and [restart recovery](execution-history.md#resuming-after-a-restart) before repeating a write.
+1. **Keep a pending copy.** Each [conversation session](../src/features/chat/conversation-session.ts) records a new submission with its client message ID before sending it.
+2. **Validate the request.** [Proxy](../src/proxy.ts) checks local API requests and blocks the retired public video path. `POST /api/chat` bypasses the proxy body clone. The [route](../src/app/api/chat/route.ts) checks request security and workspace ownership before parsing. [API security](api-security.md) lists byte limits and exceptions.
+3. **Check for a saved submission.** The route can replay a receipt for a matching saved submission. For new work, the [live turn registry](../src/lib/chat/live-turns.ts) manages one active turn per conversation, including stream attachment, steering and targeted cancellation.
+4. **Run the agent.** [Turn preparation](../src/lib/chat/turn.ts) and the [streaming loop](../src/lib/chat/stream.ts) fit instructions, history, available tools and output space to the selected model. [Agent architecture](agent-architecture.md) shows how scheduled prompts and delegated tasks reuse the execution logic. See also [context management](context-management.md) and [sub-agent handoffs](subagents.md#choosing-context).
+5. **Save the reply.** The service uses one Prisma connection to the application database. Model and tool work happens outside the final transaction. The [message store](../src/lib/chat/store.ts) protects history and approval decisions and records successful report delivery with the message that carries it.
+6. **Reconcile the result.** The renderer combines streamed output, conversation events and saved history. A failure can arrive after streaming begins. [Reconnect to a live turn](local-api.md#reconnect-steer-or-stop) or [check restart recovery](execution-history.md#resuming-after-a-restart) before repeating an action.
+
+**If the connection drops after Send**, check which write succeeded. A `data-submission-saved` event confirms the user message and lets the renderer release the pending copy. If the event was lost, the [submission lookup](local-api.md#running-turns-and-conversation-events) uses the conversation and client message IDs. If the lookup also fails, the session keeps the copy for a later history check without automatically resending it. The reply can still be in progress.
 
 ## 6. Upgrades and data safety
 
@@ -123,7 +149,7 @@ Older account-based databases need an inventory, a verified snapshot and an owne
 | Shared interface | `tests/e2e/` with [Chromium configuration](../playwright.config.ts) | Shared browser workflows against a local service |
 | Desktop modules | `tests/desktop/` | Electron lifecycle, storage, migrations, packaging and installer logic |
 | Electron window | [Desktop configuration](../playwright.desktop.config.ts) and [smoke runner](../electron/smoke-run.ts) | Isolated real-window scenarios, performance measurements and smoke checks with their own entry points |
-| Harness | `tests/harness/` | Test tooling, isolation and failure diagnostics |
+| Test harness | `tests/harness/` | Test tooling, isolation and failure diagnostics. [Agent step policy tests](../tests/server/step-harness.test.ts) run in the server suite. |
 
 [Local testing](testing.md) explains prerequisites and opt-in evaluations. [CI validation](ci-validation.md) lists the checks selected by each workflow.
 

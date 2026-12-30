@@ -162,13 +162,18 @@ For an older account-based database, start with the read-only `npm run workspace
 
 ### Project layout
 
+The [architecture guide](docs/README.md#architecture) traces a message from the desktop window to storage. [Agent architecture](docs/agent-architecture.md) shows how chat, scheduled prompts and delegated work share execution logic.
+
 | Path | Responsibility |
 | --- | --- |
 | `electron/` | Main process, preload bridge, settings, migrations and desktop security |
 | `src/app/` | Pages and local API route handlers |
 | `src/features/` | Interface grouped by feature |
 | `src/lib/chat/` | Requests, context, compaction, streaming and persistence |
-| `src/lib/agent/`, `src/lib/agents/` | Execution records, tool scheduling, internal model jobs and delegation |
+| `src/lib/agent/` | Shared step policy, execution checks, tool scheduling and run records |
+| `src/lib/agents/` | Internal model jobs, delegation, child context and reports |
+| `src/lib/ai/`, `src/lib/models/` | AI SDK client, provider adapters, model selection and usage |
+| `src/lib/scheduler/` | Scheduled jobs, prompt runs, backups and reminders |
 | `src/lib/documents/` | Extraction, chunking, indexing and hybrid retrieval |
 | `src/lib/knowledge/` | Knowledge entries and their search |
 | `src/lib/memory/` | Long-term memory (MEMORY.md) and its topics |

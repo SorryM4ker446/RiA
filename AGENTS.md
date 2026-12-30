@@ -45,6 +45,7 @@ Use engineering judgment to adapt design and validation to the requirements, evi
 Reuse established mechanisms when their contracts fit. Judge simplicity by the state, coupling, special cases, and long-term maintenance burden each option leaves in the system. A broader change can be simpler when it removes workarounds or addresses the cause directly. When options are otherwise comparable, prefer the narrower change.
 
 - Keep one authoritative source for each fact. Avoid unnecessary duplicated state, hidden synchronization, and fragile execution-order dependencies.
+- Before writing custom code to address an apparent limitation of a dependency, check whether the current version or a newer release meets the requirement. Weigh the benefits of upgrading, compatibility risks, and migration effort alongside the long-term cost of maintaining custom code.
 - Avoid abstractions that anticipate hypothetical requirements or exist solely to compensate for a workaround. Revisit the underlying design when successive fixes require extra synchronization, fallbacks, or layers.
 - Use concrete cases to identify the underlying rule. Apply it consistently across all supported inputs, states, and call paths that share the contract. Distinguish cases only where the required behavior differs.
 - Keep core correctness independent of optional optimizations, cache persistence, arbitrary timing, and accidental environment behavior. Treat user choices and host defaults as explicit inputs when the contract calls for them. Never assume the developer's local configuration applies elsewhere.
@@ -56,7 +57,7 @@ Reuse established mechanisms when their contracts fit. Judge simplicity by the s
 
 - Let the model interpret intent, weigh evidence, and choose an approach when decisions depend on context. Provide the capabilities, context, execution environment, and feedback needed to make those decisions reliably.
 - Prefer reusable capabilities. Before adding a mechanism, identify the gap in capability, evidence, feedback, or enforcement. Consider whether improving an existing mechanism would close that gap more simply.
-- Avoid hardcoding assumptions about user intent or task strategy in code or prompts. Use specialized implementations when they materially improve correctness, reliability, efficiency, or safety.
+- Use individual cases to improve the model's ability to solve a class of problems. Avoid hardcoding case-specific solutions or assumptions about user intent, task strategy, or completion in code or prompts. Use specialized implementations when material gains in correctness, reliability, efficiency, or safety justify any loss of generality.
 - When diagnosing agent failures, check which instructions, context, evidence, and feedback the model actually received. Consider model capability, tool interfaces, and execution behavior. Fix the problem at the layer responsible for it.
 - Use prompts to guide judgment. Do not rely on prompt changes to compensate for missing capabilities, incomplete evidence, or unreliable execution.
 - Enforce permissions, safety boundaries, and other mandatory constraints in code independently of model judgment.

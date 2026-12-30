@@ -162,13 +162,18 @@ npm run test:desktop:window:e2e
 
 ### 项目结构
 
+从[架构导航](docs/README.md#architecture)可以追踪一条消息如何从桌面窗口写入数据库。[Agent 架构](docs/agent-architecture.md)说明普通聊天、定时执行的提示词和子代理任务共用哪些执行逻辑。
+
 | 路径 | 职责 |
 | --- | --- |
 | `electron/` | 主进程、预加载桥接、设置、迁移和桌面安全 |
 | `src/app/` | 页面和本地接口路由 |
 | `src/features/` | 按功能划分的界面 |
 | `src/lib/chat/` | 请求、上下文、压缩、流式输出和持久化 |
-| `src/lib/agent/`、`src/lib/agents/` | 执行记录、工具调度、内部模型任务与子代理委派 |
+| `src/lib/agent/` | 共享的步骤策略、执行检查、工具调度与运行记录 |
+| `src/lib/agents/` | 内部模型任务、子代理委派、上下文交接与报告 |
+| `src/lib/ai/`、`src/lib/models/` | AI SDK 客户端、服务商适配、模型选择与用量统计 |
+| `src/lib/scheduler/` | 定时调度、提示词任务执行、备份与提醒 |
 | `src/lib/documents/` | 文档提取、分块、索引和混合检索 |
 | `src/lib/knowledge/` | 知识条目及其检索 |
 | `src/lib/memory/` | 长期记忆（MEMORY.md）及其主题 |

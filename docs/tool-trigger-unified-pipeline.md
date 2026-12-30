@@ -28,7 +28,7 @@ RiA separates three decisions. Which tools are configured for this conversation?
 | Check execution scope, cancellation and budget | [run-permission.ts](../src/lib/agent/run-permission.ts), [model-runtime.ts](../src/lib/agent/model-runtime.ts) and [tool-runtime.ts](../src/lib/agent/tool-runtime.ts) |
 | Reserve and settle steps, read past executions | [runs.ts](../src/lib/agent/runs.ts) and [run-history.ts](../src/lib/agent/run-history.ts) |
 
-The chat and sub-agent entry points assemble the same step policy and execution checks. The policy receives the available tools, history, model capabilities and access to resources such as images. It can propose a smaller input or request a final answer. The runtime decides whether that request may start and owns the reservation until settlement. A successful execution can still leave the user's goal unverified.
+The [chat and delegated loops](agent-architecture.md#entry-points) use the same step policy and execution checks. Scheduled prompts enter through chat. The policy receives the available tools, history, model capabilities and access to resources such as images. It can propose a smaller input or request a final answer. The Runtime decides whether work may start and owns each tool reservation until settlement. A successful execution can still leave the [user's goal unverified](agent-architecture.md#interpreting-a-result).
 
 ## From the catalog to a result
 

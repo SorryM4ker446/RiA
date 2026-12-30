@@ -25,11 +25,22 @@ These guides follow the current source tree. RiA runs as a Windows desktop appli
 - [Workspace upgrades](workspace-upgrade.md) covers older databases, ownership choices and recovery.
 - [Local access and security](api-security.md) documents the session boundary, request limits and error responses.
 
+## Architecture
+
+Start with the [desktop process diagram](project-structure.md#desktop-processes-and-data-paths) and [source tree](project-structure.md#3-what-lives-where). Then follow the behavior you plan to change.
+
+| Question | Reading path |
+| --- | --- |
+| What survives a reload or a lost connection? | [Drafts and saved messages](project-structure.md#two-stores-for-a-desktop-conversation) → [submission and reply](project-structure.md#5-from-a-submission-to-a-saved-reply) → [restart recovery](execution-history.md#resuming-after-a-restart) |
+| Which callers share the agent loop? | [Chat, scheduled prompts and sub-agents](agent-architecture.md#entry-points) → [Runtime and Harness responsibilities](agent-architecture.md#what-the-loops-share) |
+| Why did a tool run, wait or stop? | [Tool discovery and dispatch](tool-trigger-unified-pipeline.md) → [approval and resumption](agent-architecture.md#following-a-reply-through-approval) → [execution and delivery](agent-architecture.md#interpreting-a-result) |
+| Where does a provider change take effect? | [Provider integration](model-catalog.md#provider-integration) → [request budgets](context-management.md#request-budgets) → [fallback and usage](model-usage.md#optional-fallback) |
+
 ## Develop and verify
 
 | Task | Guide |
 | --- | --- |
-| Run the desktop app and locate the code | [Project structure](project-structure.md) and [desktop development](desktop.md) |
+| Run the desktop app | [Desktop development](desktop.md) |
 | Integrate with the local service | [Local API](local-api.md) including submission receipts, stream reconnection, steering and workspace replacement |
 | Add or change a tool | [Tool execution pipeline](tool-trigger-unified-pipeline.md) and [tool capabilities and checks](tool-readiness.md) |
 | Maintain provider metadata | [Model catalog](model-catalog.md) |
