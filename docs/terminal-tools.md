@@ -455,7 +455,14 @@ Windows stops the remaining processes in that job, including ordinary workers
 whose launchers have already exited.
 
 For Microsoft Store PowerShell, RiA starts a supervisor and a worker using
-the same selected executable. The supervisor creates the worker in the job
+the same selected executable. Both discovery and approved commands load the
+precompiled supervisor from the service installation by absolute path.
+The assembly and its SHA-256 digest ship in one resource. RiA checks the
+digest for corruption and verifies the protocol version before the worker
+can read a script. A missing or invalid supervisor fails that launch. RiA never
+looks for a replacement in the workspace or on `PATH`.
+
+The supervisor creates the worker in the job
 with the Windows desktop app policy that keeps child processes in the package
 environment. Only the worker reads and runs the approved script. If Windows
 cannot apply the required startup attributes, the script does not run.

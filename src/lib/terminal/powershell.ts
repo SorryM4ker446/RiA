@@ -2,7 +2,6 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import type { Duplex } from "node:stream";
 import type { TerminalShell } from "./shell";
-import { storeSupervisor } from "./store-powershell";
 
 function storePowerShell(file: string) {
   return /[\\/]WindowsApps[\\/]Microsoft\.PowerShell_[^\\/]+$/i.test(path.win32.dirname(file));
@@ -53,46 +52,8 @@ const attachShell = `
   }
 `;
 
-// A job owns the shell and ordinary descendant processes. Closing its last
-// handle (including shell termination) kills the remaining members. This is
-// process lifetime management, not a filesystem or network sandbox.
-const storeJob = `
-using System;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-public static class RiATerminalJob {
-  [StructLayout(LayoutKind.Sequential)] struct Basic {
-    public long ProcessTime, JobTime; public uint Flags;
-    public UIntPtr Minimum, Maximum; public uint ActiveProcesses;
-    public UIntPtr Affinity; public uint Priority, Scheduling;
-  }
-  [StructLayout(LayoutKind.Sequential)] struct Counters {
-    public ulong ReadOperations, WriteOperations, OtherOperations, ReadBytes, WriteBytes, OtherBytes;
-  }
-  [StructLayout(LayoutKind.Sequential)] struct Limits {
-    public Basic Basic; public Counters IO;
-    public UIntPtr ProcessMemory, JobMemory, PeakProcessMemory, PeakJobMemory;
-  }
-  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr CreateJobObject(IntPtr security, string name);
-  [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job, int kind, IntPtr data, uint length);
-  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
-  [DllImport("kernel32.dll", SetLastError=true)] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
-  static IntPtr CreateJob() {
-    IntPtr job = CreateJobObject(IntPtr.Zero, null);
-    if (job == IntPtr.Zero) throw new Win32Exception();
-    var limits = new Limits(); limits.Basic.Flags = 0x2000;
-    int length = Marshal.SizeOf(typeof(Limits)); IntPtr data = Marshal.AllocHGlobal(length);
-    try {
-      Marshal.StructureToPtr(limits, data, false);
-      if (!SetInformationJobObject(job, 9, data, (uint)length)) {
-        int error = Marshal.GetLastWin32Error(); CloseHandle(job); throw new Win32Exception(error);
-      }
-      return job;
-    } finally { Marshal.FreeHGlobal(data); }
-  }
-  ${storeSupervisor}
-}
-`;
+// Resolve against the service installation, never the approved command's cwd.
+const supervisor = path.join(/* turbopackIgnore: true */ process.cwd(), "dist", "terminal", "RiA.Terminal.json");
 
 export function encodedPowerShellCommand(scriptBytes?: number | "probe", expected?: { version: string; edition: "Desktop" | "Core"; home: string }, store = false) {
   // Keep the installation path out of PowerShell syntax. Check the running
@@ -164,13 +125,25 @@ try {
   const source = store ? `${startup}
 try {
   ${encoding}
-  Add-Type -TypeDefinition @'
-${storeJob}
-'@
+  $file = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(supervisor).toString("base64")}'))
+  try {
+    $reader = [IO.StreamReader]::new([IO.File]::Open($file, 'Open', 'Read', 'Read, Delete'))
+    try { $json = $reader.ReadToEnd() } finally { $reader.Dispose() }
+    $resource = [System.Text.Json.JsonSerializer]::Deserialize($json, [Collections.Generic.Dictionary[string,string]])
+    $bytes = [Convert]::FromBase64String($resource['assembly'])
+  } catch {
+    throw ('Cannot read terminal supervisor ({0}).' -f $_.Exception.GetBaseException().GetType().Name)
+  }
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try { $digest = [Convert]::ToBase64String($sha.ComputeHash($bytes)) } finally { $sha.Dispose() }
+  if ($digest -cne $resource['sha256']) { throw 'Terminal supervisor integrity check failed.' }
+  $assembly = [Reflection.Assembly]::Load($bytes)
+  if ($assembly.GetName().Version.Major -ne 1) { throw 'Incompatible terminal supervisor.' }
+  $job = $assembly.GetType('RiATerminalJob', $true)
   $worker = @'
 ${worker}
 '@
-  exit [RiATerminalJob]::Run($worker)
+  exit $job::Run($worker)
 } catch {
   $cause = $_.Exception.GetBaseException()
   [Console]::Error.WriteLine(('[{0} / {1} / {2}]' -f $riaLabel, $riaStage, $cause.GetType().Name))

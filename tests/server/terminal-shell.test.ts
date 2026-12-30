@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
+import { createTempDirectory } from "../helpers/temp-directory";
 import { encodedPowerShellCommand } from "@/lib/terminal/powershell";
 import {
   powerShellCandidates, probeTerminalShell, resolveTerminalShell, selectTerminalShell, shellDescription,
@@ -114,6 +117,54 @@ test("the selected installation passes the real startup check and its identity s
     const legacy = await selectTerminalShell([], new AbortController().signal);
     assert.equal(legacy?.edition, "Desktop");
     assert.match(legacy!.label, /^Windows PowerShell 5\.1\./);
+  });
+
+test("the Store supervisor rejects missing, damaged and incompatible resources before the handshake",
+  { skip: process.platform !== "win32" }, async t => {
+    // The loader runs before package policy applies, so ordinary PowerShell 7 can exercise it too.
+    const shell = await resolveTerminalShell();
+    if (shell.edition !== "Core") return t.skip("Requires PowerShell 7");
+    const { root, remove } = createTempDirectory("ria-supervisor-");
+    t.after(remove);
+    const service = path.join(root, "RiA's 服务");
+    const cwd = path.join(root, "workspace");
+    const resource = "dist/terminal/RiA.Terminal.json";
+    const file = path.join(service, resource);
+    mkdirSync(path.dirname(file), { recursive: true });
+    mkdirSync(path.join(cwd, path.dirname(resource)), { recursive: true });
+    copyFileSync(resource, path.join(cwd, resource));
+    copyFileSync(resource, path.join(cwd, path.basename(resource)));
+    // Encode in an isolated service root. Leave the running service and real build output alone.
+    const encoded = execFileSync(process.execPath, [
+      "--import", new URL("../helpers/register-typescript.ts", import.meta.url).href,
+      "--input-type=module", "-e", `import { encodedPowerShellCommand } from "@/lib/terminal/powershell";
+        process.stdout.write(encodedPowerShellCommand(undefined, undefined, true))`,
+    ], { cwd: service, windowsHide: true, encoding: "utf8" });
+    const reject = (reason: RegExp) => {
+      const result = spawnSync(shell.path, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
+        cwd, env: { NODE_ENV: "test", SystemRoot: process.env.SystemRoot, PATH: cwd + ";" + path.dirname(systemShell) },
+        input: "Set-Content ./unexpected.txt executed",
+        stdio: ["pipe", "pipe", "pipe", "pipe"], encoding: "utf8", windowsHide: true, timeout: 5000,
+      });
+      assert.equal(result.status, 1, result.error?.message ?? result.stderr);
+      assert.match(result.stderr, /\/ startup \//);
+      assert.match(result.stderr, reason);
+      assert.ok(!result.stderr.includes(service));
+      assert.equal(result.output[3], "", "the supervisor must not signal readiness");
+      assert.equal(existsSync(path.join(cwd, "unexpected.txt")), false);
+    };
+    reject(/FileNotFoundException/);
+    writeFileSync(file, "{");
+    reject(/Cannot read terminal supervisor/);
+    const bundle = JSON.parse(readFileSync(resource, "utf8"));
+    bundle.sha256 += "\n";
+    writeFileSync(file, JSON.stringify(bundle));
+    reject(/integrity check failed/);
+    const incompatible = readFileSync(path.join(shell.home, "pwsh.dll"));
+    writeFileSync(file, JSON.stringify({
+      assembly: incompatible.toString("base64"), sha256: createHash("sha256").update(incompatible).digest("base64"),
+    }));
+    reject(/Incompatible terminal supervisor/);
   });
 
 test("Windows PowerShell can verify its host and run a command without starting a C# compiler",
