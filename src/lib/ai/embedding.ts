@@ -54,6 +54,13 @@ function isEmbeddingAvailable(): boolean {
 
 const SMOKE_EMBEDDING_PROVIDER = "openrouter";
 
+export type QueryEmbeddingTarget = { model: ModelRef; hasVectors: () => Promise<boolean> };
+
+export async function embeddingModelSelected(model: ModelRef) {
+  const current = (await getModelPreferences()).embedding;
+  return !!current && modelRefKey(current) === modelRefKey(model);
+}
+
 /**
  * Generates embeddings for a list of texts. Returns null entries when the
  * embedding backend is unavailable or a call fails, so callers can fall back
@@ -93,9 +100,21 @@ export async function embedTextsWithModel(values: string[], signal?: AbortSignal
   }
 }
 
-export async function embedTextWithModel(value: string, signal?: AbortSignal, beforeSubmit?: () => Promise<void>): Promise<{ embedding: number[] | null; modelRef: ModelRef | null }> {
-  const result = await embedTextsWithModel([value], signal, undefined, beforeSubmit);
-  return { embedding: result.embeddings[0] ?? null, modelRef: result.modelRef };
+export async function embedTextWithModel(value: string, signal?: AbortSignal, beforeSubmit?: () => Promise<void>, target?: QueryEmbeddingTarget): Promise<{ embedding: number[] | null; modelRef: ModelRef | null }> {
+  // A queued search can lose its last comparable vector or selected model
+  // while waiting for a slot or permission. Keep a real refusal distinct.
+  const obsolete = new DOMException("Query embedding is no longer needed", "AbortError");
+  const submit = target ? async () => {
+    await beforeSubmit?.();
+    if (signal?.aborted || !await target.hasVectors() || !await embeddingModelSelected(target.model)) throw obsolete;
+  } : beforeSubmit;
+  try {
+    const result = await embedTextsWithModel([value], signal, target?.model, submit);
+    return { embedding: result.embeddings[0] ?? null, modelRef: result.modelRef };
+  } catch (error) {
+    if (error !== obsolete) throw error;
+    return { embedding: null, modelRef: null };
+  }
 }
 
 export function cosineSimilarity(
@@ -123,16 +142,4 @@ export function cosineSimilarity(
 
   if (normA === 0 || normB === 0) return 0;
   return dot / (Math.sqrt(normA) * Math.sqrt(normB));
-}
-
-/**
- * Coerces a Prisma `Json` column value into a numeric vector, or null when it
- * is not a valid embedding.
- */
-export function toEmbeddingVector(value: unknown): number[] | null {
-  if (!Array.isArray(value)) return null;
-
-  const vector = value.filter((item): item is number => typeof item === "number" && Number.isFinite(item));
-  if (vector.length === 0) return null;
-  return vector;
 }

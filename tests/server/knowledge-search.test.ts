@@ -12,11 +12,14 @@ process.env.OPENROUTER_API_KEY = "offline-fixture-placeholder";
 process.env.APP_RUNTIME = "test";
 const { db } = await import("@/db");
 const { defaultModelPreferences, } = await import("@/lib/models/preferences-schema");
+const { getModelPreferences, saveModelPreferences } = await import("@/lib/models/preferences");
 const { indexDocument } = await import("@/lib/documents/store");
 const { indexDocumentEmbeddings, semanticCoverage } = await import("@/lib/documents/semantic");
+const { clearDocumentVectorIndex, documentVectorIndexBytes } = await import("@/lib/documents/vector-index");
+const { retrieveDocuments } = await import("@/lib/documents/retrieval");
 const { documentIndexingSettled, documentIndexingStatus, resumeDocumentIndexing, scheduleDocumentIndexing } = await import("@/lib/documents/auto-index");
 const { searchKnowledge } = await import("@/tools/definitions/search-knowledge");
-const { saveKnowledgeEntry } = await import("@/lib/knowledge/entries");
+const { getRelevantEntries, saveKnowledgeEntry } = await import("@/lib/knowledge/entries");
 const { reindexStaleEmbeddings, staleEmbeddingSummary } = await import("@/lib/knowledge/entry-reindex");
 const { DOCUMENT_INDEX_VERSION } = await import("@/lib/documents/chunks");
 const documentsRoute = await import("@/app/api/documents/route");
@@ -76,6 +79,198 @@ test("one search makes one embedding request, and a document's text goes to the 
   assert.match(document.reference!.snippet, /二个月/);
   assert.equal(JSON.stringify(document).split("二个月").length - 1, 1);
   assert.ok(document.url);
+});
+
+test("empty, unconfirmed, unusable and differently indexed entries never require a query embedding", async () => {
+  await selectEmbeddingModel();
+  const query = "ferry";
+  const input = { query, topK: 8 };
+  const same = { embeddingModelId: modelRef.modelId, embeddingModelProvider: modelRef.providerId };
+  const beforeSubmit = async () => assert.fail("No query should leave this workspace");
+  assert.deepEqual((await searchKnowledge(input, { beforeSubmit })).results, []);
+  assert.deepEqual(await getRelevantEntries({ query }), []);
+  await db.memory.createMany({ data: [
+    { key: "local", value: query },
+    { key: "unconfirmed", value: query, ...same, embedding: [1, 0, 0], confirmed: false },
+    { key: "missing", value: "none", ...same },
+    { key: "empty", value: "none", ...same, embedding: [] },
+    { key: "zero", value: "none", ...same, embedding: [0, 0, 0] },
+    { key: "other", value: "none", ...same, embedding: [1, 0, 0], embeddingModelId: "old" },
+    { key: "foreign", value: "none", ...same, embedding: [1, 0, 0], embeddingModelProvider: "another" },
+  ] });
+  assert.deepEqual((await searchKnowledge(input, { beforeSubmit })).results.map(row => row.title), ["local"]);
+  assert.deepEqual((await getRelevantEntries({ query })).map(row => row.key), ["local"]);
+  await db.memory.create({ data: { key: "tool:ticket", value: "departure", ...same, embedding: [1, 0, 0] } });
+  assert.deepEqual((await searchKnowledge(input, { beforeSubmit })).results.map(row => row.title), ["local"]);
+  assert.deepEqual((await searchKnowledge(input, { beforeSubmit, collections: ["routes"] })).results, []);
+  assert.deepEqual(providerState.embeddingCalls, []);
+  assert.ok((await getRelevantEntries({ query })).some(row => row.key === "tool:ticket"));
+  assert.deepEqual(providerState.embeddingCalls, [[query]]);
+});
+
+test("a query never pays for stale or malformed document vectors", async () => {
+  await selectEmbeddingModel();
+  const { document } = await add("guide.txt", "Ferry timetable");
+  await indexDocumentEmbeddings(document.id, document.contentHash, modelRef);
+  const chunk = await db.documentChunk.findFirstOrThrow({ where: { documentId: document.id } });
+  providerState.embeddingCalls.length = 0;
+  for (const damage of [{ embeddingContextHash: "stale" }, { embeddingContextHash: chunk.embeddingContextHash, vector: new Uint8Array([0]) }]) {
+    await db.documentChunk.update({ where: { id: chunk.id }, data: damage });
+    const result = await searchKnowledge({ query: "ferry", topK: 4 });
+    assert.equal(result.results[0]?.reference?.retrieval, "local-keyword");
+    assert.equal(result.diagnostics.compatibleVectors, 0);
+    assert.equal(result.diagnostics.staleVectors + result.diagnostics.invalidVectors, 1);
+    assert.deepEqual(providerState.embeddingCalls, []);
+  }
+});
+
+test("an unindexed collection does not load unrelated vectors on a cold search", async () => {
+  await selectEmbeddingModel();
+  const { document } = await add("other.txt", "Travel rules");
+  await indexDocumentEmbeddings(document.id, document.contentHash, modelRef);
+  await indexDocument({ filename: "routes.txt", collection: "routes", format: "txt", byteSize: 5, pages: [{ pageNumber: null, text: "ferry" }] });
+  clearDocumentVectorIndex();
+  providerState.embeddingCalls.length = 0;
+  const result = await searchKnowledge({ query: "ferry", topK: 4 }, { collections: ["routes"] });
+  assert.deepEqual(result.results.map(row => row.title), ["routes.txt"]);
+  assert.equal(documentVectorIndexBytes(), 0);
+  assert.deepEqual(providerState.embeddingCalls, []);
+});
+
+async function disableEmbedding() {
+  // Leave the model in the library. A lease on it must not keep it selected.
+  await saveModelPreferences({ ...await getModelPreferences(), embedding: null });
+}
+
+test("the query still needs a selected model and usable evidence at submission", async () => {
+  await saveKnowledgeEntry({ key: "local", value: "ferry" });
+  await selectEmbeddingModel();
+  const entry = await saveKnowledgeEntry({ key: "departure", value: "schedule" });
+  providerState.embeddingCalls.length = 0;
+  const input = { query: "ferry", topK: 4 };
+  const disabled = await searchKnowledge(input, { beforeSubmit: disableEmbedding });
+  assert.deepEqual(disabled.results.map(item => item.title), ["local"]);
+  await selectEmbeddingModel();
+  const withdrawn = await searchKnowledge(input, { beforeSubmit: async () => {
+    await db.memory.delete({ where: { id: entry.id } });
+  } });
+  assert.deepEqual(withdrawn.results.map(item => item.title), ["local"]);
+  assert.deepEqual(providerState.embeddingCalls, []);
+
+  const { document } = await add("other.txt", "departure");
+  await indexDocumentEmbeddings(document.id, document.contentHash, modelRef);
+  providerState.embeddingCalls.length = 0;
+  const removed = await searchKnowledge(input, { beforeSubmit: async () => {
+    await db.knowledgeDocument.delete({ where: { id: document.id } });
+  } });
+  assert.deepEqual(removed.results.map(item => item.title), ["local"]);
+  assert.deepEqual(providerState.embeddingCalls, []);
+});
+
+test("switching models during a late entry read invalidates both halves of a shared query", async () => {
+  await selectEmbeddingModel();
+  await saveKnowledgeEntry({ key: "departure", value: "schedule" });
+  await saveKnowledgeEntry({ key: "ferry", value: "timetable" });
+  const { document } = await add("guide.txt", "departure");
+  await indexDocumentEmbeddings(document.id, document.contentHash, modelRef);
+  providerState.embeddingCalls.length = 0;
+  const read = db.memory.findMany;
+  db.memory.findMany = (async (args: Parameters<typeof read>[0]) => {
+    const rows = await read(args);
+    if (!args?.select) await disableEmbedding();
+    return rows;
+  }) as typeof read;
+  try {
+    const result = await searchKnowledge({ query: "ferry", topK: 4 });
+    assert.deepEqual(result.results.map(item => item.title), ["ferry"]);
+    assert.equal(result.diagnostics.semantic, "not-configured");
+    await selectEmbeddingModel();
+    assert.deepEqual((await getRelevantEntries({ query: "ferry" })).map(row => row.key), ["ferry"]);
+    assert.deepEqual(providerState.embeddingCalls, [["ferry"], ["ferry"]]);
+  } finally { db.memory.findMany = read; }
+});
+
+test("document-only retrieval checks cancellation and selection after reading the matching chunks", async t => {
+  await selectEmbeddingModel();
+  const { document } = await add("guide.txt", "departure");
+  await indexDocumentEmbeddings(document.id, document.contentHash, modelRef);
+  providerState.embeddingCalls.length = 0;
+  const stop = new AbortController();
+  const read = db.documentChunk.findMany;
+  t.after(() => { db.documentChunk.findMany = read; });
+  db.documentChunk.findMany = (async args => {
+    const rows = await read(args);
+    if (args?.include?.document) {
+      if (providerState.embeddingCalls.length === 1) await disableEmbedding();
+      else stop.abort();
+    }
+    return rows;
+  }) as typeof read;
+  const stale = await retrieveDocuments("ferry");
+  assert.deepEqual(stale.sources, []);
+  assert.equal(stale.diagnostics.semantic, "not-configured");
+  await selectEmbeddingModel();
+  await assert.rejects(retrieveDocuments("ferry", 4, [], stop.signal), { name: "AbortError" });
+  assert.deepEqual(providerState.embeddingCalls, [["ferry"], ["ferry"]]);
+});
+
+test("a remaining indexed document can still use the shared query if the last entry was withdrawn", async () => {
+  await selectEmbeddingModel();
+  const entry = await saveKnowledgeEntry({ key: "departure", value: "schedule" });
+  const { document } = await add("guide.txt", "departure");
+  await indexDocumentEmbeddings(document.id, document.contentHash, modelRef);
+  providerState.embeddingCalls.length = 0;
+  const result = await searchKnowledge({ query: "ferry", topK: 4 }, { beforeSubmit: async () => {
+    await db.memory.delete({ where: { id: entry.id } });
+  } });
+  assert.deepEqual(result.results.map(row => row.title), ["guide.txt"]);
+  assert.deepEqual(providerState.embeddingCalls, [["ferry"]]);
+});
+
+test("query cancellation and submission refusal do not return a lexical result or record a hit", async () => {
+  await selectEmbeddingModel();
+  await saveKnowledgeEntry({ key: "rule", value: "ferry" });
+  providerState.embeddingCalls.length = 0;
+  const input = { query: "ferry", topK: 4 };
+  await assert.rejects(searchKnowledge(input, { signal: AbortSignal.abort() }), { name: "AbortError" });
+  assert.deepEqual(await getRelevantEntries({ query: input.query, signal: AbortSignal.abort() }), []);
+  const refusal = new Error("No permission");
+  await assert.rejects(searchKnowledge(input, { beforeSubmit: async () => { throw refusal; } }), error => error === refusal);
+  assert.deepEqual(providerState.embeddingCalls, []);
+  const stop = new AbortController();
+  await assert.rejects(duringEmbedding(() => getRelevantEntries({ query: input.query, signal: stop.signal }), async () => stop.abort()), { name: "AbortError" });
+  assert.equal((await db.memory.findFirstOrThrow()).lastUsedAt, null);
+});
+
+test("entry results use current evidence after the shared query and fall back once on an outage", async () => {
+  const stale = await saveKnowledgeEntry({ key: "withdrawn", value: "ferry" });
+  await selectEmbeddingModel();
+  const { document } = await add("guide.txt", "Ferry timetable");
+  await indexDocumentEmbeddings(document.id, document.contentHash, modelRef);
+  providerState.embeddingCalls.length = 0;
+  const input = { query: "ferry", topK: 4 };
+  const result = await duringEmbedding(() => searchKnowledge(input), async () => {
+    await db.memory.delete({ where: { id: stale.id } });
+  });
+  assert.deepEqual(result.results.map(item => item.source), ["document"]);
+  assert.deepEqual(providerState.embeddingCalls, [[input.query]]);
+  await saveKnowledgeEntry({ key: "local", value: input.query });
+  providerState.embeddingCalls.length = 0;
+  providerState.embeddingError = true;
+  const fallback = await searchKnowledge(input);
+  assert.equal(fallback.diagnostics.semantic, "failed");
+  assert.deepEqual(fallback.results.map(item => item.source).sort(), ["document", "entry"]);
+  assert.deepEqual(providerState.embeddingCalls, [[input.query]]);
+});
+
+test("a model switch during a query leaves only keyword evidence and does not resubmit", async () => {
+  await selectEmbeddingModel();
+  await saveKnowledgeEntry({ key: "departure", value: "timetable" });
+  await saveKnowledgeEntry({ key: "ferry", value: "operating hours" });
+  providerState.embeddingCalls.length = 0;
+  const result = await duringEmbedding(() => searchKnowledge({ query: "ferry", topK: 4 }), () => selectEmbeddingModel("other"));
+  assert.deepEqual(result.results.map(item => item.title), ["ferry"]);
+  assert.deepEqual(providerState.embeddingCalls, [["ferry"]]);
 });
 
 test("the model is told when a result rests on keywords alone, or on nothing", async () => {

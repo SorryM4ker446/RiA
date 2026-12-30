@@ -1,9 +1,9 @@
-import { getEntrySearchCandidates, SEARCH_ENTRY_POLICY, rankByScore } from "@/lib/knowledge/entry-retrieval";
+import { entryQueryTarget, getEntrySearchCandidates, SEARCH_ENTRY_POLICY, rankByScore } from "@/lib/knowledge/entry-retrieval";
+import type { QueryEmbeddingTarget } from "@/lib/ai/embedding";
 import { DEFAULT_TOP_K, type SearchKnowledgeInput } from "./inputs";
 export type { SearchKnowledgeInput } from "./inputs";
-import { embedTextWithModel } from "@/lib/ai/embedding";
 import type { DocumentDiagnostics } from "@/lib/documents/diagnostics";
-import { documentEmbeddingQuery, retrieveDocuments } from "@/lib/documents/retrieval";
+import { documentQueryCoverage, embedDocumentQuery, retrieveDocuments } from "@/lib/documents/retrieval";
 import { documentSourceSchema, documentSourceUrl, type DocumentSource } from "@/lib/documents/types";
 
 /** A document result carries its text in `reference`; an entry, which has none, in `snippet`. */
@@ -28,7 +28,6 @@ export type SearchKnowledgeOutput = {
 
 /** The share of the query's words an entry must contain to hold a place by keywords alone. */
 const ENTRY_PLACE_KEYWORDS = 0.3;
-const QUERY_EMBEDDING_TIMEOUT_MS = 12_000;
 
 /**
  * Says what an empty or thin result means. Without it "nothing found" reads the same
@@ -49,18 +48,24 @@ export async function searchKnowledge(
   const query = input.query.trim();
   const topK = input.topK ?? DEFAULT_TOP_K;
   // One query vector serves documents and entries: each call is a billed request.
-  let embedded: ReturnType<typeof embedTextWithModel> | undefined;
-  const embedQuery = () => {
-    const timeout = AbortSignal.timeout(QUERY_EMBEDDING_TIMEOUT_MS);
-    return embedded ??= embedTextWithModel(documentEmbeddingQuery(query), options.signal ? AbortSignal.any([options.signal, timeout]) : timeout, options.beforeSubmit);
-  };
+  let embedded: ReturnType<typeof embedDocumentQuery> | undefined;
+  const embedQuery = (target: QueryEmbeddingTarget) => embedded ??= embedDocumentQuery(query, target, options.signal, options.beforeSubmit);
   // An entry belongs to no topic, so a search kept to chosen topics leaves entries out.
-  const { candidates } = options.collections?.length
-    ? { candidates: [] as Awaited<ReturnType<typeof getEntrySearchCandidates>>["candidates"] }
-    : await getEntrySearchCandidates(query, SEARCH_ENTRY_POLICY, options.signal, embedQuery);
+  const target = options.collections?.length ? null : await entryQueryTarget(SEARCH_ENTRY_POLICY, options.signal);
+  if (target) await embedQuery({
+    model: target.model,
+    hasVectors: async () => await target.hasVectors() || (await documentQueryCoverage(target.model, [], options.signal)).ready > 0,
+  });
+  let retrieved = await retrieveDocuments(query, topK, options.collections, options.signal, undefined, embedQuery);
+  options.signal?.throwIfAborted();
+  const { candidates, modelChanged } = options.collections?.length
+    ? { candidates: [], modelChanged: false }
+    : await getEntrySearchCandidates(query, SEARCH_ENTRY_POLICY, options.signal, await embedded ?? null);
+  if (modelChanged && retrieved.diagnostics.semantic === "ready") {
+    retrieved = await retrieveDocuments(query, topK, options.collections, options.signal, undefined, null);
+  }
   const entries = rankByScore(candidates, item => item.relevance, topK);
 
-  const retrieved = await retrieveDocuments(query, topK, options.collections, options.signal, undefined, embedQuery);
   const documentResults: SearchKnowledgeItem[] = retrieved.sources.map(item => ({ id: item.chunkId, title: item.filename, source: "document", score: item.score, reference: documentSourceSchema.parse(item), url: documentSourceUrl(item) }));
   const entryResult = ({ memory: row, relevance }: (typeof candidates)[number]): SearchKnowledgeItem => ({ id: row.id, title: row.key, snippet: row.value, source: "entry", score: relevance });
   // Documents keep their fused order and adjacent context, and entry scores are not on

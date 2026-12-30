@@ -1,12 +1,13 @@
 import { Prisma } from "@prisma/client";
 import { db } from "@/db";
 import { tokenizeQuery } from "@/lib/knowledge/entry-retrieval";
-import { embedTextWithModel } from "@/lib/ai/embedding";
+import { embeddingModelSelected, embedTextWithModel, type QueryEmbeddingTarget } from "@/lib/ai/embedding";
 import { documentEmbeddingText, searchToken } from "@/lib/documents/lexical";
 import { hashDocumentContent } from "@/lib/documents/chunks";
 import { selectedDocumentEmbeddingModel } from "@/lib/documents/semantic";
 import { normalizeVector } from "@/lib/documents/vectors";
-import { searchDocumentVectors } from "@/lib/documents/vector-index";
+import { documentVectorCoverage, searchDocumentVectors } from "@/lib/documents/vector-index";
+import type { ModelRef } from "@/lib/models/preferences-schema";
 import { documentSourceUrl, type DocumentSource } from "@/lib/documents/types";
 import { defaultRetrievalPolicy, retrievalPolicySchema, type RetrievalPolicy } from "@/lib/assistants/schema";
 import type { DocumentDiagnostics } from "./diagnostics";
@@ -41,16 +42,52 @@ export async function searchDocuments(query: string, limit = 6, collections: str
 export function documentEmbeddingQuery(query: string) {
   return query.trim().slice(0, 2000);
 }
+
+export function embedDocumentQuery(query: string, target: QueryEmbeddingTarget, signal?: AbortSignal, beforeSubmit?: () => Promise<void>) {
+  signal?.throwIfAborted();
+  const timeout = AbortSignal.timeout(12_000);
+  return embedTextWithModel(documentEmbeddingQuery(query), signal ? AbortSignal.any([signal, timeout]) : timeout, beforeSubmit, target);
+}
+
 /** The query terms retrieval matches on; shared so match coverage is measured in the same terms. */
 export function documentQueryTokens(query: string) {
   return tokenizeQuery(query.normalize("NFKC").toLowerCase().trim().slice(0, 2000)).filter(token => token.length <= 100).slice(0, 24);
 }
 
-export async function retrieveDocuments(query: string, limit = 8, collections: string[] = [], signal?: AbortSignal, inputPolicy: RetrievalPolicy = defaultRetrievalPolicy, embedQuery?: () => ReturnType<typeof embedTextWithModel>) {
+export async function documentQueryCoverage(model: ModelRef, scope: string[], signal?: AbortSignal) {
+  const counts = { ready: 0, stale: 0, invalid: 0 };
+  signal?.throwIfAborted();
+  // An unindexed topic should not load the vectors of the entire library.
+  if (scope.length && !await db.documentChunk.findFirst({
+    where: { document: { collection: { in: scope } }, vector: { not: null }, embeddingModelProvider: model.providerId, embeddingModelId: model.modelId },
+    select: { id: true },
+  })) return counts;
+  signal?.throwIfAborted();
+  const coverage = await documentVectorCoverage(model, scope);
+  signal?.throwIfAborted();
+  for (const { ready, stale, invalid } of coverage.values()) {
+    counts.ready += ready;
+    counts.stale += stale;
+    counts.invalid += invalid;
+  }
+  return counts;
+}
+
+type QueryEmbedder = (target: QueryEmbeddingTarget) => ReturnType<typeof embedTextWithModel>;
+
+/** A null embedder restricts a stale search to local keywords. */
+export async function retrieveDocuments(query: string, limit = 8, collections: string[] = [], signal?: AbortSignal, inputPolicy: RetrievalPolicy = defaultRetrievalPolicy, embedQuery?: QueryEmbedder | null): Promise<{ sources: (DocumentSource & { score: number })[]; diagnostics: DocumentDiagnostics }> {
   const started = performance.now();
   const policy = retrievalPolicySchema.parse(inputPolicy);
   const diagnostics: DocumentDiagnostics = { outcome: "empty-query", semantic: "not-run", corpusChunks: 0, compatibleVectors: 0, scannedVectors: 0, staleVectors: 0, invalidVectors: 0, lexicalCandidates: 0, semanticCandidates: 0, selectedSources: 0, contextChars: 0, durationMs: 0, policy };
-  const finish = (sources: (DocumentSource & { score: number })[]) => {
+  const finish = async (sources: (DocumentSource & { score: number })[], modelRef?: ModelRef | null) => {
+    signal?.throwIfAborted();
+    // Rebuild the list locally if the model changed during ranking or while
+    // reading neighboring passages. A semantic hit can affect both.
+    if (modelRef && diagnostics.semantic === "ready" && !await embeddingModelSelected(modelRef)) {
+      return retrieveDocuments(query, limit, collections, signal, inputPolicy, null);
+    }
+    signal?.throwIfAborted();
     diagnostics.selectedSources = sources.length;
     diagnostics.contextChars = sources.reduce((sum, source) => sum + source.snippet.length, 0);
     diagnostics.durationMs = performance.now() - started;
@@ -86,12 +123,19 @@ export async function retrieveDocuments(query: string, limit = 8, collections: s
   let semantic: Array<{ id: string; score: number }> = [];
   const modelRef = await selectedDocumentEmbeddingModel();
   diagnostics.lexicalCandidates = lexical.length;
-  diagnostics.semantic = modelRef ? "unindexed" : "not-configured";
-  diagnostics.compatibleVectors = modelRef ? await db.documentChunk.count({ where: { ...where, vector: { not: null }, embeddingModelProvider: modelRef.providerId, embeddingModelId: modelRef.modelId } }) : 0;
+  diagnostics.semantic = !modelRef ? "not-configured" : embedQuery === null ? "failed" : "unindexed";
+  // A stored blob alone is not a usable vector. The index checks its bytes
+  // and source revision, so an unsearchable collection never bills a query.
+  if (modelRef && embedQuery !== null) {
+    const coverage = await documentQueryCoverage(modelRef, scope, signal);
+    diagnostics.compatibleVectors = coverage.ready;
+    diagnostics.staleVectors = coverage.stale;
+    diagnostics.invalidVectors = coverage.invalid;
+  }
   if (modelRef && diagnostics.compatibleVectors) {
     diagnostics.semantic = "failed";
-    const timeout = AbortSignal.timeout(12_000);
-    const result = embedQuery ? await embedQuery() : await embedTextWithModel(documentEmbeddingQuery(query), signal ? AbortSignal.any([signal, timeout]) : timeout);
+    const target = { model: modelRef, hasVectors: async () => (await documentQueryCoverage(modelRef, scope, signal)).ready > 0 };
+    const result = await (embedQuery?.(target) ?? embedDocumentQuery(query, target, signal));
     signal?.throwIfAborted();
     const vector = normalizeVector(result.embedding);
     if (vector && result.modelRef?.providerId === modelRef.providerId && result.modelRef.modelId === modelRef.modelId) {
@@ -115,7 +159,7 @@ export async function retrieveDocuments(query: string, limit = 8, collections: s
     const hit = fused.get(item.id) ?? { id: item.id, lexical: 0, semantic: 0, fusion: 0 };
     hit.semantic = item.score; fused.set(item.id, hit);
   }
-  if (!fused.size) return finish([]);
+  if (!fused.size) return finish([], modelRef);
   // Re-read current rows and scope after provider work, rather than returning
   // old text or moving evidence into another collection during an update.
   const rows = await db.documentChunk.findMany({ where: { ...where, id: { in: [...fused.keys()] } }, omit: { vector: true, embedding: true }, include: { document: { select: documentFields } } });
@@ -180,7 +224,7 @@ export async function retrieveDocuments(query: string, limit = 8, collections: s
     bounded.push(source);
   }
   diagnostics.outcome = bounded.length ? "hits" : "no-hits";
-  return finish(bounded);
+  return finish(bounded, modelRef);
 }
 
 export function formatDocumentContext(sources: DocumentSource[]) {

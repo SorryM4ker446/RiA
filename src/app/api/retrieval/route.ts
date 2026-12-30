@@ -23,6 +23,7 @@ async function POSTHandler(req: NextRequest) {
     const memories = await getRelevantEntries({
       query: parsed.data.query,
       limit: parsed.data.limit ?? 6,
+      signal: req.signal,
     });
 
     return Response.json({ data: memories });

@@ -199,9 +199,16 @@ export function documentVectorIndexBytes() {
 
 export type DocumentVectorCoverage = { ready: number; stale: number; invalid: number };
 /** What the index holds per document for this model: usable vectors, and those left out and why. */
-export async function documentVectorCoverage(model: ModelRef): Promise<Map<string, DocumentVectorCoverage>> {
-  const { segment } = await sync(model);
-  return new Map([...segment.blocks].map(([id, block]) => [id, { ready: block.ids.size, stale: block.stale.size, invalid: block.invalid.size }]));
+export async function documentVectorCoverage(model: ModelRef, collections?: string[]): Promise<Map<string, DocumentVectorCoverage>> {
+  const { segment, documents } = await sync(model);
+  const scope = collections?.length ? new Set(collections) : null;
+  const coverage = new Map<string, DocumentVectorCoverage>();
+  for (const [id, block] of segment.blocks) {
+    const document = documents.get(id);
+    if (!document || (scope && !scope.has(document.collection ?? ""))) continue;
+    coverage.set(id, { ready: block.ids.size, stale: block.stale.size, invalid: block.invalid.size });
+  }
+  return coverage;
 }
 
 export type VectorSearch = {

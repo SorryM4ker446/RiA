@@ -47,6 +47,7 @@ async function GETHandler(req: NextRequest) {
     const memories = await getRelevantEntries({
       query,
       limit,
+      signal: req.signal,
     });
 
     return Response.json({ data: memories });

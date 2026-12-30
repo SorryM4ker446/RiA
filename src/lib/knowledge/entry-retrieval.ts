@@ -1,6 +1,9 @@
 import { db } from "@/db";
-import { cosineSimilarity, embedTextWithModel, toEmbeddingVector } from "@/lib/ai/embedding";
+import { Prisma } from "@prisma/client";
+import { cosineSimilarity, embeddingModelSelected, embedTextWithModel } from "@/lib/ai/embedding";
 import type { ModelRef } from "@/lib/models/preferences-schema";
+import { entryVector } from "./entry-embedding";
+import { currentEmbeddingRef } from "./entry-reindex";
 
 type RankingPolicy = {
   excludeToolMemories: boolean;
@@ -21,6 +24,8 @@ export const SEARCH_ENTRY_POLICY: RankingPolicy = {
  * while a single shared word in a longer message still is not enough.
  */
 const KEYWORD_SATURATION = 4;
+// Bound the probe even when a restored library has many malformed vectors.
+const VECTOR_PROBE_BATCH = 8;
 
 const segmenter = new Intl.Segmenter("zh-CN", { granularity: "word" });
 const stopWords = new Set(["的", "了", "和", "是", "在", "我", "你", "请", "帮", "帮我", "一下", "什么", "如何", "关于", "怎么", "查询", "查找", "a", "an", "the", "is", "of", "to", "and"]);
@@ -50,8 +55,9 @@ export function memoryMatch(
 ): { lexical: number; semantic: number } {
   const lexical = keywordScore(queryTokens, `${memory.key} ${memory.value}`);
   // A vector is only comparable with one written by the same provider and model.
-  const sameSpace = Boolean(queryModelRef && memory.embeddingModelId === queryModelRef.modelId && memory.embeddingModelProvider === queryModelRef.providerId);
-  const semantic = Math.max(0, sameSpace ? cosineSimilarity(queryEmbedding, toEmbeddingVector(memory.embedding)) : 0);
+  const sameSpace = queryModelRef && memory.embeddingModelId === queryModelRef.modelId && memory.embeddingModelProvider === queryModelRef.providerId;
+  const vector = sameSpace && queryEmbedding ? entryVector(memory.embedding) : null;
+  const semantic = vector && vector.length === queryEmbedding?.length ? Math.max(0, cosineSimilarity(queryEmbedding, vector)) : 0;
   return { lexical, semantic };
 }
 
@@ -63,12 +69,10 @@ export function scoreMemory(
   now = Date.now(),
   queryModelRef?: ModelRef | null,
 ): number {
-  const lexical = keywordScore(queryTokens, `${memory.key} ${memory.value}`);
-  // A vector is only comparable with one written by the same provider and model.
-  // A row with no recorded provider is left out rather than assumed: comparing
-  // it would mean comparing vectors from spaces that may not match.
-  const sameSpace = Boolean(queryModelRef && memory.embeddingModelId === queryModelRef.modelId && memory.embeddingModelProvider === queryModelRef.providerId);
-  const semantic = Math.max(0, sameSpace ? cosineSimilarity(queryEmbedding, toEmbeddingVector(memory.embedding)) : 0);
+  return relevance(memory, memoryMatch(memory, queryTokens, queryEmbedding, queryModelRef), policy, now);
+}
+
+function relevance(memory: { score: number | null; updatedAt: Date }, { lexical, semantic }: ReturnType<typeof memoryMatch>, policy: RankingPolicy, now: number) {
   if (lexical === 0 && semantic === 0) return 0;
   const daysAgo = (now - memory.updatedAt.getTime()) / (1000 * 60 * 60 * 24);
   const recency = Math.max(0, 1 - daysAgo / 30) * policy.recencyWeight;
@@ -82,28 +86,63 @@ export function rankByScore<T>(items: T[], score: (item: T) => number, limit: nu
     .slice(0, limit).map((entry) => entry.item);
 }
 
-/**
- * Scores every confirmed entry against the query. All of them are compared: an entry
- * that is old, or that shares no word with the query, is still found by meaning.
- */
-export async function getEntrySearchCandidates(query: string, policy: RankingPolicy, signal?: AbortSignal, embedQuery?: () => ReturnType<typeof embedTextWithModel>) {
-  const { embedding, modelRef } = await (embedQuery ? embedQuery() : embedTextWithModel(query, signal));
-  const queryTokens = tokenizeQuery(query);
-  // An entry the user has not accepted is not evidence. Candidates stay visible
-  // in the interface but never reach a model until they are confirmed.
-  const scope = {
+function entryScope(policy: RankingPolicy) {
+  return {
     confirmed: true,
     ...(policy.excludeToolMemories ? { NOT: [{ key: { startsWith: "tool:" } }] } : {}),
   };
-  if (!queryTokens.length && !embedding) return { queryTokens, candidates: [] };
-  const candidates = await db.memory.findMany({ where: scope, orderBy: [{ updatedAt: "desc" }, { id: "desc" }] });
+}
+
+/** Check for a usable vector before sending any query text. Do not load all
+ * the entries here: edits and withdrawals can land during the provider call. */
+export async function entryQueryTarget(policy: RankingPolicy, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const model = await currentEmbeddingRef();
+  if (!model) return null;
+  const hasVectors = () => hasEntryVector(model, policy, signal);
+  return await hasVectors() ? { model, hasVectors } : null;
+}
+
+async function hasEntryVector(ref: ModelRef, policy: RankingPolicy, signal?: AbortSignal) {
+  const where = { ...entryScope(policy), embeddingModelProvider: ref.providerId, embeddingModelId: ref.modelId,
+    embedding: { not: Prisma.AnyNull } };
+  let after: string | undefined;
+  for (;;) {
+    signal?.throwIfAborted();
+    const rows = await db.memory.findMany({
+      where: { ...where, ...(after ? { id: { gt: after } } : {}) }, orderBy: { id: "asc" }, take: VECTOR_PROBE_BATCH,
+      select: { id: true, embedding: true },
+    });
+    signal?.throwIfAborted();
+    if (rows.some(row => entryVector(row.embedding))) return true;
+    if (rows.length < VECTOR_PROBE_BATCH) return false;
+    after = rows.at(-1)!.id;
+  }
+}
+
+/** Score every confirmed entry. A mixed search passes the same query vector
+ * used by document retrieval, or null when neither source needed one. */
+export async function getEntrySearchCandidates(query: string, policy: RankingPolicy, signal?: AbortSignal,
+  embedded?: Awaited<ReturnType<typeof embedTextWithModel>> | null) {
+  signal?.throwIfAborted();
+  const queryTokens = tokenizeQuery(query);
+  if (embedded === undefined) {
+    const target = await entryQueryTarget(policy, signal);
+    if (target) embedded = await embedTextWithModel(query, signal, undefined, target);
+  }
+  signal?.throwIfAborted();
+  const embedding = entryVector(embedded?.embedding);
+  if (!queryTokens.length && !embedding) return { queryTokens, candidates: [], modelChanged: false };
+  const candidates = await db.memory.findMany({ where: entryScope(policy), orderBy: [{ updatedAt: "desc" }, { id: "desc" }] });
+  const modelChanged = !!embedded?.modelRef && !await embeddingModelSelected(embedded.modelRef);
+  signal?.throwIfAborted();
   const now = Date.now();
   return {
     queryTokens,
-    candidates: candidates.map((memory) => ({
-      memory,
-      match: memoryMatch(memory, queryTokens, embedding, modelRef),
-      relevance: scoreMemory(memory, queryTokens, embedding, policy, now, modelRef),
-    })),
+    modelChanged,
+    candidates: candidates.map(memory => {
+      const match = memoryMatch(memory, queryTokens, modelChanged ? null : embedding, embedded?.modelRef);
+      return { memory, match, relevance: relevance(memory, match, policy, now) };
+    }),
   };
 }

@@ -101,6 +101,7 @@ export async function getRelevantEntries(input: GetRelevantEntriesInput) {
 
   const limit = input.limit ?? 5;
   const { candidates } = await getEntrySearchCandidates(query, LOOKUP_ENTRY_POLICY, input.signal);
+  input.signal?.throwIfAborted();
   const used = rankByScore(candidates, (item) => item.relevance, limit).map(({ memory }) => ({
     id: memory.id, key: memory.key, value: memory.value, score: memory.score, updatedAt: memory.updatedAt,
   }));
