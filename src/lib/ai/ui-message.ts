@@ -61,6 +61,7 @@ const completionSchema = z.object({
   reason: z.string().max(80).optional(),
   offeredTools: z.array(z.string().max(128)).max(1024).optional(),
   missingEvidence: z.literal(true).optional(),
+  heldActions: z.literal(true).optional(),
 });
 
 // The first comparable tool on approval resume follows any new report or

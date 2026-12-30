@@ -11,7 +11,7 @@ import type { TaskRequest, Delegation } from "./task-runtime";
 import { readTaskContextInfo, type TaskContextRecord } from "./context-info";
 import { ApiError, failComponentLoad } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
-import { reportWithHeldActions } from "./report-status";
+import { hasHeldActions, reportWithHeldActions, type ReportEvidence } from "./report-status";
 import { receiptCount, reportNotice, reportPreview, type NotRun, type ReportPreview, type SubagentReport, type SubagentStatus } from "./report-context";
 export type { SubagentStatus } from "./report-context";
 export { formatReports } from "./report-context";
@@ -222,6 +222,13 @@ export async function waitForTaskSubagents(taskRunId: string) {
   return owned.length;
 }
 
+/** A follow-up can read a child started in an earlier turn of this task,
+ * before that child's report fits in a batch of automatic notices. */
+export function taskReportHasHeldActions(taskRunId: string, output: unknown) {
+  const report = output as { id?: unknown; notRun?: unknown; notRunCount?: unknown } | undefined;
+  return typeof report?.id === "string" && registry.taskReports.get(report.id)?.taskRunId === taskRunId && hasHeldActions(report);
+}
+
 export async function releaseTaskReports(taskRunId: string, stopped: boolean) {
   const ids = [...registry.taskReports].filter(([, report]) => report.taskRunId === taskRunId).map(([id]) => id);
   // A cancelled task must not donate a completed report to the next turn.
@@ -331,7 +338,7 @@ export async function hasReportToContinue(chatId: string): Promise<boolean> {
   return (await wakeCandidates(chatId)).some(row => !registry.taskReports.has(row.id));
 }
 
-export type PendingReports = { scheduled?: boolean | null; ids: string[]; text: string; titles: string[]; unverified: boolean; previews: ReportPreview[]; running: number };
+export type PendingReports = ReportEvidence & { scheduled?: boolean | null; ids: string[]; text: string; titles: string[]; previews: ReportPreview[]; running: number };
 
 /** Legacy rows only record the conversation. Its task association
  * determines the spending limits until an explicit launch source is known. */
@@ -379,12 +386,12 @@ export async function pendingSubagentReports(chatId: string, except: Iterable<st
   // A manual question can be the first time an older report is shown.
   // Keep its approval notice, but only charge this reply with its own
   // unfinished work. Approval continuations retain all earlier run IDs.
-  const unverified = batch.some(row => {
-    if (row.status !== "done" || !row.report?.trim()) return true;
-    if (!taskRunId && manual?.length && (!row.runId || !manual.includes(row.runId)) && reportWithHeldActions(row)) return false;
-    return !!row.error || notRunOf(row.notRun).length > 0;
+  const blocked = batch.some(row => {
+    const earlier = !taskRunId && manual?.length && (!row.runId || !manual.includes(row.runId));
+    return hasHeldActions(row) && !(earlier && reportWithHeldActions(row));
   });
-  return { scheduled, unverified, ids: batch.map(row => row.id), previews, running,
+  const unverified = blocked || previews.some(item => !item.analyzable);
+  return { scheduled, unverified, blocked, ids: batch.map(row => row.id), previews, running,
     get text() { return reportNotice(previews, running); }, titles: batch.map(row => row.title) };
 }
 

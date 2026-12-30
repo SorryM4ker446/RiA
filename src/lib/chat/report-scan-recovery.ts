@@ -1,7 +1,7 @@
 import type { UIMessage } from "ai";
 import { differentConditions } from "@/lib/agents/report-context";
 import { stepsOfMessage, type PersistedAssistantToolItem } from "@/lib/ai/ui-message";
-import { analyzeReportInput, type ReportAnalysisInput } from "@/tools/definitions/analyze-report";
+import { analyzeReportInput, reportAnswerLimit, type ReportAnalysisInput } from "@/tools/definitions/analyze-report";
 import type { SteeringRecord } from "./steering";
 import { skippedToolCall } from "./tool-outcome";
 
@@ -21,14 +21,23 @@ function correctsPattern(query: ReportAnalysisInput, kind: "pattern" | "inconclu
 function rejectedQuery(call: Scan, repair: Repair): Repair | undefined {
   if (!call.errorText) return;
   let error;
-  try { error = JSON.parse(call.errorText)?.error; } catch { return; }
-  if (error?.code !== "VALIDATION_ERROR") return;
-  const reason = error.details?.reason;
+  try { error = JSON.parse(call.errorText)?.error; } catch { /* Older errors can be plain text. */ }
+  const reason = error?.code === "VALIDATION_ERROR" ? error.details?.reason : undefined;
   const original = analyzeReportInput.safeParse(call.input).data;
-  if (reason === "invalid-report-extract" && original && correctsPattern(original, "pattern", repair)) {
-    return { query: original, kind: "pattern" };
+  if (original) {
+    if (reason === "invalid-report-extract") {
+      return correctsPattern(original, "pattern", repair) ? { query: original, kind: "pattern" } : undefined;
+    }
+    // An unchanged retry can recover a transient failure. It still needs
+    // a completed scan in the same uninterrupted request.
+    if (!reason && repair.kind === "result" && original.id === repair.query.id && original.verify === repair.query.verify
+      && !differentConditions(original, repair.query).length) {
+      // The explicit correction may be on the attempt that failed transiently.
+      return original.retryExtract ? { query: original, kind: "result" } : repair;
+    }
+    return;
   }
-  if (reason !== "invalid-report-input" || original || !call.input || typeof call.input !== "object") return;
+  if (reason !== "invalid-report-input" || !call.input || typeof call.input !== "object") return;
   // The line separator is already implicit. No valid row marker or term
   // may be added or dropped while repairing a rejected argument shape.
   const repaired: Record<string, unknown> = { ...call.input };
@@ -42,6 +51,30 @@ function rejectedQuery(call: Scan, repair: Repair): Repair | undefined {
   if (query && query.id === repair.query.id && !differentConditions(query, repair.query).length) return { query, kind: "input" };
 }
 
+function scanEvidence(query: ReportAnalysisInput, output: unknown) {
+  const result = output as { status?: string; error?: unknown; id?: string; operation?: string; answer?: unknown;
+    scope?: { records: number; qualifyingLines: number; values: number }; notRun?: unknown; notRunCount: number } | undefined;
+  if (result?.id !== query.id || result.operation !== query.operation || result.status !== "done"
+    || result.error || result.notRun || !result.scope) return;
+  const { records, qualifyingLines, values } = result.scope;
+  if (![result.notRunCount, records, qualifyingLines, values].every(n => Number.isSafeInteger(n) && n >= 0)
+    || qualifyingLines > records || (!qualifyingLines && values) || (!query.extract && !query.splitOn && values !== qualifyingLines)) return;
+  // A proposed answer can be wrong even when the calculation succeeded.
+  // A null selection or sum can link corrections, never certify the scan.
+  const { answer } = result;
+  if (answer === null && (query.operation === "sum" || query.operation === "select")) return "inconclusive";
+  if (typeof answer !== "string" || !answer.trim() || answer.length > reportAnswerLimit) return;
+  switch (query.operation) {
+    case "sum": return values > 0 && values === qualifyingLines && /^-?\d+(?:\.\d+)?$/.test(answer) ? "result" : undefined;
+    case "select": return (query.nth ? Math.abs(query.nth) <= values : values === 1) ? "result" : undefined;
+    case "count": return answer === String(values) ? "result" : undefined;
+    case "distinct": {
+      const count = Number(answer);
+      return Number.isSafeInteger(count) && answer === String(count) && count >= (values ? 1 : 0) && count <= values ? "result" : undefined;
+    }
+  }
+}
+
 /** Keep every receipt for storage. Only consecutive, single-call steps
  * can establish a repair for the delivery decision. Reused tool IDs are
  * matched by position, and an incomplete step history proves nothing. */
@@ -50,7 +83,7 @@ export function reportDeliveryOperations<T extends Scan>(calls: T[], parts: UIMe
   const steps = stepsOfMessage(parts);
   if (!steps) return calls;
   const updates = new Set(steering.filter(entry => entry.state === "applied").map(entry => entry.toolCount));
-  if (updates.has(undefined)) return calls;
+  if ([...updates].some(count => count === undefined || count > calls.length)) return calls;
   const resolved = new Set<number>();
   let end = calls.length;
   let retry: Repair | undefined;
@@ -60,7 +93,7 @@ export function reportDeliveryOperations<T extends Scan>(calls: T[], parts: UIMe
     end -= ids.length;
     if (end < 0 || ids.some((id, j) => calls[end + j].toolCallId !== id)) return calls;
     const call = calls[end];
-    if (ids.length !== 1 || call.toolName !== "analyzeReport" || call.dynamic || skippedToolCall(call)) {
+    if (ids.length !== 1 || !ids[0] || call.toolName !== "analyzeReport" || call.dynamic || skippedToolCall(call)) {
       retry = undefined;
       continue;
     }
@@ -69,16 +102,11 @@ export function reportDeliveryOperations<T extends Scan>(calls: T[], parts: UIMe
       if (retry) resolved.add(end);
       continue;
     }
-    const query = analyzeReportInput.safeParse(call.input).data;
-    const result = call.output as { status?: string; error?: unknown; id?: string; operation?: string;
-      answer?: unknown; scope?: { values?: number }; notRun?: unknown } | undefined;
-    const complete = query && call.state === "output-available" && result?.id === query.id && result.operation === query.operation
-      && result.status === "done" && !result.error && !result.notRun && Number.isSafeInteger(result.scope?.values);
-    // A syntactically valid correction can still lack a unit or a value.
-    // It can link two explicit corrections, never certify the scan itself.
-    if (complete && typeof result.answer === "string" && result.answer.trim()) retry = { query, kind: "result" };
-    else if (complete && result.answer === null && query.retryExtract && retry && correctsPattern(query, "inconclusive", retry)) {
-      retry = { query, kind: "inconclusive" };
+    const query = call.state === "output-available" && analyzeReportInput.safeParse(call.input).data;
+    const kind = query && scanEvidence(query, call.output);
+    if (query && kind === "result") retry = { query, kind };
+    else if (query && kind === "inconclusive" && query.retryExtract && retry && correctsPattern(query, kind, retry)) {
+      retry = { query, kind };
     } else retry = undefined;
   }
   return end === 0 && resolved.size ? calls.filter((_, i) => !resolved.has(i)) : calls;

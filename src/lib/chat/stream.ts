@@ -47,8 +47,9 @@ import { conversationCalibration, recordContextCalibration } from "@/lib/models/
 import { compactAfterTurn } from "./compaction";
 import { hasUnseenGeneratedImage } from "@/tools/definitions/generate-image";
 import { UNSEEN_IMAGE_REPLY_INSTRUCTION } from "@/lib/prompts";
-import { pendingSubagentReports, visibleReportIds } from "@/lib/agents/subagents";
-import { approvalProgress, createAnswerHarness, checkedReports } from "./answer-harness";
+import { pendingSubagentReports, taskReportHasHeldActions, visibleReportIds } from "@/lib/agents/subagents";
+import type { ReportEvidence } from "@/lib/agents/report-status";
+import { approvalProgress, approvalReportIds, createAnswerHarness, checkedReports } from "./answer-harness";
 import { createTurnFailureReader } from "./tool-failure";
 import { projectReasoning } from "@/lib/models/reasoning-replay";
 import { classifyAnswer } from "./finish-reason";
@@ -88,7 +89,7 @@ function showReviewedCalls() {
   });
 }
 
-type ChatAnswer = { unverifiedReports?: boolean; unattended: boolean; usageId?: string; projectGrantId?: string; input: ChatRequest; conversation: ChatPersistence; systemPrompt: string; modelMessages: ModelMessage[]; toolsEnabled: boolean; signal: AbortSignal; unavailableTools?: string[]; runId?: string | null; usesMemory?: boolean; compactionAllowance?: CompactionAllowance; chosenTool?: string | null;
+type ChatAnswer = { reportEvidence?: ReportEvidence; unattended: boolean; usageId?: string; projectGrantId?: string; input: ChatRequest; conversation: ChatPersistence; systemPrompt: string; modelMessages: ModelMessage[]; toolsEnabled: boolean; signal: AbortSignal; unavailableTools?: string[]; runId?: string | null; usesMemory?: boolean; compactionAllowance?: CompactionAllowance; chosenTool?: string | null;
   skillIndex?: (inputTokens: number) => string;
   inlineSkills?: string;
   projectInstructions: ProjectInstructions;
@@ -276,7 +277,8 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
   }
   let errorCode: string | undefined;
   let finalText = "";
-  let unverified = !!params.unverifiedReports || !!conversation.previousEvidence?.missingEvidence;
+  let unverified = !!params.reportEvidence?.unverified || !!conversation.previousEvidence?.missingEvidence;
+  let blocked = !!params.reportEvidence?.blocked || !!conversation.previousEvidence?.heldActions;
   const offeredTools = new Set(conversation.previousEvidence?.offeredTools);
   let progressBoundary = conversation.previousEvidence?.progressBoundary;
   let skippedTool = conversation.previousEvidence?.skippedTool;
@@ -555,6 +557,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       const { runIds: previous, ...evidence } = await claimChatApproval(chat.id, input);
       progressBoundary = evidence.progressBoundary;
       unverified ||= !!evidence.missingEvidence;
+      blocked ||= !!evidence.heldActions;
       skippedTool ??= evidence.skippedTool;
       for (const name of evidence.offeredTools ?? []) offeredTools.add(name);
       for (const { callId, id } of approvals) claimedCalls.set(callId, id);
@@ -585,6 +588,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
    * approval leaves them for the next turn (the resumed one takes them again).
    */
   const heldReports: string[] = [];
+  const checkedBeforeApproval = continued && params.historyMessages ? approvalReportIds(continued) : undefined;
   const lastRevision = resumedRecords.filter(item => item.state === "applied").at(-1);
   // An older update may have no tool position. Skip the existing calls
   // once, without inventing a position in the saved conversation display.
@@ -625,10 +629,11 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
           for (const id of batch.ids) noticeReports?.add(id);
           // The same pending previews can return after every approval.
           // Keep showing them, but reset progress only for new evidence.
-          const replayed = batch.ids.every(id => progressBoundary?.reportIds.includes(id));
+          const replayed = batch.ids.every(id => progressBoundary?.reportIds.includes(id) || checkedBeforeApproval?.has(id));
           if (!replayed) progressBoundary = { afterTools: toolCount, reportIds: [...answer.subagentReports.map(item => item.id), ...batch.ids] };
           reports = { previews: batch.previews, running: batch.running, replayed };
           unverified ||= batch.unverified;
+          blocked ||= batch.blocked;
           heldReports.push(...batch.ids);
         }
       }
@@ -773,9 +778,12 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       const waiting = awaitsDecision(responseMessage);
       const conflictingAnswer = !waiting && answer.conflictsWithAnswer(finalText, getTextFromUIMessage(responseMessage));
       const toolItems = getToolItemsFromResponseMessage(responseMessage, stepContext.shownReportMatches);
+      const taskRunId = turn?.taskRunId;
+      if (taskRunId) blocked ||= toolItems.some(item => item.state === "output-available"
+        && (item.toolName === "checkSubagents" || item.toolName === "analyzeReport") && taskReportHasHeldActions(taskRunId, item.output));
       const result = classifyAnswer({ stopped: aborted, refusal: runtime.refusal, errorCode, waiting, finishReason,
         text: finalText, received: heldReports, operations: reportDeliveryOperations(toolItems, responseMessage.parts, records()),
-        unverified: unverified || !!skippedTool || conflictingAnswer });
+        blocked, unverified: unverified || !!skippedTool || conflictingAnswer });
       if (result.completion && offeredTools.size) result.completion.offeredTools = [...offeredTools];
       const success = result.outcome === "succeeded";
       const failed = result.outcome === "failed";

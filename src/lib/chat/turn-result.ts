@@ -5,6 +5,8 @@ export type Completion = {
   offeredTools?: string[];
   /** Receipt gaps that cannot be reconstructed from the saved tool parts on approval. */
   missingEvidence?: true;
+  /** Delivered background reports can be consumed before an approval resumes. */
+  heldActions?: true;
 };
 
 /** The operation can settle successfully with work still unverified. */

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, beforeEach, test, type TestContext } from "node:test";
-import type { LanguageModelV3GenerateResult } from "@ai-sdk/provider";
+import type { LanguageModelV3GenerateResult, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import type { SubagentOutcome } from "@/lib/agents/subagents";
 import { createTestDatabase } from "../helpers/database";
 import { CHAT_MODEL_REF, seedTestModelPreferences } from "../helpers/model-library";
@@ -220,6 +220,97 @@ test("the current reply owns pending actions from all its approval stages, while
   for (const change of [{ error: "persistence-error" }, { error: null, report: "  " }, { status: "failed", report: "Results" }]) {
     await db.subagentRun.update({ where: { id: row.id }, data: change });
     assert.equal((await batch(["later"])).unverified, true);
+  }
+});
+
+test("an independent child with the same brief cannot discharge another child's failure", async () => {
+  const { deliveryEvidence } = await import("@/lib/chat/finish-reason");
+  const launch = (id: string, error?: string) => ({ toolName: "runSubagent", state: "output-available",
+    input: { title: "Inspect", task: "Check both sources" }, output: { id, status: "done", report: "Findings", error } });
+  const failed = launch("first", "awaiting-verification"), clean = launch("second");
+  for (const pair of [[failed, clean], [clean, failed]]) assert.equal(deliveryEvidence(pair).delivery, "unverified");
+  assert.equal(deliveryEvidence([clean]).delivery, "reported");
+  const rejected = { toolName: "runSubagent", input: clean.input, state: "output-error" };
+  assert.equal(deliveryEvidence([rejected, clean]).delivery, "reported");
+  assert.equal(deliveryEvidence([{ ...rejected, input: { ...clean.input, task: "Different" } }, clean]).delivery, "unverified");
+});
+
+test("background delivery and explicit reads agree on the same child's outstanding work", async () => {
+  const { pendingSubagentReports } = await import("@/lib/agents/subagents");
+  const { classifyAnswer } = await import("@/lib/chat/finish-reason");
+  const { id: chatId } = await db.chat.create({ data: { title: "Compare report evidence" } });
+  const run = await startRun({ chatId, goal: "Review" });
+  const { id } = await db.subagentRun.create({ data: { id: "sa_000000000012", chatId, runId: run.id,
+    title: "Review", task: "Inspect", background: true, status: "done", toolCallId: "launch", finishedAt: new Date() } });
+  const tools = await createChatToolSet({ chatId, modelRef: CHAT_MODEL_REF });
+  const answer = { stopped: false, waiting: false, finishReason: "stop", text: "Summary" };
+  const state = "output-available";
+  const launch = { toolName: "runSubagent", state, output: { id, status: "running", background: true } };
+  for (const [report, error, held, current, expected] of [
+    ["Note", "operation-denied", true, true, "blocked"],
+    ["Note", "operation-denied", true, false, "reported"],
+    ["Note", "awaiting-verification", true, false, "blocked"],
+    ["Note", "awaiting-verification", false, false, "unverified"],
+    [null, null, false, true, "unverified"],
+    ["  ", null, false, false, "unverified"],
+    ["Note", null, false, true, "reported"],
+  ] as const) {
+    await db.subagentRun.update({ where: { id }, data: { report, error, notRun: held ? [{ tool: "save", reason: "approval" }] : [] } });
+    const batch = await pendingSubagentReports(chatId, [], null, [], { manualRunIds: current ? [run.id, "resumed"] : ["later"] });
+    const operations = current ? [launch] : [];
+    const notice = classifyAnswer({ ...answer, operations, received: batch.ids, unverified: batch.unverified, blocked: batch.blocked });
+    assert.equal(notice.completion?.delivery, expected);
+    for (const input of [{ id }, { id, search: "unrelated" }]) {
+      const output = await tools.checkSubagents.execute!(input, { toolCallId: "read", messages: [] });
+      const read = { toolName: "checkSubagents", state, input, output };
+      assert.deepEqual(classifyAnswer({ ...answer, operations: [...operations, read] }).completion, notice.completion);
+    }
+  }
+  assert.equal((await readSubagent(chatId, id))?.report, "Note");
+  assert.equal((await db.subagentRun.findUniqueOrThrow({ where: { id } })).delivered, false);
+});
+
+test("a task follow-up owns a child's held action even when it reads the report without a launch or notice", async t => {
+  const { runInTurn } = await import("@/lib/models/call-slots");
+  const { releaseTaskReports } = await import("@/lib/agents/subagents");
+  const { runUnattendedTurn } = await import("@/lib/chat/unattended");
+  const { compactionsSettled } = await import("@/lib/chat/compaction");
+  t.after(() => compactionsSettled());
+  const { id: chatId } = await db.chat.create({ data: { title: "Task follow-up" } });
+  const taskRunId = "task-with-follow-up";
+  t.after(() => releaseTaskReports(taskRunId, false));
+  const child = await runInTurn({ ended: false, notify() {}, taskRunId }, () =>
+    startSubagent({ chatId, title: "Review", task: "Check", background: true,
+      modelRef: CHAT_MODEL_REF, parentToolCallId: "delegate", userText: [] }));
+  assert.equal((await child.outcome).status, "done");
+  // Isolate the explicit read. No pending preview or inherited completion
+  // can identify the task that owns the action in this reply.
+  await db.subagentRun.update({ where: { id: child.id }, data: { delivered: true, report: "Findings",
+    error: "operation-denied", notRun: [{ tool: "save", reason: "approval" }] } });
+  let read: { toolName: string; input: string } | undefined;
+  t.mock.method(languageModel, "doStream", async () => ({ stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+    const request = read;
+    read = undefined;
+    controller.enqueue({ type: "stream-start", warnings: [] });
+    if (request) controller.enqueue({ type: "tool-call", toolCallId: "read", ...request });
+    else {
+      controller.enqueue({ type: "text-start", id: "reply" });
+      controller.enqueue({ type: "text-delta", id: "reply", delta: "1" });
+      controller.enqueue({ type: "text-end", id: "reply" });
+    }
+    controller.enqueue({ type: "finish", finishReason: { unified: request ? "tool-calls" : "stop", raw: undefined },
+      usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } } });
+    controller.close();
+  } }) }));
+  for (const [owner, toolName, query] of [
+    [taskRunId, "checkSubagents", {}], [taskRunId, "checkSubagents", { search: "Findings" }],
+    [taskRunId, "analyzeReport", { operation: "count" }], ["different-task", "checkSubagents", {}],
+    [undefined, "checkSubagents", {}],
+  ] as const) {
+    read = { toolName, input: JSON.stringify({ id: child.id, ...query }) };
+    const outcome = await runUnattendedTurn({ chatId, taskRunId: owner, source: owner ? "task" : "chat",
+      text: "How many findings?", signal: new AbortController().signal });
+    assert.equal(outcome.delivery, owner === taskRunId ? "blocked" : "reported", toolName);
   }
 });
 

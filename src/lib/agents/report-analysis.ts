@@ -1,4 +1,4 @@
-import type { ReportAnalysisInput } from "@/tools/definitions/analyze-report";
+import { reportAnswerLimit, type ReportAnalysisInput } from "@/tools/definitions/analyze-report";
 import { InvalidRegexError, regexMatches } from "@/lib/project-files/ripgrep";
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
@@ -406,7 +406,7 @@ export async function analyzeReport(text: string, input: ReportAnalysisInput, si
   });
   const index = nth === undefined ? 0 : nth < 0 ? values.length + nth : nth - 1;
   const selected = operation === "select" && (nth !== undefined || values.length === 1) ? values[index] : undefined;
-  if (operation === "select" && (!selected?.value.trim() || selected.value.length > 256)) {
+  if (operation === "select" && (!selected?.value.trim() || selected.value.length > reportAnswerLimit)) {
     if (nth !== undefined && values.length && !selected) {
       const unit = extract ? (values.length === 1 ? "match" : "matches") : (values.length === 1 ? "row" : "rows");
       checks.push(`The ordinal is outside the filtered range (${values.length} filtered ${unit}).`);

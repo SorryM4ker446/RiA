@@ -154,6 +154,12 @@ then it stays waiting:
   leaves them waiting: the turn that resumes from the approval takes them again. A later
   turn reads a given report again with `checkSubagents`, by id; it is not written into
   the conversation's history.
+
+  Actions held for approval keep delivery blocked across approval steps in
+  the current reply and follow-ups within the same scheduled task.
+  A later manual question can use the body of an older
+  report when the only issue was a held action. Reading it grants no permission
+  to execute the action. An empty report cannot establish a verified result.
 - **After the turn.** A completed or failed background report can wake an
   idle conversation once its parent has saved a successful reply. Older
   reports with no link to a parent can still wake it. A stopped or interrupted

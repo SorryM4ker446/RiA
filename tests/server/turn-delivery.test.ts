@@ -8,6 +8,7 @@ import { deliveryEvidence, toolStepState } from "@/lib/chat/finish-reason";
 import type { UIMessage } from "ai";
 import type { PersistedAssistantToolItem } from "@/lib/ai/ui-message";
 import { reportDeliveryOperations } from "@/lib/chat/report-scan-recovery";
+import { operationKey } from "@/lib/chat/tool-outcome";
 
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
@@ -219,18 +220,62 @@ test("document and image reads verify terminal files within their workspace acro
   }
 });
 
-function scanDelivery(operations: Omit<PersistedAssistantToolItem, "toolCallId">[], unverified = false,
-  mode: "serial" | "parallel" | "missing" | "revised" = "serial") {
+function scanTranscript(operations: Omit<PersistedAssistantToolItem, "toolCallId">[], parallel = false) {
   const calls = operations.map(item => ({ ...item, toolCallId: "reused" }));
   const parts: UIMessage["parts"] = [];
   for (const call of calls) {
-    if (mode !== "parallel") parts.push({ type: "step-start" });
+    if (!parallel) parts.push({ type: "step-start" });
     parts.push({ type: "tool-analyzeReport", state: "input-available", toolCallId: call.toolCallId, input: call.input });
   }
+  return { calls, parts };
+}
+
+function scanDelivery(operations: Omit<PersistedAssistantToolItem, "toolCallId">[], unverified = false,
+  mode: "serial" | "parallel" | "missing" | "revised" = "serial") {
+  const { calls, parts } = scanTranscript(operations, mode === "parallel");
   const evidence = reportDeliveryOperations(calls, mode === "missing" ? [] : parts, mode === "revised"
     ? [{ id: "update", text: "check another field", state: "applied", toolCount: 1, started: [] }] : []);
   return deliveryEvidence(evidence, unverified);
 }
+
+test("an unchanged report retry needs a complete answer in the same request and preserves the original receipts", async () => {
+  const { analyzeReport } = await import("@/lib/agents/report-analysis");
+  const toolName = "analyzeReport", id = "ledger";
+  const input = { id, operation: "select" as const, where: ["posted"], verify: "wrong guess" };
+  const failed = { toolName, state: "output-error", input: { ...input, exactReply: true }, errorText: "unavailable" };
+  const scan = async (text: string) => ({ toolName, state: "output-available", input,
+    output: { id, status: "done", notRunCount: 0, ...await analyzeReport(text, input) } });
+  const ok = await scan("Posted A\nRefund B");
+  assert.equal(ok.output.verification?.matches, false);
+  assert.equal(scanDelivery([failed, ok]).delivery, "reported");
+  assert.equal(scanDelivery([{ ...failed, input: { ...input, where: ["POSTED"] } }, ok]).delivery, "reported");
+  for (const patch of [{ where: ["refund"] }, { id: "other" }, { verify: "another guess" }]) {
+    assert.equal(scanDelivery([{ ...failed, input: { ...input, ...patch } }, ok]).delivery, "unverified");
+  }
+  assert.equal(scanDelivery([failed, failed, ok]).delivery, "reported");
+  for (const mode of ["revised", "missing", "parallel"] as const) {
+    assert.equal(scanDelivery([failed, ok], false, mode).delivery, "unverified");
+  }
+  const ambiguous = await scan("Posted A\nPosted B");
+  assert.equal(ambiguous.output.answer, null);
+  assert.equal(scanDelivery([failed, ambiguous]).delivery, "unverified");
+  assert.equal(scanDelivery([failed, { ...ambiguous, output: { ...ambiguous.output, answer: "Posted A" } }]).delivery, "unverified");
+  assert.equal(scanDelivery([failed, { ...ok, dynamic: true }]).delivery, "unverified");
+  assert.equal(operationKey(toolName, failed.input), operationKey(toolName, input));
+  const malformed = { ...input, exactReply: "yes" };
+  assert.notEqual(operationKey(toolName, malformed), operationKey(toolName, input));
+  assert.equal(scanDelivery([{ ...failed, input: malformed }, ok]).delivery, "unverified");
+
+  const { calls, parts } = scanTranscript([failed, ok]);
+  const original = structuredClone(calls);
+  const update = { id: "update", text: "new scope", started: [], state: "applied" as const };
+  assert.deepEqual(reportDeliveryOperations(calls, parts, [{ ...update, toolCount: 0 }]), [original[1]]);
+  for (const toolCount of [undefined, 1, 3]) {
+    assert.deepEqual(reportDeliveryOperations(calls, parts, [{ ...update, toolCount }]), original);
+  }
+  assert.deepEqual(reportDeliveryOperations(calls, parts.slice(2)), original);
+  assert.deepEqual(calls, original);
+});
 
 test("a rejected report expression needs a later completed scan on the same source and filters", () => {
   const input = { id: "ledger", operation: "sum", after: "start", where: ["posted", "bus"], extract: "(?<= )\\d+" };
@@ -249,8 +294,13 @@ test("a rejected report expression needs a later completed scan on the same sour
   assert.equal(scanDelivery([ok, error], false, "parallel").delivery, "unverified");
   assert.equal(scanDelivery([error, ok], false, "revised").delivery, "unverified");
   assert.equal(scanDelivery([error, ok], false, "missing").delivery, "unverified");
-  assert.equal(scanDelivery([{ ...error, input: fixed, errorText: "unavailable" },
-    { ...ok, input: { ...fixed, retryExtract: undefined } }]).delivery, "reported");
+  assert.equal(scanDelivery([error, { ...ok, input: { ...input, retryExtract: true } }]).delivery, "unverified");
+  const transient = { ...error, input: fixed, errorText: "unavailable" };
+  const retried = { ...ok, input: { ...fixed, retryExtract: undefined } };
+  assert.equal(scanDelivery([transient, retried]).delivery, "reported");
+  assert.equal(scanDelivery([error, transient, retried]).delivery, "reported");
+  assert.equal(scanDelivery([error, { ...transient, input: retried.input }, retried]).delivery, "unverified");
+  assert.equal(scanDelivery([error, transient, { ...retried, input: { ...retried.input, where: ["posted"] } }]).delivery, "unverified");
   assert.equal(scanDelivery([error, { ...ok, input: { ...fixed, retryExtract: undefined, extract: "[0-9]+ USD" } }]).delivery, "unverified");
   const malformed = { ...error, input: { ...input, records: "\n" },
     errorText: JSON.stringify({ error: { code: "VALIDATION_ERROR", details: { reason: "invalid-report-input" } } }) };
@@ -266,12 +316,15 @@ test("a rejected report expression needs a later completed scan on the same sour
   assert.equal(scanDelivery([ok, error]).delivery, "unverified");
   assert.equal(scanDelivery([error, ok], true).delivery, "unverified");
   assert.equal(scanDelivery([error, { ...error, state: "output-denied" }, ok]).delivery, "blocked");
-  for (const patch of [{ where: ["posted"] }, { id: "other" }, { after: "next" }, { extract: undefined }, { operation: "select" }]) {
+  for (const patch of [{ where: ["posted"] }, { id: "other" }, { after: "next" }, { extract: undefined }, { operation: "select" },
+    { before: "end" }, { records: "booked" }, { includeBounds: "after" }, { previous: ["ok"] }, { next: ["ok"] }, { exclude: ["void"] }]) {
     const request = { ...fixed, ...patch };
     assert.equal(scanDelivery([error, { ...ok, input: request, output: { ...output, id: request.id, operation: request.operation } }]).delivery, "unverified");
   }
-  for (const patch of [{ status: "running" }, { id: "other" }, { answer: null }, { answer: "" }, { operation: "select" },
-    { status: "failed" }, { skipped: true }, { error: "failed" }, { scope: undefined }]) {
+  for (const patch of [{ status: "running" }, { id: "other" }, { answer: null }, { answer: "" }, { answer: "unknown" }, { operation: "select" },
+    { status: "failed" }, { skipped: true }, { error: "failed" }, { notRunCount: undefined }, { notRunCount: -1 }, { scope: undefined },
+    { scope: { values: 2 } }, { scope: { ...output.scope, records: 1 } }, { scope: { ...output.scope, values: -1 } },
+    { scope: { ...output.scope, values: 1 } }, { scope: { records: 3, qualifyingLines: 0, values: 0 } }]) {
     assert.equal(scanDelivery([error, changed(patch)]).delivery, "unverified");
   }
   for (const other of [{ ...error, input: { ...input, id: "other" } }, { ...error, errorText: "invalid-report-extract" },
@@ -293,11 +346,31 @@ test("correcting the shape of a refused report argument preserves the requested 
     assert.equal(scanDelivery([refused(patch, "other"), ok]).delivery, "unverified");
   }
   const withMarker = { ...ok, input: { ...input, records: "Lot " } };
+  assert.equal(scanDelivery([refused({ where: "lot" }), { ...ok, input: { ...input, splitOn: "/|,/" } }]).delivery, "reported");
+  for (const patch of [{ splitOn: ",/" }, { equals: "r" }]) {
+    assert.equal(scanDelivery([refused({ where: "lot" }), { ...ok, input: { ...input, ...patch } }]).delivery, "unverified");
+  }
   assert.equal(scanDelivery([refused({ records: "\n" }), withMarker]).delivery, "unverified");
   assert.equal(scanDelivery([refused({ where: "lot" }), withMarker]).delivery, "unverified");
   for (const patch of [{ records: "Lot\n" }, { records: "\n", exclude: [] }, { where: "other" }, { where: ["lot"], equals: "" },
     { id: "", records: "\n" }, { operation: "count", nth: 1 }, { other: [], where: "lot" }]) {
     assert.equal(scanDelivery([refused(patch), ok]).delivery, "unverified");
+  }
+});
+
+test("a complete report count can be zero, and a distinct count can be smaller than the number of values", async () => {
+  const { analyzeReport } = await import("@/lib/agents/report-analysis");
+  const id = "lots", toolName = "analyzeReport";
+  for (const operation of ["count", "distinct"] as const) {
+    const input = { id, operation, where: ["lot"] };
+    const failed = { toolName, state: "output-error", input: { ...input, where: "lot" },
+      errorText: JSON.stringify({ error: { code: "VALIDATION_ERROR", details: { reason: "invalid-report-input" } } }) };
+    for (const body of ["none", "lot B\nlot B"]) {
+      const output = { id, status: "done", notRunCount: 0, ...await analyzeReport(body, input) };
+      const scan = { toolName, state: "output-available", input, output };
+      assert.equal(scanDelivery([failed, scan]).delivery, "reported");
+      assert.equal(scanDelivery([failed, { ...scan, output: { ...output, answer: "3" } }]).delivery, "unverified");
+    }
   }
 });
 

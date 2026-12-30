@@ -114,6 +114,13 @@ function supportedSearchPages(operations: Operation[]) {
   return completed;
 }
 
+// Search and fragment receipts omit the body. A valid search without
+// matches is different from a search of a missing report.
+function agentReportMissing(tool: string, value: Record<string, unknown>) {
+  return (tool === "checkSubagents" || tool === "runSubagent") && value.status === "done"
+    && (value.emptyReport === true || ("report" in value && (typeof value.report !== "string" || !value.report.trim())));
+}
+
 /** A successful repeat can resolve the same operation, never a different one.
  * Reported means a report exists. Its semantic correctness needs independent evidence. */
 export function deliveryEvidence(operations: Operation[], unverified = false, received: readonly string[] = []): Completion {
@@ -178,6 +185,7 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
     if (state === "output-available" && ["editProjectFile", "editProjectFiles", "organizeProjectFile",
       "editExternalProjectFile", "organizeExternalProjectFile"].includes(toolName)) artifacts.edit(input, value);
     const key = operationKey(toolName, input);
+    if (agentReportMissing(toolName, value)) unverified = true;
     const agent = toolName === "runSubagent" || reading;
     if (agent) {
       const id = typeof value.id === "string" ? value.id : key;
@@ -201,7 +209,12 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
     if (state !== "output-available" || output === undefined || toolStepState(toolName, output) !== "done"
       || receipt === "partial" || receipt === "scheduled" || failedOperation(toolName, value, receipt)
       || (agent && ((value.error && !previousHold) || value.status === "interrupted"))) {
-      unresolved.add(key);
+      // A second child with the same brief cannot repair a finished child's
+      // failure. A failed launch without an ID can still be retried. Only the
+      // scan policy can link report errors to a later verified correction.
+      if ((toolName === "runSubagent" && typeof value.id === "string" && value.id)
+        || (toolName === "analyzeReport" && state === "output-error")) unverified = true;
+      else unresolved.add(key);
       continue;
     }
     unresolved.delete(key);
@@ -225,14 +238,16 @@ export function deliveryEvidence(operations: Operation[], unverified = false, re
 
 export function classifyAnswer(input: {
   stopped: boolean; errorCode?: string; refusal?: string | null; waiting: boolean; finishReason: unknown;
-  text: string; operations: Operation[]; unverified?: boolean; received?: readonly string[];
+  text: string; operations: Operation[]; unverified?: boolean; blocked?: boolean; received?: readonly string[];
 }): TurnResult {
   if (input.stopped) return { outcome: "stopped", completion: { delivery: "stopped", reason: "stopped-by-user" } };
   if (input.refusal) return { outcome: "failed", errorCode: input.refusal, completion: { delivery: "incomplete", reason: input.refusal } };
   if (!input.errorCode && input.waiting) return { outcome: "waiting_approval", completion: {
     delivery: "waiting_approval", reason: "awaiting-approval", ...(input.unverified ? { missingEvidence: true } : {}),
+    ...(input.blocked ? { heldActions: true } : {}),
   } };
   const failure = input.errorCode ? (input.errorCode === "CONTEXT_LIMIT" ? "context-limit" : "provider-error") : reportFailure(input.finishReason, input.text);
   if (failure) return { outcome: "failed", errorCode: input.errorCode ?? "UPSTREAM_FAILED", completion: { delivery: "incomplete", reason: failure } };
+  if (input.blocked) return { outcome: "succeeded", completion: { delivery: "blocked", reason: "operation-denied" } };
   return { outcome: "succeeded", completion: deliveryEvidence(input.operations, input.unverified, input.received) };
 }

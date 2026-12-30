@@ -3,6 +3,7 @@ import { z } from "zod";
 const literal = z.string().min(1).max(120).refine(value => !!value.trim() && !/[\r\n]/.test(value),
   "Use a nonblank literal on one line.");
 const conditions = z.array(literal).min(1).max(8).optional();
+export const reportAnswerLimit = 256;
 const singleLineText = (value: string) => !/[\0\r\n\uD800-\uDFFF]/u.test(value);
 
 export const analyzeReportInput = z.strictObject({
@@ -22,7 +23,7 @@ export const analyzeReportInput = z.strictObject({
   equals: literal.refine(singleLineText).optional(),
   splitOn: z.string().min(1).max(32).refine(singleLineText).optional()
     .describe("count + equals only. Split on each character, trim items. Include field separators."),
-  verify: z.string().min(1).max(256).refine(value => !!value.trim()).optional().describe("Candidate value to check."),
+  verify: z.string().min(1).max(reportAnswerLimit).refine(value => !!value.trim()).optional().describe("Candidate value to check."),
   exactReply: z.boolean().optional().describe("User requires only this value verbatim."),
 }).refine(q => !q.retryExtract || !!q.extract, "retryExtract requires the corrected extract pattern.")
   .refine(q => q.nth === undefined || (q.operation === "select" && q.nth !== 0), "nth requires select and starts at 1 or -1.")

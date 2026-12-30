@@ -135,13 +135,36 @@ export function approvalProgress(message: UIMessage, outputs: ReadonlyMap<string
 
 /** Only a full lookup delivers both the report and its pending actions.
  * Search results and JSON fragments still need the background notice. */
+function checkedReportId(output: unknown) {
+  const value = output as { id?: unknown; background?: unknown; status?: unknown; report?: unknown; notRun?: unknown } | null;
+  return typeof value?.id === "string" && value.background === true && typeof value.status === "string"
+    && value.status !== "running" && (typeof value.report === "string" || value.report === null)
+    && Array.isArray(value.notRun) ? value.id : undefined;
+}
+
 export function checkedReports(messages: ModelMessage[]) {
   const last = messages.at(-1);
   return last?.role === "tool" ? last.content.flatMap(part => {
     if (part.type !== "tool-result" || part.toolName !== "checkSubagents" || part.output.type !== "json") return [];
-    const value = part.output.value as { id?: string; background?: boolean; status?: string; notRun?: unknown[] } | null;
-    return value?.id && value.background && value.status !== "running" && Array.isArray(value.notRun) ? [value.id] : [];
+    const id = checkedReportId(part.output.value);
+    return id ? [id] : [];
   }) : [];
+}
+
+/** A report can finish during a lookup, before it ever appears in a notice.
+ * Use receipts from this saved reply only, without marking them delivered. */
+export function approvalReportIds(message: UIMessage) {
+  if (message.role !== "assistant") return;
+  const seen = new Set<string>(), ids = new Set<string>();
+  for (const part of message.parts) {
+    if (!("toolCallId" in part)) continue;
+    if (!part.toolCallId || seen.has(part.toolCallId)) return;
+    seen.add(part.toolCallId);
+    if (part.type !== "tool-checkSubagents" || part.state !== "output-available" || !completedToolName(part)) continue;
+    const id = checkedReportId(part.output);
+    if (id && (part.input as { id?: unknown } | undefined)?.id === id) ids.add(id);
+  }
+  return ids;
 }
 
 /** Conversation-specific evidence and instructions. Nothing here reads

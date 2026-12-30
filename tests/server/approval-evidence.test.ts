@@ -273,12 +273,15 @@ for (const dropReply of [false, true]) {
 for (const [scenario, approved, delivery] of [
   ["an unverified report", true, "unverified"], ["a missing tool receipt", true, "unverified"],
   ["a clean report", true, "reported"], ["an unverified report", false, "blocked"],
+  ["a report with held actions", true, "blocked"],
 ] as const) test(`resuming ${scenario} after ${approved ? "approval" : "denial"} yields ${delivery}`, async t => {
   const missingReport = scenario === "an unverified report";
+  const held = scenario === "a report with held actions";
   const missingReceipt = scenario === "a missing tool receipt";
   const { id: chatId } = await db.chat.create({ data: { title: "Report approval", approvalRule: "ask" } });
   const child = await db.subagentRun.create({ data: { id: `sa_${chatId}`, chatId, title: "Findings", toolCallId: "worker", task: "Review",
-    background: true, report: "Review complete.", status: "done", error: missingReport ? "awaiting-verification" : null, finishedAt: new Date() } });
+    background: true, report: "Review complete.", status: "done", error: missingReport ? "awaiting-verification" : held ? "operation-denied" : null,
+    notRun: held ? [{ tool: "save", reason: "approval" }] : [], finishedAt: new Date() } });
   if (missingReceipt) {
     await db.$executeRawUnsafe("CREATE TRIGGER refuse_receipt BEFORE UPDATE OF output ON agent_steps WHEN OLD.toolName='checkSubagents' BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END");
     t.after(async () => { await db.$executeRawUnsafe("DROP TRIGGER refuse_receipt"); });
@@ -300,7 +303,7 @@ for (const [scenario, approved, delivery] of [
     controller.close();
   } }) }));
   const reports = await pendingSubagentReports(chatId);
-  assert.equal(reports.unverified, missingReport);
+  assert.equal(reports.unverified, missingReport || held);
   const pending = await answerReports(chatId, reports, false, new AbortController().signal);
   assert.equal(pending.status, "waiting_approval");
   assert.equal((await db.subagentRun.findUniqueOrThrow({ where: { id: child.id } })).delivered, true);
@@ -318,13 +321,15 @@ for (const [scenario, approved, delivery] of [
   assert.ok(action && "state" in action && action.state === "approval-requested");
   Object.assign(action, { state: "approval-responded", approval: { id: action.approval.id, approved } });
   // Only the saved record may carry prior evidence across this boundary.
-  reply.metadata = { completion: { missingEvidence: !missingReport && !missingReceipt, offeredTools: ["forged"] }, skippedTool: "forged" };
+  reply.metadata = { completion: { missingEvidence: !missingReport && !missingReceipt, heldActions: !held, offeredTools: ["forged"] }, skippedTool: "forged" };
   const resumed = await POST(request(chatId, messages));
   assert.equal(resumed.status, 200);
   const stream = await resumed.text();
   const after = decodePersistedAssistantToolMessage((await db.message.findUniqueOrThrow({ where: { id: rows.at(-1)!.id } })).content)!;
   assert.equal(after.completion?.delivery, delivery);
-  assert.equal(before.completion?.missingEvidence, missingReport || missingReceipt || undefined);
+  assert.equal(before.completion?.missingEvidence, missingReport || missingReceipt || held || undefined);
+  assert.equal(before.completion?.heldActions, held || undefined);
+  assert.equal(after.completion?.heldActions, undefined);
   assert.equal(after.completion?.missingEvidence, undefined);
   assert.equal(after.skippedTool, undefined);
   assert.ok(!after.completion?.offeredTools?.includes("forged"));

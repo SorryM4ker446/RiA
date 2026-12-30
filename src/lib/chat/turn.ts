@@ -4,6 +4,7 @@ import { memoryForRequest, readMemoryDocument } from "@/lib/memory/document";
 import { prepareChatPersistence } from "@/lib/chat/persistence";
 import type { ChatRequest } from "@/lib/chat/request";
 import { streamChatResponse } from "@/lib/chat/stream";
+import type { ReportEvidence } from "@/lib/agents/report-status";
 import { finishRun, startRun } from "@/lib/agent/runs";
 import { notifyObserver } from "@/lib/agent/observer";
 import { appliedInstructions } from "./steering";
@@ -43,7 +44,7 @@ import { readRestartEvidence } from "@/lib/chat/restart-evidence";
  * The runtime consumes the result independently of the page's subscription.
  */
 /** deliverSubagents: background sub-agent reports the new message carries, given to the conversation only if it is saved. */
-export async function answerChatRequest(input: ChatRequest, signal: AbortSignal, options: { unverifiedReports?: boolean; unattendedReport?: boolean; callSource?: CallSource; requestNote?: string; deliverSubagents?: string[] } = {}) {
+export async function answerChatRequest(input: ChatRequest, signal: AbortSignal, options: { reportEvidence?: ReportEvidence; unattendedReport?: boolean; callSource?: CallSource; requestNote?: string; deliverSubagents?: string[] } = {}) {
   const { body, modelRef } = input;
   // Checked against the provider the chosen model actually belongs to. Naming
   // OpenRouter here refused every DeepSeek-only install before it could say so,
@@ -213,7 +214,7 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
 
   const stage = { id: run?.id ?? randomUUID(), chatId: conversation.chat.id, scheduled };
   const execution = await withUsageStage(stage, async () => streamChatResponse({
-    usageId: stage.id, unverifiedReports: options.unverifiedReports, unattended,
+    usageId: stage.id, reportEvidence: options.reportEvidence, unattended,
     input, conversation, systemPrompt, skillIndex: toolsEnabled ? createPluginSkillIndex(skills) : undefined,
     inlineSkills: invocation?.inlineSkills, projectInstructions, restartEvidence, toolsEnabled, signal: signal, chosenTool: invocation?.toolId ?? null,
     historyAttachments, historyMessages, resumedRecords, projectGrantId: selectedWorkspace?.id,

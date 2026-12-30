@@ -413,8 +413,9 @@ export async function claimToolApproval(chatId: string, message: UIMessage, hist
   }
   if (!persisted.tools.some(tool => tool.state === "approval-requested")) {
     const denied = persisted.tools.some(tool => tool.approval?.approved === false);
-    persisted.completion = { ...previous, missingEvidence: undefined, delivery: denied ? "blocked" : "unverified",
-      reason: denied ? "operation-denied" : "awaiting-verification" };
+    const blocked = denied || previous?.heldActions;
+    persisted.completion = { ...previous, missingEvidence: undefined, heldActions: undefined, delivery: blocked ? "blocked" : "unverified",
+      reason: blocked ? "operation-denied" : "awaiting-verification" };
   }
   // Preflight can outlive the history it checked. Rewrites change the revision,
   // while an append only advances the tail. Require both in the claim itself.
@@ -441,6 +442,7 @@ export async function claimToolApproval(chatId: string, message: UIMessage, hist
   return {
     runIds: [...new Set([...(persisted.runIds ?? []), ...(persisted.runId ? [persisted.runId] : [])])],
     ...(previous?.missingEvidence ? { missingEvidence: previous.missingEvidence } : {}),
+    ...(previous?.heldActions ? { heldActions: previous.heldActions } : {}),
     ...(previous?.offeredTools ? { offeredTools: previous.offeredTools } : {}),
     ...(persisted.skippedTool ? { skippedTool: persisted.skippedTool } : {}),
     ...(persisted.progressBoundary ? { progressBoundary: persisted.progressBoundary } : {}),
@@ -470,7 +472,7 @@ export async function declineToolApprovals(chatId: string, messageId: string, re
     tool.state = "output-denied";
     tool.approval = { ...tool.approval!, approved: false, reason };
   }
-  persisted.completion = { ...persisted.completion, missingEvidence: undefined, delivery: "blocked", reason: "operation-denied" };
+  persisted.completion = { ...persisted.completion, missingEvidence: undefined, heldActions: undefined, delivery: "blocked", reason: "operation-denied" };
   // Guarded on the content read, so a decision made at the same moment elsewhere wins once.
   const declined = await db.message.updateMany({
     where: { id: existing.id, content: existing.content },

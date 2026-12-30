@@ -67,7 +67,7 @@ export function operationInput(tool: string, input: unknown) {
       const value = query[key];
       // The repair declaration links attempts without changing a scan.
       if (tool === "analyzeReport" && key === "retryExtract" && typeof value === "boolean" && query.extract) return [];
-      if (tool === "analyzeReport" && key === "exactReply") return [];
+      if (tool === "analyzeReport" && key === "exactReply" && typeof value === "boolean") return [];
       if (tool === "checkSubagents" && value === 0 && query.id
         && (key === "offset" && query.search === undefined || key === "searchOffset" && query.search)) return [];
       // Each list is a conjunction (or a set of exclusions). Its position

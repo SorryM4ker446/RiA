@@ -4,6 +4,7 @@ import { storedFromSummary } from "@/lib/chat/model-context";
 import { parseChatRequest } from "@/lib/chat/request";
 import { answerChatRequest } from "@/lib/chat/turn";
 import type { Completion, TurnResult } from "./turn-result";
+import type { ReportEvidence } from "@/lib/agents/report-status";
 import { holdTurn, isTurnLive, waitForTurnEnd, type TurnSource } from "@/lib/chat/live-turns";
 import { ReportsAlreadyDelivered, pendingSubagentReports, releaseTaskReports, scheduledReportBatch, stopTaskSubagents, undeliveredSubagentReports, waitForTaskSubagents, type PendingReports } from "@/lib/agents/subagents";
 import type { MessageNotice } from "@/lib/chat/invocation-schema";
@@ -53,7 +54,7 @@ export async function runUnattendedTurn(params: {
   taskRunId?: string;
   /** Reserve the turn before publishing a new task conversation or spending its daily place. */
   admitRun?: (signal: AbortSignal) => Promise<boolean>;
-  unverifiedReports?: boolean;
+  reportEvidence?: ReportEvidence;
   /** The message is an automatic notice, not something the user said; the conversation shows it as one. */
   notice?: MessageNotice;
   /** Background sub-agent reports the message carries; they count as given only once it is saved. */
@@ -88,7 +89,7 @@ export async function runUnattendedTurn(params: {
             messages: [...messages.slice(-(SENT_MESSAGES - 1)), { id: generateId(), role: "user", parts: [{ type: "text", text: params.text }], ...(params.notice ? { metadata: { notice: params.notice } } : {}) }],
           });
           signal.throwIfAborted();
-          return answerChatRequest(input, signal, { unverifiedReports: params.unverifiedReports, unattendedReport: params.source === "task" && !!params.deliverSubagents, callSource: params.callSource, requestNote: params.requestNote, deliverSubagents: params.deliverSubagents });
+          return answerChatRequest(input, signal, { reportEvidence: params.reportEvidence, unattendedReport: params.source === "task" && !!params.deliverSubagents, callSource: params.callSource, requestNote: params.requestNote, deliverSubagents: params.deliverSubagents });
         }, { waitForResult: true, taskRunId: params.taskRunId,
           noticeReports: params.taskRunId ? undefined : params.deliverSubagents,
           source: params.source ?? "task", outer: params.signal, settle: markTurnAnswered });
@@ -116,7 +117,7 @@ export function answerReports(chatId: string, reports: PendingReports, task: boo
     chatId, text: reports.text, signal, taskRunId, source: task ? "task" : "chat",
     callSource: scheduledReportBatch(reports, task) ? "scheduled" : "chat",
     notice: { kind: "subagents", titles: reports.titles.slice(0, 50).map(title => title.slice(0, 80)) },
-    deliverSubagents: reports.ids, unverifiedReports: reports.unverified,
+    deliverSubagents: reports.ids, reportEvidence: { unverified: reports.unverified, blocked: reports.blocked },
   });
 }
 
@@ -138,6 +139,7 @@ export async function runTaskWithReports(params: Parameters<typeof runUnattended
       // denied actions from earlier turns still need independent evidence.
       if (outcome.delivery === "blocked" || (outcome.delivery === "unverified" && outcome.reason !== "awaiting-subagents")) {
         reports.unverified = true;
+        reports.blocked ||= outcome.delivery === "blocked";
       }
       const answered = await answerReports(chatId, reports, true, signal, taskRunId);
       if (answered.reportSelectionChanged) continue;

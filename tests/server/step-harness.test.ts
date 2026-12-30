@@ -5,7 +5,7 @@ import { createStepHarness } from "@/lib/agent/step-harness";
 import type { ToolStep } from "@/lib/agent/tool-progress";
 import { analyzeReport } from "@/lib/agents/report-analysis";
 import { reportPreview, searchReport } from "@/lib/agents/report-context";
-import { approvalProgress, checkedReports, createAnswerHarness } from "@/lib/chat/answer-harness";
+import { approvalProgress, approvalReportIds, checkedReports, createAnswerHarness } from "@/lib/chat/answer-harness";
 import { createStepContext } from "@/lib/chat/step-context";
 import { contextBudget, estimateContextTokens, estimateTextTokens } from "@/lib/models/context-budget";
 import { ApiError } from "@/lib/server/api-error";
@@ -884,4 +884,23 @@ test("only a complete background lookup can replace a pending report notice", ()
     { ...result, output: { type: "json", value: { ...done, id: "last", offset: 4, fragment: "end", notRunCount: 1 } } },
     { ...result, output: { type: "json", value: { ...done, id: "live", status: "running" } } },
   ] }]), ["full"]);
+});
+
+test("approval replay recognizes only complete, unambiguous background reads from this reply", () => {
+  const read = (id: string, toolCallId = id) => ({
+    type: "tool-checkSubagents" as const, state: "output-available" as const, toolCallId, input: { id },
+    output: { id, background: true, status: "done", report: "Done", notRun: [] },
+  });
+  const reply: UIMessage = { id: "pending", role: "assistant", parts: [
+    read("full"), read("full", "again"),
+    { ...read("different"), input: { id: "other" } },
+    { ...read("running"), output: { ...read("running").output, status: "running" } },
+    { ...read("partial"), output: { id: "partial", background: true, status: "done", fragment: "part" } },
+    { ...read("missing"), output: { id: "missing", background: true, status: "done", notRun: [] } },
+    { ...read("incomplete"), output: { id: "incomplete", background: true, status: "done", report: "Done" } },
+    { ...read("preview"), preliminary: true },
+  ] };
+  assert.deepEqual(approvalReportIds(reply), new Set(["full"]));
+  reply.parts.push(read("ambiguous", "again"));
+  assert.equal(approvalReportIds(reply), undefined);
 });

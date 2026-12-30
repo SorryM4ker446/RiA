@@ -198,7 +198,8 @@ const TOOL_CATALOG = {
           reportCursors?.issued?.(view.id, input.search, page.nextSearchOffset);
         }
         return { id: view.id, previousId: view.previousId, contextInfo: view.contextInfo, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep, toolCalls: view.toolCalls,
-          ...(view.status === "running" ? {} : { ...page, error: view.error }) };
+          ...(view.status === "running" ? {} : { ...page, error: view.error,
+            ...(view.status === "done" && !view.report?.trim() ? { emptyReport: true } : {}) }) };
       }
       return { subagents: (await listSubagents(chatId)).map(view => ({ id: view.id, previousId: view.previousId, contextInfo: view.contextInfo, title: view.title, status: view.status, background: view.background, seconds: seconds(view), currentStep: view.currentStep, toolCalls: view.toolCalls })) };
     },

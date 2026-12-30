@@ -4,7 +4,7 @@ import { mkdtemp, realpath, rmdir } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { after, beforeEach, test } from "node:test";
 import type { LanguageModelV3CallOptions, LanguageModelV3GenerateResult, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
@@ -26,6 +26,7 @@ const { getTerminalSession, forgetTerminalSessions } = await import("@/lib/termi
 const root = await realpath(await mkdtemp(join(tmpdir(), "ria-command-progress-")));
 const grant = await createGrant({ path: root });
 await seedTestModelPreferences(db);
+beforeEach(() => { globalThis.__riaRateLimitStore?.clear(); });
 after(async () => {
   await compactionsSettled();
   await revokeGrant(grant.id);
@@ -44,11 +45,14 @@ const request = (chatId: string, decision?: unknown) => new NextRequest("http://
   body: JSON.stringify({ chatId, storedHistory: true, messages: decision ? [question, decision] : [question] }),
 });
 
-for (const mode of ["full", "auto", "ask", "scheduled", "child", "ask after report", "ask after legacy update"] as const) {
+for (const mode of ["full", "auto", "ask", "scheduled", "child", "ask after report", "ask after full report lookup",
+  "ask after mixed reports", "ask after update", "ask after legacy update"] as const) {
   test(`a stable task permits at most four consecutive identical command failures under ${mode}`, async t => {
     t.mock.method(console, "info", () => {});
     const manual = mode.startsWith("ask");
-    const expected = mode === "ask after report" || mode === "ask after legacy update" ? 6 : 4;
+    const lookup = mode === "ask after full report lookup" || mode === "ask after mixed reports";
+    const newReport = mode === "ask after report" || mode === "ask after mixed reports";
+    const expected = newReport || mode === "ask after legacy update" ? 6 : mode === "ask after update" ? 5 : 4;
     const script = mode === "auto" ? "echo blocked; exit 7" : "exit 7";
     const { id: chatId } = await db.chat.create({ data: { title: task, workspaceGrantId: grant.id,
       approvalRule: manual ? "ask" : mode === "auto" ? mode : "full" } });
@@ -75,10 +79,20 @@ for (const mode of ["full", "auto", "ask", "scheduled", "child", "ask after repo
       return { content: [{ type: "text", text: JSON.stringify({ verdicts: [{ id: 1, decision: "allow", reason: "Review " + reviews }] }) }],
         finishReason: { unified: "stop", raw: "stop" }, usage, warnings: [] };
     });
+    let checked = false;
     t.mock.method(languageModel, "doStream", async (options: LanguageModelV3CallOptions) => ({
-      stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      stream: new ReadableStream<LanguageModelV3StreamPart>({ async start(controller) {
         controller.enqueue({ type: "stream-start", warnings: [] });
-        controller.enqueue(command(options));
+        if (lookup && !checked) {
+          // The report finishes after step preparation. The full lookup is its first receipt.
+          checked = true;
+          const id = "sa_" + chatId;
+          await db.subagentRun.create({ data: {
+            id, title: "Source", task, chatId, toolCallId: "source",
+            background: true, status: "done", finishedAt: new Date(), report: "Already checked",
+          } });
+          controller.enqueue({ type: "tool-call", toolName: "checkSubagents", toolCallId: "read", input: JSON.stringify({ id }) });
+        } else controller.enqueue(command(options));
         controller.enqueue({ type: "finish", finishReason, usage });
         controller.close();
       } }),
@@ -99,16 +113,17 @@ for (const mode of ["full", "auto", "ask", "scheduled", "child", "ask after repo
         const saved = decodePersistedAssistantToolMessage(row.content)!;
         const pending = saved.tools.filter(tool => tool.state === "approval-requested");
         assert.equal(pending.length, 1);
-        assert.equal(saved.tools.filter(tool => tool.state === "output-available").length, i);
+        assert.equal(saved.tools.filter(tool => tool.state === "output-available").length, i + Number(lookup));
         assert.equal(launches, i, "an approval is required for every attempt");
         const [tool] = pending;
-        if (mode === "ask after report" && i === 1) await db.subagentRun.create({ data: {
-          id: "sa_" + chatId, title: "Source", task, chatId, toolCallId: "source",
+        if (newReport && i === 1) await db.subagentRun.create({ data: {
+          id: "sa_new_" + chatId, title: "Source", task, chatId, toolCallId: "new-source",
           background: true, status: "done", finishedAt: new Date(), report: "New input arrived",
         } });
-        if (mode === "ask after legacy update" && i === 1) {
-          // Older versions recorded the applied update without a tool position.
-          const steering = [{ id: crypto.randomUUID(), state: "applied" as const, started: [], text: "Check again." }];
+        if ((mode === "ask after legacy update" || mode === "ask after update") && i === 1) {
+          // The second command was proposed after the revision. Older replies lack its position.
+          const steering = [{ id: crypto.randomUUID(), state: "applied" as const, started: [], text: "Check again.",
+            ...(mode === "ask after update" ? { toolCount: 1 } : {}) }];
           await db.message.update({ where: { id: row.id }, data: { content: encodePersistedAssistantToolMessage({ ...saved, steering }) } });
         }
         const decision = { id: row.clientMessageId ?? row.id, role: "assistant", parts: [{
@@ -130,7 +145,12 @@ for (const mode of ["full", "auto", "ask", "scheduled", "child", "ask after repo
     assert.equal(reviews, mode === "auto" ? 4 : 0);
     assert.equal(calls.length, expected + 1);
     for (const call of calls.slice(0, -2)) assert.doesNotMatch(JSON.stringify(call.prompt), /three times|Finish now/);
-    if (mode === "ask after report") assert.match(JSON.stringify(calls[2].prompt), /New input arrived/);
+    if (newReport) assert.match(JSON.stringify(calls[2].prompt), /New input arrived/);
+    if (lookup) {
+      assert.match(JSON.stringify(calls[0].prompt.filter(part => part.role === "tool")), /Already checked/);
+      assert.match(JSON.stringify(calls[1].prompt), /Automatic notice from RiA.*Already checked/);
+      if (newReport) assert.match(JSON.stringify(calls[2].prompt), /Automatic notice from RiA.*Already checked.*New input arrived/);
+    }
     assert.match(JSON.stringify(calls.at(-2)!.prompt), /three times/);
     assert.ok(calls.at(-2)!.tools?.some(tool => tool.name === "runTerminalCommand"));
     assert.match(JSON.stringify(calls.at(-1)!.prompt), /Finish now/);
@@ -140,9 +160,9 @@ for (const mode of ["full", "auto", "ask", "scheduled", "child", "ask after repo
     const saved = manual ? decodePersistedAssistantToolMessage((await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } })).content)! : undefined;
     if (saved) {
       assert.equal(saved.progressBoundary, undefined);
-      if (mode === "ask after legacy update") {
+      if (mode === "ask after legacy update" || mode === "ask after update") {
         assert.equal(saved.steering?.[0]?.text, "Check again.");
-        assert.equal(saved.steering?.[0]?.toolCount, undefined);
+        assert.equal(saved.steering?.[0]?.toolCount, mode === "ask after update" ? 1 : undefined);
       }
       assert.ok(!saved.tools.some(tool => tool.state === "approval-requested"));
     }
