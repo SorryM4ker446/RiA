@@ -98,6 +98,11 @@ function summarizeToolResult(toolId: string, output: unknown) {
     if (image) return image;
   }
   const summary = summarizeForRecord(output);
+  // A restart can recover the step before the assistant message exists.
+  // Only the save receipt confirms whether a JS/TS check was skipped.
+  if (toolId === "editProjectFile" && (output as { diagnostics?: { deferred?: unknown } } | null)?.diagnostics?.deferred === true) {
+    summary.diagnosticsDeferred = true;
+  }
   // A log search echoes the query even when it found nothing. Keep the
   // returned positions in the run record without copying the log text.
   if (toolId === "readTerminalLog" && output && typeof output === "object"

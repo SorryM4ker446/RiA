@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import type { Prisma } from "@prisma/client";
+import { asSchema } from "ai";
 import { createTestDatabase } from "../helpers/database";
 
 const cleanup = createTestDatabase();
@@ -18,7 +19,7 @@ const { bindOrganize, applyOrganize, organizeInput, verifyOrganize } = await imp
 const { readProjectDiff, projectDiffInput } = await import("@/lib/project-files/project-diff");
 const { contentHash } = await import("@/lib/project-files/text");
 const { applyUndo, applyRedo, previewUndo, previewRedo } = await import("@/lib/checkpoints/undo");
-const { createChatToolSet } = await import("@/tools/execution");
+const { createChatToolSet, createModelTools } = await import("@/tools/execution");
 const { readFileRecoveryMetadata } = await import("@/lib/checkpoints/file-metadata");
 const { createPrivateWindowsDirectory } = await import("@/lib/local-files/windows-file-security");
 const { withFileWriteLock, withFileWriteLocks } = await import("@/lib/local-files/file-writes");
@@ -1182,4 +1183,76 @@ test("the single edit tool reports diagnostics for the saved version and never r
     if (name === "ok.ts") assert.ok(output.diagnostics.items.some(item=>item.code === 2322));
     else assert.equal(output.diagnostics.unavailable,true);
   }
+  assert.equal(await db.fileCheckpoint.count({ where: { runId: ws.runId } }), 2);
+});
+
+test("a successful edit retry resolves the same write across diagnostic preferences", async () => {
+  const { deliveryEvidence } = await import("@/lib/chat/finish-reason");
+  const { bindProjectEdit } = await import("@/lib/project-files/service");
+  const ws = await fixture();
+  const toolName = "editProjectFile", path = "units.ts";
+  const before = "export const units = 1;";
+  await writeFile(ws.file(path), before);
+  const edit = await bindProjectEdit({ grantId: ws.grant.id, path, expectedHash: contentHash(Buffer.from(before)),
+    content: "export const units = 2;" });
+  const retry = { ...edit, deferDiagnostics: true };
+  await db.chat.update({ where: { id: ws.chatId }, data: { approvalRule: "full" } });
+  const tools = await createChatToolSet({ chatId: ws.chatId, runId: ws.runId, toolIds: [toolName] });
+  const output = await tools[toolName].execute!(retry, { toolCallId: "retry", messages: [] });
+  const delivery = (input: unknown) => deliveryEvidence([
+    { toolName, state: "output-error", input, errorText: "Write failed before publication" },
+    { toolName, state: "output-available", input: retry, output },
+  ]).delivery;
+  assert.equal(delivery(edit), "reported");
+  assert.equal(delivery({ ...edit, deferDiagnostics: false }), "reported");
+  assert.equal(delivery({ ...retry, content: "export const units = 3;" }), "unverified");
+  assert.equal(delivery({ ...retry, binding: { ...edit.binding, fileVersion: "another-version" } }), "unverified");
+  assert.equal(delivery({ ...retry, path: "other.ts" }), "unverified");
+  assert.equal(delivery({ ...retry, deferDiagnostics: "true" }), "unverified");
+  assert.equal(retry.deferDiagnostics, true);
+});
+
+test("deferring a single edit's diagnostics survives approval and leaves a separately verifiable save", async () => {
+  const ws = await fixture();
+  const name = "editProjectFile";
+  const options = { chatId: ws.chatId, runId: ws.runId, toolIds: [name] };
+  const tools = await createChatToolSet(options);
+  assert.equal(tools.navigateProjectCode, undefined);
+  const schema = asSchema(tools[name].inputSchema);
+  const fields = (await schema.jsonSchema).properties ?? {};
+  assert.ok(Object.hasOwn(fields, "deferDiagnostics") && !Object.hasOwn(fields, "binding"));
+  const target = { grantId: ws.grant.id, path: "amount.js" };
+  const before = "/** @type {number} */\nexport const amount = 2;\n";
+  await writeFile(ws.file(target.path), before);
+  const change = { ...target, expectedHash: contentHash(Buffer.from(before)), edits: [{ oldText: "{number}", newText: "{string}" }] };
+  const parsed = await schema.validate!({ ...change, deferDiagnostics: true });
+  assert.ok(parsed.success);
+  const call = { messages: [], toolCallId: "amount" };
+  const proposal = tools[name];
+  assert.ok(typeof proposal.needsApproval === "function");
+  assert.equal(await proposal.needsApproval(parsed.value, call), true);
+  assert.equal(await readFile(ws.file(target.path), "utf8"), before);
+  const resumed = await createModelTools({ ...options, claimedCalls: new Map([[call.toolCallId, name]]) });
+  const approved = structuredClone(parsed.value);
+  await resumed.verifyApproval(name, approved);
+  const editTool = resumed.sdk.tools[name];
+  assert.ok(typeof editTool.needsApproval === "function");
+  assert.equal(await editTool.needsApproval(approved, call), true);
+  const saved = await editTool.execute!(approved, call) as {
+    hash: string; beforeHash: string; diagnostics: unknown; recovery: string;
+  };
+  assert.deepEqual(saved.diagnostics, { deferred: true });
+  assert.equal(saved.beforeHash, change.expectedHash);
+  assert.equal(saved.hash, contentHash(Buffer.from(before.replace("{number}", "{string}"))));
+  assert.equal(saved.recovery, "tracked");
+  await assert.rejects(resumed.verifyApproval(name, approved), { code: "CONFLICT" });
+
+  const { navigateProjectCode } = await createChatToolSet({ ...options, toolIds: ["readProjectFile"] });
+  const check = async (expectedHash: string) => navigateProjectCode.execute!({ ...target, operation: "diagnostics", expectedHash },
+    { toolCallId: expectedHash, messages: [] });
+  await assert.rejects(check(change.expectedHash), { code: "CONFLICT" });
+  const report = await check(saved.hash) as { hash: string; items: { code: number }[] };
+  assert.equal(report.hash, saved.hash);
+  assert.equal(report.items[0].code, 2322);
+  assert.equal(await db.fileCheckpoint.count({ where: { runId: ws.runId } }), 1);
 });

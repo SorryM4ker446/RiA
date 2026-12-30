@@ -143,7 +143,7 @@ const loggedFileActions = new Set([
 /** What a call did, for those whose effects outlast the conversation. */
 function logLine({ toolCallId, toolName, input, output }: ToolCall, files: SummaryState["files"], observedPath?: string): string | null {
   const fields = (input ?? {}) as { path?: unknown; command?: unknown };
-  const result = (output ?? {}) as { exitCode?: unknown; status?: unknown; created?: unknown; added?: unknown; removed?: unknown; path?: unknown };
+  const result = (output ?? {}) as { exitCode?: unknown; status?: unknown; created?: unknown; added?: unknown; removed?: unknown; path?: unknown; diagnostics?: { deferred?: unknown } };
   if (toolName === "runTerminalCommand" && typeof fields.command === "string") {
     const outcome = typeof result.exitCode === "number" ? `exit ${result.exitCode}` : typeof result.status === "string" ? result.status.slice(0, 80) : "no result recorded";
     const prefix = typeof result.exitCode === "number" || typeof result.status === "string" ? "ran: " : "requested: ";
@@ -167,7 +167,8 @@ function logLine({ toolCallId, toolName, input, output }: ToolCall, files: Summa
     const path = fields.path ?? observedPath;
     if (typeof path !== "string") return null;
     if (typeof result.path !== "string" || (toolName === "editProjectFile" && !observedPath)) return `edit of ${path} did not complete`.slice(0, LOG_LINE_CHARACTERS);
-    return `${result.created ? "created" : "edited"}: ${path} (+${String(result.added ?? 0)} -${String(result.removed ?? 0)})`.slice(0, LOG_LINE_CHARACTERS);
+    const check = toolName === "editProjectFile" && result.diagnostics?.deferred === true ? " (diagnostics skipped)" : "";
+    return `${result.created ? "created" : "edited"}${check}: ${path} (+${String(result.added ?? 0)} -${String(result.removed ?? 0)})`.slice(0, LOG_LINE_CHARACTERS);
   }
   return null;
 }

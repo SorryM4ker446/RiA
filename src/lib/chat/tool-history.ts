@@ -181,6 +181,7 @@ export function historicalToolText(part: UIMessage["parts"][number], limit = TOO
     } : {}),
     ...(tool === "editProjectFile" && result ? {
       path: typeof result.path === "string" ? historyTextExcerpt(result.path, 300) : undefined,
+      diagnosticsDeferred: record(result.diagnostics)?.deferred === true || undefined,
       created: typeof result.created === "boolean" ? result.created : undefined,
       hash: typeof result.hash === "string" ? result.hash.slice(0, 16) : undefined,
       addedLines: typeof result.added === "number" ? result.added : undefined,

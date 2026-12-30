@@ -18,6 +18,24 @@ function terminal(overrides: Record<string, unknown> = {}): UIMessage["parts"][n
   } as UIMessage["parts"][number];
 }
 
+test("edit history and compaction retain a skipped check only when the save confirms it", async () => {
+  const input = { grantId: "project", path: "index.ts", deferDiagnostics: true };
+  for (const deferred of [true, false]) {
+    const part = {
+      type: "tool-editProjectFile", toolCallId: "save", state: "output-available", input,
+      output: { path: input.path, hash: "0123456789abcdef", diff: "+export const x = 1;\n".repeat(500),
+        ...(deferred ? { diagnostics: { deferred: true } } : {}) },
+    } as const;
+    const history = historicalToolText(part);
+    assert.equal(history.includes('"diagnosticsDeferred":true'), deferred);
+    const calls = toolCallsIn(await convertToModelMessages([{ role: "assistant", parts: [part] }]));
+    const state = foldIntoState(EMPTY_SUMMARY_STATE, { toolCalls: calls });
+    const facts = recordedFacts(readSummaryState(JSON.stringify(state)));
+    assert.match(facts, /index\.ts/);
+    assert.equal(facts.includes("diagnostics skipped"), deferred);
+  }
+});
+
 test("long commands cannot displace terminal outcomes, middle diagnostics, test summaries or file changes", () => {
   const part = terminal();
   const before = structuredClone(part);

@@ -42,6 +42,11 @@ function workspaceTarget(value: unknown) {
 export function operationInput(tool: string, input: unknown) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return input;
   if (tool === "readProjectFile" || tool === "editProjectFile" || tool === "readProjectDiff" || tool === "navigateProjectCode") {
+    // The optional check runs after publication and does not change the write.
+    if (tool === "editProjectFile" && "deferDiagnostics" in input && typeof input.deferDiagnostics === "boolean") {
+      const { deferDiagnostics: _deferred, ...edit } = input;
+      return workspaceTarget(edit);
+    }
     return workspaceTarget(input);
   }
   if ((tool === "listProjectDirectory" || tool === "searchProjectFiles") && "directory" in input && typeof input.directory === "string") {

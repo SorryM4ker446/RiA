@@ -123,5 +123,8 @@ export const editProjectFileFields = z.strictObject({
 export const singleEditMode = (input: { edits?: unknown; content?: string; format?: string; cells?: unknown }) =>
   [input.edits, input.content, input.format, input.cells].filter(value => value !== undefined).length === 1;
 export const editModeMessage = "Provide either edits or content, or format or cells alone.";
-export const editProjectFileInputSchema = editProjectFileFields.refine(singleEditMode, editModeMessage);
+export const singleEditFields = editProjectFileFields.extend({
+  deferDiagnostics: z.boolean().optional().describe("JS/TS saves run diagnostics by default. Set true for intermediate edits when checking affected files together later. Nothing is queued. Use navigateProjectCode for that check if available."),
+});
+export const editProjectFileInputSchema = singleEditFields.refine(singleEditMode, editModeMessage);
 export type EditProjectFileInput = z.infer<typeof editProjectFileInputSchema>;

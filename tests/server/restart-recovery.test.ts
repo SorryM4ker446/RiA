@@ -52,6 +52,24 @@ const send = (chatId: string, ...messages: unknown[]) => chat.POST(new NextReque
   body: JSON.stringify({ chatId, storedHistory: true, messages }),
 }));
 
+test("restart evidence retains a skipped diagnostic only for the save that skipped it", async () => {
+  const { chatId, runId, grantId } = await workspace();
+  const { createChatToolSet } = await import("@/tools/execution");
+  const tools = await createChatToolSet({ chatId, runId, toolIds: ["editProjectFile"] });
+  for (const path of ["model.ts", "notes.txt"]) {
+    const proposal = await bindProjectEdit({ grantId, path, content: "export const privateExample = 1;", deferDiagnostics: true });
+    await tools.editProjectFile.execute!(proposal, { toolCallId: path, messages: [] });
+  }
+  const evidence = await readRestartEvidence(chatId, undefined, grantId, [], { runId, visibleHistory: [] });
+  assert.ok(evidence);
+  const steps = evidence.text.split("\n").filter(line => line.includes("editProjectFile"));
+  assert.equal(steps.length, 2);
+  assert.match(steps[0], /model\.ts.*"diagnosticsDeferred":true/);
+  assert.match(steps[1], /notes\.txt/);
+  assert.doesNotMatch(steps[1], /diagnosticsDeferred/);
+  assert.doesNotMatch(evidence.text, /privateExample/);
+});
+
 test("recovery checks pending operations before paging past a long tail of reads and completed background commands", async () => {
   const { root, chatId, runId, grantId, startedAt } = await workspace();
   const path = "report.txt";

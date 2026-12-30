@@ -1,7 +1,7 @@
 import { projectAccess, projectReadAccess } from "./file-access";
 import { jsonSchema, zodSchema } from "ai";
 import { applyProjectEdit, bindProjectEdit, readProjectFileForChat, verifyProjectEditApproval } from "@/lib/project-files/service";
-import { editProjectFileFields, editProjectFileInputSchema, type EditProjectFileInput } from "@/lib/project-files/inputs";
+import { singleEditFields, editProjectFileInputSchema, type EditProjectFileInput } from "@/lib/project-files/inputs/file";
 import { listProjectDirectory, searchProjectFiles } from "@/lib/project-files/discovery";
 import { sourceName, navigateProjectCode } from "@/lib/project-files/navigation";
 import { implementBuiltin } from "./implement";
@@ -30,7 +30,7 @@ export const readProjectFileTool = implementBuiltin("readProjectFile", {
 });
 
 // The model never supplies a binding; the server computes it from the file.
-const modelEditSchema = editProjectFileFields.omit({ binding: true });
+const modelEditSchema = singleEditFields.omit({ binding: true });
 
 export const editProjectFileTool = implementBuiltin("editProjectFile", {
   // An invalid edit has no trusted physical target. Its lexical name alone
@@ -47,6 +47,7 @@ export const editProjectFileTool = implementBuiltin("editProjectFile", {
   execute: async ({ input, signal, chatId, runId, verifyWorkspaceTarget }) => {
     const result = await applyProjectEdit(input, signal, { chatId, runId, verifyWorkspaceTarget });
     if (!sourceName.test(result.path)) return result;
+    if (input.deferDiagnostics) return { ...result, diagnostics: { deferred: true } };
     // Diagnostics must never turn a committed write into a retryable failure.
     try {
       const report = await navigateProjectCode({ grantId: input.grantId, path: result.path, expectedHash: result.hash,

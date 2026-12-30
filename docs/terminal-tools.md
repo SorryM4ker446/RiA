@@ -523,8 +523,13 @@ and protected files remain unavailable.
   checks declarations under the workspace root's node_modules and @types,
   with an additional cap of 2,000 entries and 8 MiB for dependencies.
   It skips links, never loads workspace plugins and stops the worker after
-  each call. The single-file edit tool returns up to ten diagnostics after
-  saving a JS or TS source. A diagnostic failure leaves the saved edit intact.
+  each call. By default, `editProjectFile` returns up to ten diagnostics for
+  the saved JS or TS file. For intermediate edits, `deferDiagnostics: true`
+  skips this optional check. The receipt reports `diagnostics.deferred` and
+  no check is queued. Batch edits also omit automatic diagnostics. To verify
+  related changes, request diagnostics for affected files, including consumers,
+  with their latest hashes. A failed check leaves the saved edit intact.
+  Do not repeat a successful write to retry diagnostics.
   Missing dependencies can produce extra errors or incomplete results.
   Diagnostics also report `partial` when a file skips type checking.
   Treat `partial` or `truncated` as incomplete. Confirm project-wide conclusions
