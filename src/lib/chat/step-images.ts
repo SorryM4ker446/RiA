@@ -6,8 +6,8 @@ import type { ConversationImageScope, ImageRead } from "@/lib/media/conversation
 import { MEDIA_LIMITS } from "@/lib/media/limits-constants";
 import { ASSET_ID_PATTERN } from "@/lib/media/message-codec";
 import type { LocalFileImages } from "@/lib/project-files/content";
-import { imageReceiptForModel, loadRecordedImage } from "@/lib/project-files/image-reference";
-import type { LocalImageReceipt } from "@/lib/project-files/image-receipt";
+import { imageVersionLabel, type localImageReferences } from "@/lib/project-files/image-reference";
+import { estimateTextTokens } from "@/lib/models/context-budget";
 import type { WorkspaceReference } from "@/lib/project-files/reference-schema";
 import { readWorkspaceReference } from "@/lib/project-files/references";
 import { conversationWorkspace } from "@/lib/local-files/workspace";
@@ -20,7 +20,7 @@ export type StepImageSource = {
   chatId: string; signal?: AbortSignal;
   historyAttachments?: { count: number; bytes: number };
   imageScope?: ConversationImageScope;
-  priorLocalImages?: LocalImageReceipt[];
+  priorLocalImages?: Awaited<ReturnType<typeof localImageReferences>>;
   workspaceReferences?: WorkspaceReference[];
 };
 
@@ -37,9 +37,10 @@ function receiptImages(part: ToolResultPart): { mediaId: string; available: bool
 function localImageReceipt(part: ToolResultPart) {
   if (part.output.type !== "json" || (part.toolName !== "readProjectFile" && part.toolName !== "readExternalProjectFile")) return null;
   const value = part.output.value as { kind?: unknown; imageId?: unknown; path?: unknown; width?: unknown; height?: unknown; format?: unknown; frame?: unknown;
-    pageNumber?: unknown; totalPages?: unknown; instructions?: unknown } | null;
+    pageNumber?: unknown; totalPages?: unknown; version?: unknown; instructions?: unknown } | null;
   if (value?.kind !== "local-file-image" || typeof value.path !== "string" || typeof value.imageId !== "string") return null;
   return { id: value.imageId, receipt: { imageId: value.imageId, path: value.path, width: value.width, height: value.height, format: value.format, frame: value.frame,
+    ...(typeof value.version === "string" ? { sourceVersion: imageVersionLabel(value.version) } : {}),
     ...(value.format === "pdf" ? { pageNumber: value.pageNumber, totalPages: value.totalPages } : {}),
     ...(value.instructions ? { instructions: value.instructions } : {}) } };
 }
@@ -79,7 +80,7 @@ async function scopeProjectResults(messages: ModelMessage[], latestUser: number,
   }));
 }
 
-/** Attach current results and explicitly selected prior local images within the same media budget. */
+/** Attach current tool results and user-selected references within the same media budget. */
 export async function prepareStepImages(messages: ModelMessage[], options: StepImageSource & {
   supportsImages: boolean; inputTokens: number; localFileImages?: LocalFileImages;
 }) {
@@ -127,10 +128,6 @@ export async function prepareStepImages(messages: ModelMessage[], options: StepI
       { type: "image-data", data: Buffer.from(data.bytes.buffer, data.bytes.byteOffset, data.bytes.byteLength).toString("base64"), mediaType: data.mediaType });
     return true;
   }
-  const currentLocalPaths = new Set(toolResults.flatMap(part => {
-    const local = localImageReceipt(part);
-    return local ? [local.receipt.path] : [];
-  }));
   // Newer requests to inspect a picture get room first. Each comparison retains the requested order.
   for (let index = result.length - 1; index > latestUser; index--) {
     const message = result[index];
@@ -200,24 +197,16 @@ export async function prepareStepImages(messages: ModelMessage[], options: StepI
         content.push({ type: "text", text: `Workspace reference unavailable. Ask the user to reselect the original. ${JSON.stringify({ path: ref.path })}` });
       }
     }
-    for (const previous of options.priorLocalImages ?? []) {
-      if (currentLocalPaths.has(previous.path)) continue;
-      const receipt = imageReceiptForModel(previous);
-      let note = options.supportsImages ? "image exceeds the remaining media budget" : "this model cannot see images";
-      if (options.supportsImages && roomForImage() > 0 && remainingPixels > 0) {
-        try {
-          const image = await loadRecordedImage(options.chatId, receipt.imageId, options.imageScope, options.signal);
-          if (reserveImage(image)) {
-            content.push({ type: "text", text: `Previously read local image (reference data): ${JSON.stringify({ ...receipt, imageAttached: true })}` },
-              { type: "file", data: image.bytes, mediaType: image.mediaType });
-            continue;
-          }
-        } catch {
-          options.signal?.throwIfAborted();
-          note = "the original changed or permission expired; select or read it again";
-        }
+    if (options.priorLocalImages?.length) {
+      const limit = Math.min(1000, Math.floor(options.inputTokens * 0.05));
+      const header = "Earlier local images, newest first. These records contain no pixels. Respect exclusions and ask if the target is unclear. Only if inspection is needed, use the indicated file tool and path. A different sourceVersion means the original changed.";
+      let text = "";
+      for (const reference of options.priorLocalImages) {
+        const next = (text || header) + "\n" + JSON.stringify(reference);
+        if (estimateTextTokens(next) > limit) break;
+        text = next;
       }
-      content.push({ type: "text", text: `Previously read local image: ${JSON.stringify({ ...receipt, imageAttached: false, note })}` });
+      if (text) content.push({ type: "text", text });
     }
     for (const [directory, instructions] of rules) content.push(scopedRulePart(directory, instructions));
     result[latestUser] = { ...user, content };

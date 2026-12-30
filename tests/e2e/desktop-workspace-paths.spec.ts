@@ -1,12 +1,57 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+import sharp from "sharp";
 import { decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
 import { contentHash } from "../../src/lib/project-files/text";
 import { browserApi } from "../helpers/browser-api";
+import { trackChatStreams, waitForChatStream } from "../helpers/chat-stream";
 import { startDesktopWindow } from "../helpers/desktop-window";
 import { openExecutionDetails } from "../helpers/execution-records";
 import { configureOfflineModels } from "../helpers/model-fixture";
+
+test("desktop never reattaches local image pixels from a name or a previous-image mention @desktop", async ({}, testInfo) => {
+  const session = await startDesktopWindow();
+  const { page, server } = session;
+  try {
+    await configureOfflineModels(page, { chat: "google/gemini-3-flash-preview" }, ["chat"]);
+    const chat = (await browserApi(page, "/api/conversations", "POST", { title: "图片来源" })).body.data;
+    await page.goto(server.origin + "/chat?conversationId=" + chat.id);
+    await trackChatStreams(page);
+    const draft = page.locator("textarea[data-chat-draft]");
+    const calls = () => server.providerCalls.filter(call => call.stream);
+    let turn = 0;
+    const send = async (text: string) => {
+      const count = calls().length;
+      await draft.fill(text);
+      await page.getByRole("button", { name: "发送", exact: true }).click();
+      expect(await waitForChatStream(page, ++turn)).toBeUndefined();
+      await expect.poll(() => calls().length).toBeGreaterThan(count);
+      return calls().slice(count).map(call => JSON.stringify(call.messages));
+    };
+    const pixels: string[] = [];
+    for (const [directory, background] of [["left", "#ac4433"], ["right", "#2c6380"]]) {
+      const folder = testInfo.outputPath(directory);
+      mkdirSync(folder);
+      const file = join(folder, "sample.png");
+      const png = await sharp({ create: { width: 20, height: 24, channels: 3, background } }).png().toBuffer();
+      writeFileSync(file, png);
+      const [beforeRead, afterRead] = await send(`请读取本地文件「${file}」。`);
+      expect(beforeRead).not.toContain("data:image/");
+      expect(afterRead).toContain(png.toString("base64"));
+      if (pixels.length) expect(afterRead).not.toContain(pixels[0]);
+      pixels.push(png.toString("base64"));
+    }
+    const mentions = await send("OFFLINE_ACKNOWLEDGE 不要看上一张图，也不要读取 sample.png。");
+    expect(mentions).toHaveLength(1);
+    expect(mentions[0]).toContain("Earlier local images");
+    expect(mentions[0]).toContain("left");
+    expect(mentions[0]).toContain("right");
+    expect(mentions[0]).not.toContain("data:image/");
+    for (const data of pixels) expect(mentions[0]).not.toContain(data);
+    expect(server.readRows("SELECT id FROM agent_steps WHERE toolName='readExternalProjectFile' AND state='done'")).toHaveLength(2);
+  } finally { await session.close(); }
+});
 
 test("desktop explains a version conflict on a ./ path and rereads the changed file @desktop", async () => {
   const session = await startDesktopWindow();

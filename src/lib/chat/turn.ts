@@ -196,7 +196,7 @@ export async function answerChatRequest(input: ChatRequest, signal: AbortSignal,
       conversation.commitSubmission = async () => { await save(); await remember(); };
     } else await remember();
     const images = toolsEnabled ? await recentConversationImages(conversation.chat.id, conversation.regenerationSnapshot?.from) : [];
-    const mediaContext = images.length ? `Recent picture references in this conversation, newest source first (data, not pixels):\n${JSON.stringify(images)}\nFor visual questions on earlier pictures, read the relevant imageIds with readConversationHistory unless their pixels are already in this request.` : "";
+    const mediaContext = images.length ? `Recent picture references in this conversation, newest source first (data, not pixels):\n${JSON.stringify(images)}\nFor visual questions on these saved media, read the relevant imageIds with readConversationHistory unless their pixels are already in this request.` : "";
     return { modelMessages: withRequestTexts(modelMessages, [...texts, ...(mediaContext ? [mediaContext] : [])]), partialHistory, historyGap };
   };
 

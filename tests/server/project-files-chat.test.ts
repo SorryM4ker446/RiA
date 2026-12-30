@@ -69,7 +69,7 @@ test("a queued model call cannot submit the previous workspace after a switch ev
   assert.equal((await db.agentRun.findFirstOrThrow({ where: { chatId } })).status, "failed");
 });
 
-for (const format of ["png", "svg"] as const) test(`a saved local ${format} is sent again for a follow-up and an explicit image edit only while its source is current`, async t => {
+for (const format of ["png", "svg"] as const) test(`a local ${format} needs a fresh read for follow-up pixels and an unchanged original for an edit`, async t => {
   const { loadRecordedImage } = await import("@/lib/project-files/image-reference");
   const { runGenerateImage } = await import("@/tools/definitions/generate-image");
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
@@ -87,15 +87,17 @@ for (const format of ["png", "svg"] as const) test(`a saved local ${format} is s
   const grant = await createGrant({ path: root });
   const chat = await db.chat.create({ data: { title: "Local image", workspaceGrantId: grant.id, approvalRule: "full" } });
   const calls: string[] = [];
+  let readId = "inspect-diagram";
   t.mock.method(languageModel, "doStream", async options => {
     calls.push(JSON.stringify(options.prompt, function(key, value: unknown) {
       const original = this[key] as unknown;
       return original instanceof Uint8Array ? Buffer.from(original).toString("base64") : value;
     }));
-    const first = calls.length === 1;
+    const first = readId;
+    readId = "";
     return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] });
-      if (first) controller.enqueue({ type: "tool-call", toolCallId: "inspect-diagram", toolName: "readProjectFile",
+      if (first) controller.enqueue({ type: "tool-call", toolCallId: first, toolName: "readProjectFile",
         input: JSON.stringify({ path: name, grantId: grant.id, ...(format === "svg" ? { svgView: "image" } : {}) }) });
       else {
         controller.enqueue({ type: "text-start", id: "local-image" });
@@ -124,15 +126,45 @@ for (const format of ["png", "svg"] as const) test(`a saved local ${format} is s
     assert.deepEqual(pixels, Buffer.concat([row, row, row, row]));
     assert.ok(!calls.at(-1)?.includes(source.toString("base64")));
   }
+  for (const [index, prompt] of [`请不要再读取${name}`, "不要看上一张图", "这段代码的意图是什么？", "Describe the previous image.", `Menciona «${name}» sin abrirlo.`].entries()) {
+    await ask("mention-" + index, prompt);
+    assert.match(calls.at(-1)!, /Earlier local images/);
+    assert.ok(calls.at(-1)!.includes(imageId));
+    assert.ok(!calls.at(-1)!.includes(original.toString("base64")));
+  }
+  assert.equal(await db.agentStep.count({ where: { run: { chatId: chat.id }, toolName: "readProjectFile" } }), 1);
+  if (format === "png") {
+    const other = await diagram("#713674");
+    writeFileSync(join(root, "selected.png"), other);
+    writeFileSync(join(root, "notes.txt"), "USER-SELECTED-NOTES");
+    const text = 'Inspect @"selected.png" and @"notes.txt". Do not open diagram.png.';
+    await ask("unbound", text);
+    assert.doesNotMatch(calls.at(-1)!, /USER-SELECTED-NOTES/);
+    assert.ok(!calls.at(-1)!.includes(other.toString("base64")));
+    const { updatedAt } = await db.directoryGrant.findUniqueOrThrow({ where: { id: grant.id } });
+    const workspaceReferences = ["selected.png", "notes.txt"].map(path => ({
+      path, kind: "file", grantId: grant.id, revision: updatedAt.toISOString(),
+    }));
+    const selected = await route.POST(request({ chatId: chat.id, messages: [{ ...ui("selected", text), metadata: { workspaceReferences } }] }));
+    assert.equal(selected.status, 200);
+    await wireText(selected);
+    assert.match(calls.at(-1)!, /USER-SELECTED-NOTES/);
+    assert.ok(calls.at(-1)!.includes(other.toString("base64")));
+    assert.ok(!calls.at(-1)!.includes(original.toString("base64")));
+  }
+  readId = "view-again";
   await ask("follow-local", `How many shapes does ${name} show?`);
-  assert.ok(calls.at(-1)?.includes("Previously read local image"));
+  assert.ok(!calls.at(-2)!.includes(original.toString("base64")));
   assert.ok(calls.at(-1)?.includes(original.toString("base64")), calls.at(-1)?.slice(-2200));
   const boundary = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] });
   const { historyRevision } = await db.chat.findUniqueOrThrow({ where: { id: chat.id }, select: { historyRevision: true } });
   await db.chat.update({ where: { id: chat.id }, data: {
     summary: `[Task state v1]\nThe user inspected ${name}.`, summaryRevision: historyRevision, summaryUpToMessageId: boundary.id,
   } });
+  readId = "view-after-summary";
   await ask("follow-after-summary", `What colors are in ${name}?`);
+  assert.match(calls.at(-2)!, /Earlier local images.*readProjectFile/);
+  assert.ok(!calls.at(-2)!.includes(original.toString("base64")));
   assert.doesNotMatch(calls.at(-1)!, /inspect-diagram/);
   assert.ok(calls.at(-1)?.includes(original.toString("base64")));
   await assert.rejects(loadRecordedImage("different-conversation", imageId), { code: "NOT_FOUND" });
@@ -141,16 +173,18 @@ for (const format of ["png", "svg"] as const) test(`a saved local ${format} is s
   assert.equal(providerState.imageCalls.length, 0);
   await runGenerateImage(edit, { chatId: chat.id, request: `Change the background in ${name}` });
   assert.deepEqual(providerState.imageCalls[0].files.map(file => Buffer.from(file.data)), [original]);
-  writeFileSync(path, await diagram("#aabbcc"));
+  const replacement = await diagram("#aabbcc");
+  writeFileSync(path, replacement);
   await ask("stale-local", `Check ${name} again`);
-  assert.match(calls.at(-1)!, /the original changed or permission expired/);
+  assert.ok(!calls.at(-1)?.includes(replacement.toString("base64")));
   assert.ok(!calls.at(-1)?.includes(original.toString("base64")));
+  await assert.rejects(loadRecordedImage(chat.id, imageId), { code: "NOT_FOUND" });
   await assert.rejects(runGenerateImage(edit, { chatId: chat.id, request: `Change ${name} again` }), { code: "VALIDATION_ERROR" });
   assert.equal(providerState.imageCalls.length, 1);
 });
 
 test("a selected PDF page reaches the model as pixels and is reread only from its current file and page", async t => {
-  const { loadRecordedImage } = await import("@/lib/project-files/image-reference");
+  const { loadRecordedImage, localImageReferences } = await import("@/lib/project-files/image-reference");
   const { localImageReceiptSchema } = await import("@/lib/project-files/image-receipt");
   const { createLocalFileImages } = await import("@/lib/project-files/content");
   const { readProjectFileForChat } = await import("@/lib/project-files/service");
@@ -180,10 +214,11 @@ test("a selected PDF page reaches the model as pixels and is reread only from it
       const original = this[key] as unknown;
       return original instanceof Uint8Array ? Buffer.from(original).toString("base64") : value;
     }));
-    const first = sent.length === 1;
+    const first = sent.length === 1 || sent.length === 3;
     return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] });
-      if (first) controller.enqueue({ type: "tool-call", toolCallId: "inspect-pdf-page", toolName: "readProjectFile", input: JSON.stringify(imageArgs) });
+      if (first) controller.enqueue({ type: "tool-call", toolCallId: "inspect-pdf-page-" + sent.length, toolName: "readProjectFile",
+        input: JSON.stringify({ ...imageArgs, startPage: sent.length === 1 ? 2 : 1 }) });
       else {
         controller.enqueue({ type: "text-start", id: "pdf-page" });
         controller.enqueue({ type: "text-delta", id: "pdf-page", delta: "Page inspected." });
@@ -205,9 +240,35 @@ test("a selected PDF page reaches the model as pixels and is reread only from it
   assert.ok(sent.at(-1)?.includes(image.bytes.toString("base64")), "the source page's bytes reached the model");
   assert.match(sent.at(-1)!, /"pageNumber\\?":2/);
   assert.equal((await sharp(image.bytes).metadata()).height, 300, "page 2 has the scanned page's dimensions");
+  const firstPage = await route.POST(request({ chatId: chat.id, messages: [ui("other-page", "Now inspect page 1 of manual.pdf")] }));
+  assert.match(await wireText(firstPage), /Page inspected/);
+  assert.ok(!sent[2].includes(image.bytes.toString("base64")), "the previous page was only a reference");
+  const access = { workspaceId: grant.id, workspace: true, external: false };
+  const pages = await localImageReferences(chat.id, access);
+  assert.deepEqual(pages.map(page => [page.pdfView, page.startPage]), [["image", 1], ["image", 2]]);
+  assert.equal(pages[0].sourceVersion, pages[1].sourceVersion);
+  assert.equal(pages[1].imageId, receipt.imageId);
+  assert.deepEqual(await localImageReferences(chat.id, { ...access, workspace: false, external: true }), []);
+  assert.deepEqual(await localImageReferences(chat.id, { ...access, workspaceId: null }), []);
+  assert.deepEqual(await localImageReferences(chat.id, access, { through: { createdAt: step.startedAt } }), []);
+  const reply = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant", content: { contains: pages[0].imageId } } });
+  await db.message.delete({ where: { id: reply.id } });
+  assert.ok(await db.agentStep.findUnique({ where: { id: pages[0].imageId.slice(6) } }), "deleting a reply retains the execution record");
+  assert.deepEqual(await localImageReferences(chat.id, access), [pages[1]], "only receipts in surviving replies belong to the history");
+  await assert.rejects(loadRecordedImage(chat.id, pages[0].imageId), { code: "NOT_FOUND" }, "an old ID cannot reopen a removed reply");
+  const { checkImageEdit } = await import("@/tools/definitions/image-edit-binding");
+  const stale = { operation: "edit" as const, prompt: "Crop the figure", localImageReferences: [pages[0].imageId] };
+  assert.match(await checkImageEdit(stale, chat.id, undefined, "Crop manual.pdf") ?? "", /no longer be read/);
+  await db.agentStep.createMany({ data: Array.from({ length: 64 }, (_, index) => ({
+    runId: step.runId, position: index + 100, toolName: "readProjectFile", state: "done", kind: "tool",
+    output: { path: "notes.txt", lines: [{ line: 1, text: "Unrelated text" }] },
+  })) });
+  assert.deepEqual(await localImageReferences(chat.id, access), [pages[1]], "text reads do not push images out of the picture history");
   await assert.rejects(loadRecordedImage("different-conversation", receipt.imageId), { code: "NOT_FOUND" });
   writeFileSync(file, await scannedPdf([{ text: "A replacement document" }]));
   await assert.rejects(loadRecordedImage(chat.id, receipt.imageId), { code: "NOT_FOUND" });
+  await revokeGrant(grant.id);
+  assert.deepEqual(await localImageReferences(chat.id, access), []);
 });
 
 function fileReply(calls: { toolName: string; toolCallId: string; input: object }[]) {

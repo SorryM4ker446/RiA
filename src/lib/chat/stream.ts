@@ -30,7 +30,7 @@ import { getModelPreferences } from "@/lib/models/preferences";
 import { conversationCollections } from "@/lib/conversations/document-scope";
 import { createStepContext, withoutToolRecords, type PartialHistory } from "./step-context";
 import { restartStepInput, type RestartEvidence } from "./restart-evidence";
-import { latestRecordedImages, selectPriorLocalImages } from "@/lib/project-files/image-reference";
+import { localImageReferences } from "@/lib/project-files/image-reference";
 import { createThinkingClock, thinkingRecordSchema } from "./thinking";
 import { completedToolName } from "./tool-outcome";
 import { summarizeWithInternalAgent, type CompactionAllowance } from "./task-summary";
@@ -102,7 +102,7 @@ type ChatAnswer = { unverifiedReports?: boolean; unattended: boolean; usageId?: 
   foldHistory?: { messages: UIMessage[]; complete: () => boolean; revision: number; selection: ContextReport["history"] };
   /** Whose calls these are: a turn the user is waiting on, or a task that started on its own and is held to the background limits. */
   callSource?: CallSource };
-const LOOKUP_HINT = "Original messages, pictures and tool results stay saved. For an exact quotation or diagnostic line, verify it against the original saved record using readConversationHistory. Copy the source text and punctuation verbatim, keeping exit codes and other metadata outside the quotation unless they were in the line itself. When asked for the current state of an earlier approval, check the saved tool record for its decision. Also consult the original when an earlier constraint is unclear. Use a recorded messageId or toolCallId when available, or search a short literal phrase, identifier or command. For saved picture pixels, use imageIds.";
+const LOOKUP_HINT = "Original messages, pictures and tool results stay saved. For an exact quotation or diagnostic line, verify it against the original saved record using readConversationHistory. Copy the source text and punctuation verbatim, keeping exit codes and other metadata outside the quotation unless they were in the line itself. When asked for the current state of an earlier approval, check the saved tool record for its decision. Also consult the original when an earlier constraint is unclear. Use a recorded messageId or toolCallId when available, or search a short literal phrase, identifier or command. For saved media, use imageIds. Inspect local files with the applicable file tool.";
 const streamError = (error: unknown) => JSON.stringify(apiErrorPayload(normalizeApiError(error, t("lib.chat.generateFailed"))));
 
 /**
@@ -359,7 +359,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
   // An assistant's tools can all be unavailable this turn, leaving none to send.
   const modelMessages = tools && !Object.keys(tools).length && !input.isApprovalResume ? withoutToolRecords(params.modelMessages) : params.modelMessages;
   const priorLocalImages = request && !input.latestUserMessage?.notice && (tools?.readProjectFile || tools?.readExternalProjectFile)
-    ? selectPriorLocalImages(await latestRecordedImages(chat.id, new Date(), imageScope), request, !!tools.readProjectFile, !!tools.readExternalProjectFile) : [];
+    ? await localImageReferences(chat.id, { workspaceId: grantId ?? null, workspace: !!tools.readProjectFile, external: !!tools.readExternalProjectFile }, imageScope) : [];
   const projectStep = (stepMessages: ModelMessage[]) => target.project(stepMessages, stepContext, {
     chatId: chat.id, historyAttachments: params.historyAttachments, signal, imageScope, priorLocalImages,
     workspaceReferences: input.latestUserMessage?.workspaceReferences,
@@ -516,7 +516,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
   } });
   try {
     if (projectInstructions?.status === "too-large") throw instructionReadLimit("AGENTS.md", projectInstructions.bytes);
-    const initialMessages = projectPrompt || input.latestUserMessage?.workspaceReferences?.length || input.isApprovalResume
+    const initialMessages = projectPrompt || priorLocalImages.length || input.latestUserMessage?.workspaceReferences?.length || input.isApprovalResume
       ? await projectStep(modelMessages) : projectReasoning(modelMessages, target.ref);
     await stepContext.prepare(initialMessages, { selectTools: answer.initialOffer(modelMessages) });
     signal.throwIfAborted();
