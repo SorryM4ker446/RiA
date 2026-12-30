@@ -13,7 +13,7 @@ const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
 const { conversationWorkspace } = await import("@/lib/local-files/workspace");
 const { contentHash } = await import("@/lib/project-files/text");
 const { PROJECT_FILE_LIMITS } = await import("@/lib/project-files/service");
-const { findExternalProjectFiles } = await import("@/lib/project-files/external-discovery");
+const { bindDiscovery, findExternalProjectFiles } = await import("@/lib/project-files/external-discovery");
 const { editApprovedExternalFile, externalEditInput, externalReadInput, prepareExternalFileApproval,
   readApprovedExternalFileForChat, verifyExternalFileApproval } = await import("@/lib/project-files/external");
 const readTool = "readExternalProjectFile", editTool = "editExternalProjectFile";
@@ -94,6 +94,7 @@ test("named text discovery without a workspace returns only bounded candidate me
   await writeFile(other, "private");
   const query = { name: "工作 纪要", directory: f.root };
   const words = `修改 ${f.root} 下的工作 纪要`;
+  bindDiscovery(query, words);
   const result = await findExternalProjectFiles(query, f.chatId, words);
   assert.equal(result.status, "ambiguous");
   assert.deepEqual(result.candidates, [f.file, other].sort((a, b) => a.localeCompare(b)).map(file => ({ name: path.basename(file), path: file })));
@@ -107,6 +108,79 @@ test("named text discovery without a workspace returns only bounded candidate me
   await assert.rejects(findExternalProjectFiles({ ...query, name: "secret" }, f.chatId, words), { code: "VALIDATION_ERROR" });
   await assert.rejects(findExternalProjectFiles(query, "no-such-conversation", words), { code: "FORBIDDEN" });
   assert.equal(await conversationWorkspace(f.chatId), null);
+});
+
+test("external discovery keeps the whole quoted path and treats trailing separators consistently", async t => {
+  const { createChatToolSet } = await import("@/tools/catalog");
+  const name = "budget.csv";
+  const f = await fixture(t, "private", name);
+  const shorter = path.join(f.root, "Sales"), directory = shorter + " Q4";
+  await mkdir(shorter);
+  await mkdir(directory);
+  await writeFile(path.join(shorter, name), "different file");
+  const expected = path.join(directory, name);
+  await writeFile(expected, "intended file");
+  await writeFile(path.join(directory, "budget-csv.md"), "not a literal filename match");
+  assert.throws(() => bindDiscovery({ name: "budget-csv", directory }, "Find budget.csv in " + directory), { code: "VALIDATION_ERROR" });
+  for (const quoted of ['"' + directory + '"', "“" + directory + "”", "`" + directory + "`"]) {
+    const request = `在${quoted}里找 ${name}`;
+    assert.throws(() => bindDiscovery({ name, directory: shorter }, request), { code: "VALIDATION_ERROR" });
+    bindDiscovery({ name, directory }, request);
+  }
+  assert.throws(() => bindDiscovery({ name, directory }, `在${directory}里找 ${name}`), { code: "VALIDATION_ERROR" });
+
+  const input = { name, directory: directory + path.sep };
+  const request = `Find ${name} in "${input.directory}"`;
+  const tool = "findExternalProjectFiles";
+  const options = { chatId: f.chatId, runId: f.owner.runId, reviewUserText: [request] };
+  const call = { toolCallId: "find", messages: [] };
+  const pending = (await createChatToolSet(options))[tool];
+  assert.equal(typeof pending.needsApproval === "function" && await pending.needsApproval(input, call), true);
+  await assert.rejects(pending.execute!(input, call), { code: "FORBIDDEN" });
+  const resumed = (await createChatToolSet({ ...options, claimedCalls: new Map([[call.toolCallId, tool]]) }))[tool];
+  assert.equal(typeof resumed.needsApproval === "function" && await resumed.needsApproval(input, call), true);
+  const result = await resumed.execute!(input, call);
+  assert.deepEqual(result, { status: "found", locations: [directory], candidates: [{ name, path: expected }] });
+});
+
+test("an omitted, ambiguous or refused directory never triggers a fallback search", async t => {
+  const { default: fs } = await import("node:fs/promises");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const { createChatToolSet } = await import("@/tools/catalog");
+  const f = await fixture(t, "private", "budget.csv");
+  for (const key of ["RIA_USER_DESKTOP", "RIA_USER_DOCUMENTS", "RIA_USER_DOWNLOADS"]) {
+    const before = process.env[key];
+    process.env[key] = f.root;
+    t.after(() => { if (before === undefined) delete process.env[key]; else process.env[key] = before; });
+  }
+  const walk = t.mock.method(fs, "opendir");
+  syncBuiltinESMExports();
+  t.after(() => { walk.mock.restore(); syncBuiltinESMExports(); });
+  for (const request of ["Find budget.csv", "在下载的文件中找 budget.csv", "Find budget.csv on Desktop or in Documents", "No busques budget.csv en Descargas"]) {
+    const search = (await createChatToolSet({ chatId: f.chatId, reviewUserText: [request] })).findExternalProjectFiles;
+    const call = { toolCallId: "search", messages: [] };
+    for (const input of [{ name: "budget.csv", directory: f.root }, { name: "budget.csv" }]) {
+      assert.equal(typeof search.needsApproval === "function" && await search.needsApproval(input, call), false);
+      await assert.rejects(search.execute!(input, call), { code: "VALIDATION_ERROR" });
+    }
+  }
+  const name = "budget.csv", directory = f.root;
+  await assert.rejects(findExternalProjectFiles({ name, directory, location: "downloads" }, f.chatId,
+    `Search Downloads ${directory} for ${name}`), { code: "VALIDATION_ERROR" });
+  for (const candidate of [`${directory}/../${path.basename(directory)}`, "//server/share", "relative"]) {
+    await assert.rejects(findExternalProjectFiles({ name, directory: candidate }, f.chatId, `Search ${candidate} for ${name}`), { code: "VALIDATION_ERROR" });
+  }
+  const request = `Find ${name} only in Downloads, never search ${directory}`;
+  const excluded = { name, directory };
+  const search = (await createChatToolSet({ chatId: f.chatId, reviewUserText: [request] })).findExternalProjectFiles;
+  const call = { toolCallId: "excluded", messages: [] };
+  assert.equal(typeof search.needsApproval === "function" && await search.needsApproval(excluded, call), true);
+  await assert.rejects(search.execute!(excluded, call), { code: "FORBIDDEN" });
+  await f.choose(directory);
+  const query = { name, directory }, words = `Search ${directory} for ${name}`;
+  bindDiscovery(query, words);
+  assert.equal((await findExternalProjectFiles(query, f.chatId, words)).status, "unavailable");
+  assert.equal(walk.mock.callCount(), 0);
 });
 
 test("approved text ranges are bound to the conversation and resume long Unicode lines without splitting characters", async t => {

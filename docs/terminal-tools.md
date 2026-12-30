@@ -78,7 +78,9 @@ model, from your own words only; see [pictures made in chat](media-library.md#pi
 Reading files, logs, the knowledge base or the web does not require approval.
 This includes individual local files outside the workspace and in chats without
 a workspace. Requested text, document excerpts or image pixels can go directly
-to the current model even under **Ask**. Only **Ask** pauses for a text edit. A question the
+to the current model even under **Ask**. A recursive filename search outside
+the workspace asks you to confirm the name and folder under every rule.
+Only **Ask** pauses for a text edit. A question the
 model asks you (`askUser`) is not an approval and waits for your answer under
 every rule. Under **Full access**, extension tools can send email or data to the
 services they connect to without asking; choose it only for work you trust the
@@ -685,10 +687,13 @@ and terminal commands still require a selected workspace.
 
 For a supported local text file, describe it
 in the chat, for example “Add the date to the title of the meeting notes on my
-Desktop.” RiA can search by filename in Desktop, Documents, Downloads or a local
-directory named by its exact path. The search looks only at directory entries and
-returns matching names and paths. When several files match, choose which one to
-use. If the scope is too large, give a more specific filename or location.
+Desktop.” Each filename search outside the workspace covers one folder and its
+subfolders. Specify Desktop, Documents, Downloads or an exact absolute directory
+path. Confirm the filename and folder for this search under any approval rule.
+If the location is unclear, send the filename and folder in the same message.
+RiA never defaults to scanning all three folders. The search returns only
+matching names and paths. When several files match, choose which one to use.
+If the scope is too large, give a more specific filename or location.
 
 You can also paste the absolute path or use **Choose a local file path** in the
 desktop composer to put that path in your draft. The task uses `readExternalProjectFile`

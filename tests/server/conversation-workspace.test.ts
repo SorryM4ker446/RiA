@@ -15,7 +15,7 @@ const { createGrant, listGrants, revokeGrant } = await import("@/lib/local-files
 const { bindTerminalApproval } = await import("@/lib/terminal/runtime");
 const { createChatToolSet } = await import("@/tools/catalog");
 const { externalReadInput, prepareExternalFileApproval, readApprovedExternalFileForChat, verifyExternalFileApproval } = await import("@/lib/project-files/external");
-const { findExternalProjectFiles } = await import("@/lib/project-files/external-discovery");
+const { bindDiscovery, findExternalProjectFiles } = await import("@/lib/project-files/external-discovery");
 const { readProjectFileForChat, readProjectFileToolInput } = await import("@/lib/project-files/service");
 const { conversationWorkspace, formatWorkspaceContext, requireConversationWorkspace } = await import("@/lib/local-files/workspace");
 const { buildRequestContext } = await import("@/lib/chat/model-context");
@@ -46,7 +46,7 @@ beforeEach(() => {
 test("interactive local reads need no directory grant and local writes follow the conversation rule", async () => {
   const chat = await db.chat.create({ data: { title: "Individual file", approvalRule: "full" } });
   assert.equal(await db.directoryGrant.count({ where: { revokedAt: null } }), 0);
-  const tools = await createChatToolSet({ chatId: chat.id, toolIds: ["runTerminalCommand"] });
+  const tools = await createChatToolSet({ chatId: chat.id, toolIds: ["runTerminalCommand"], reviewUserText: ["Busca actas.md en Descargas."] });
   for (const name of ["runTerminalCommand", "listProjectDirectory", "searchProjectFiles", "navigateProjectCode", "readProjectFile", "editProjectFile"]) {
     assert.equal(tools[name], undefined, name);
   }
@@ -55,6 +55,13 @@ test("interactive local reads need no directory grant and local writes follow th
     await db.chat.update({ where: { id: chat.id }, data: { approvalRule } });
     assert.equal(tools.readExternalProjectFile.needsApproval, undefined);
     assert.equal(await (tools.editExternalProjectFile.needsApproval as Approval)({}, {} as never), approvalRule === "ask");
+    const search = tools.findExternalProjectFiles;
+    const scope = { name: "actas.md", location: "downloads" };
+    const call = { messages: [], toolCallId: "find-downloads" };
+    assert.equal(await (search.needsApproval as Approval)(scope, call as never), true);
+    await assert.rejects(search.execute!(scope, call), { code: "FORBIDDEN" });
+    assert.equal(Object.hasOwn((await asSchema(search.inputSchema).jsonSchema).properties ?? {}, "binding"), false);
+    assert.equal(await (search.needsApproval as Approval)(scope, call as never), true, "A copied binding is not an approval");
   }
   for (const name of ["readExternalProjectFile", "editExternalProjectFile", "organizeExternalProjectFile"]) {
     if (name !== "readExternalProjectFile") {
@@ -149,15 +156,26 @@ test("external discovery uses the user's stated location and name, and returns b
   writeFileSync(top, "private original text"); writeFileSync(second, "other file"); writeFileSync(ignored, "private ignored text");
   try {
     const request = "把桌面上的会议纪要标题加上日期";
-    const result = await findExternalProjectFiles({ name: "会议纪要", location: "desktop" }, chat.id, request);
+    const name = "findExternalProjectFiles";
+    const call = { messages: [], toolCallId: "find" };
+    const input = { name: "会议纪要", location: "desktop" as const };
+    const { findExternalProjectFiles: proposal } = await createChatToolSet({ chatId: chat.id, reviewUserText: [request] });
+    assert.equal(await (proposal.needsApproval as Approval)(input, call as never), true);
+    const resumed = (await createChatToolSet({ chatId: chat.id, reviewUserText: [request], claimedCalls: new Map([["find", name]]) }))[name];
+    assert.equal(await (resumed.needsApproval as Approval)(input, call as never), true);
+    const result = await resumed.execute!(input, call) as Awaited<ReturnType<typeof findExternalProjectFiles>>;
+    await assert.rejects(resumed.execute!(input, call), { code: "FORBIDDEN" });
     assert.equal(result.status, "ambiguous");
     assert.deepEqual(new Set(result.candidates.map(item => item.path)), new Set([top, second]));
     assert.doesNotMatch(JSON.stringify(result), /private|\.git/);
-    const byFolder = await findExternalProjectFiles({ name: "会议纪要", directory: nested }, chat.id, `修改 ${nested} 里的会议纪要`);
+    const exact = { name: "会议纪要", directory: nested };
+    const byName = `修改 ${nested} 里的会议纪要`;
+    bindDiscovery(exact, byName);
+    const byFolder = await findExternalProjectFiles(exact, chat.id, byName);
     assert.deepEqual(byFolder.candidates, [{ name: "会议纪要.md", path: second }]);
     await assert.rejects(findExternalProjectFiles({ name: "其他资料", location: "desktop" }, chat.id, request), /名称片段/);
-    await assert.rejects(findExternalProjectFiles({ name: "会议纪要", location: "downloads" }, chat.id, request), /位置/);
-    await assert.rejects(findExternalProjectFiles({ name: "会议纪要", directory: nested }, chat.id, `改 ${nested}Suffix 里的会议纪要`), /位置/);
+    await assert.rejects(findExternalProjectFiles({ name: "会议纪要", location: "downloads" }, chat.id, request), { code: "CONFLICT", message: /位置/ });
+    await assert.rejects(findExternalProjectFiles({ name: "会议纪要", directory: nested }, chat.id, `改 ${nested}Suffix 里的会议纪要`), { code: "VALIDATION_ERROR", message: /位置/ });
     assert.equal((await createChatToolSet({ chatId: chat.id, unattended: true })).findExternalProjectFiles, undefined);
   } finally {
     if (before === undefined) delete process.env.RIA_USER_DESKTOP;

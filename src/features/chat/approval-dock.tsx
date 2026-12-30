@@ -21,6 +21,7 @@ import { terminalLimitLabel } from "./terminal-result";
 import { DiffText } from "./diff-text";
 import { QuestionCard, pendingQuestion } from "./question-card";
 import { recordedLocalImageId } from "@/lib/project-files/image-receipt";
+import type { externalDiscoveryInput } from "@/lib/project-files/inputs/external";
 import { LocalImagePreview } from "./local-image-source";
 
 const organizedEntries = z.object({ entries: z.array(z.object({
@@ -55,6 +56,7 @@ function ApprovalRequest({ chatId, part, count, disabled: busyElsewhere, modelCa
   const disabled = busyElsewhere;
   const toolId = part.type.replace(/^tool-/, "");
   const terminal = part.type === "tool-runTerminalCommand";
+  const search = part.type === "tool-findExternalProjectFiles" ? part.input as z.infer<typeof externalDiscoveryInput> : null;
   const externalRead = part.type === "tool-readExternalProjectFile";
   const externalEdit = part.type === "tool-editExternalProjectFile";
   const batchEdit = part.type === "tool-editProjectFiles";
@@ -114,6 +116,15 @@ function ApprovalRequest({ chatId, part, count, disabled: busyElsewhere, modelCa
       <div className="flex min-w-0 flex-1 flex-col gap-1">
         <div className="flex min-w-0 items-center gap-2"><Badge variant="warning">{t("ui.chat.approval-dock.pendingApproval")}</Badge><CardTitle className="min-w-0 truncate text-sm">{externalTitle ?? toolText(toolId, "displayName", part.title ?? toolId)}</CardTitle></div>
         <CardDescription role="status" className="sr-only">{t("chat.messages.approvalPending")}</CardDescription>
+        {search ? <>
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 text-xs">
+            <dt>{t("ui.chat.externalFile.searchName")}</dt>
+            <dd className="select-text break-all font-mono"><bdi>{search.name}</bdi></dd>
+            <dt>{t("ui.chat.externalFile.searchFolder")}</dt>
+            <dd className="select-text break-all font-mono"><bdi>{search.location ? t(`ui.chat.externalFile.${search.location}`) : search.directory}</bdi></dd>
+          </dl>
+          <p className="text-xs text-muted-foreground">{t("ui.chat.externalFile.search")}</p>
+        </> : null}
         {externalTitle && typeof externalPath === "string" ? <p className="select-text break-all font-mono text-xs">{externalPath}</p> : null}
         {(externalTitle || externalOrganize) && typeof input?.reason === "string" ? <p className="break-words text-xs text-muted-foreground">{input.reason}</p> : null}
         {externalOrganize && fileAction && typeof externalPath === "string" ? <>

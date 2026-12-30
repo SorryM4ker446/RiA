@@ -133,3 +133,41 @@ test("desktop explains a version conflict on a ./ path and rereads the changed f
     expect(readFileSync(file, "utf8")).toBe(after);
   } finally { await session.close(); }
 });
+
+test("desktop confirms one search folder across restart even with full access @desktop", async () => {
+  const session = await startDesktopWindow();
+  const { server, page } = session;
+  try {
+    await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
+    expect((await browserApi(page, "/api/approval-preferences", "PUT", { defaultRule: "full" })).status).toBe(200);
+    const chat = (await browserApi(page, "/api/conversations", "POST", { title: "确认查找范围" })).body.data;
+    expect(chat.approvalRule).toBe("full");
+    const file = (folder: string) => join(server.root, folder, "会议纪要.txt");
+    for (const folder of ["Desktop", "Downloads"]) {
+      mkdirSync(join(server.root, folder), { recursive: true });
+      writeFileSync(file(folder), "external before\n");
+    }
+    const url = server.origin + "/chat?conversationId=" + chat.id;
+    await page.goto(url);
+    await page.locator("textarea[data-chat-draft]").fill("把桌面上的会议纪要中的 external before 改成 external after");
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    const searches = () => server.readRows("SELECT id FROM agent_steps WHERE toolName='findExternalProjectFiles' AND state='done'");
+    await expect(page.locator("#chat-approval-card")).toContainText("会议纪要");
+    expect(searches()).toHaveLength(0);
+    await session.restart();
+    await session.page.goto(url);
+    const approval = session.page.locator("#chat-approval-card");
+    await expect(approval).toContainText("桌面");
+    await expect(approval).toContainText("子目录");
+    await expect(approval).toContainText("会议纪要");
+    expect(searches()).toHaveLength(0);
+    await approval.getByRole("button", { name: "批准", exact: true }).click();
+    await expect(session.page.getByText("External file updated.", { exact: true })).toBeVisible();
+    expect(searches()).toHaveLength(1);
+    expect(readFileSync(file("Desktop"), "utf8")).toBe("external after\n");
+    expect(readFileSync(file("Downloads"), "utf8")).toBe("external before\n");
+    const requests = JSON.stringify(server.providerCalls);
+    expect(requests).toContain("Desktop");
+    expect(requests).not.toMatch(/Downloads[\\/]+会议纪要/);
+  } finally { await session.close(); }
+});

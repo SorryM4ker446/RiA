@@ -644,7 +644,7 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
       if (delegation) await delegation.verifyWorkspace();
       // The SDK rechecks approval on resume. The server already claimed this exact input.
       const callId = approvalOptions?.toolCallId;
-      const externalFile = EXTERNAL_FILE_TOOLS.has(tool.id);
+      const externalFile = EXTERNAL_FILE_TOOLS.has(tool.id) || tool.id === EXTERNAL_FILE_DISCOVERY;
       if (externalFile) allowedFileCalls.delete(input as object);
       if (callId && consumeClaim(tool.id, callId)) {
         // The SDK passes this same input to execute. Bind a claimed file
@@ -741,7 +741,7 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
     execute: async (input: unknown, callOptions?: { abortSignal?: AbortSignal; toolCallId?: string; messages?: ModelMessage[] }) => {
       if (options?.steering?.pending) return superseded;
       const preflight = preflightRefusals.get(input as object);
-      if (!preflight && tool.requiresApproval && EXTERNAL_FILE_TOOLS.has(tool.id)) {
+      if (!preflight && tool.requiresApproval && (EXTERNAL_FILE_TOOLS.has(tool.id) || tool.id === EXTERNAL_FILE_DISCOVERY)) {
         const id = callOptions?.toolCallId;
         const allowed = allowedFileCalls.get(input as object);
         allowedFileCalls.delete(input as object);

@@ -211,13 +211,21 @@ for (const { decision, workspace, rule } of externalEditCases) test(`external fi
   } else await composer.fill(natural ? "把桌面上的会议纪要中的 external before 改成 external after" : `OFFLINE_EXTERNAL_EDIT\nEXTERNAL_PATH=${target}`);
   await page.getByRole("button", { name: "发送", exact: true }).click();
   const approval = page.locator("#chat-approval-card");
-  const firstReadRequest = duplicate ? 2 : 1;
+  if (natural) {
+    await waitForChatStream(page, 1);
+    await expect(approval).toContainText("定位本地文件");
+    await expect(approval).toContainText("桌面");
+    await expect(approval).toContainText("会议纪要");
+    expect(app.readRows("SELECT id FROM agent_steps WHERE toolName IN ('findExternalProjectFiles', 'readExternalProjectFile') AND state = 'done'")).toHaveLength(0);
+    await approval.getByRole("button", { name: "批准", exact: true }).click();
+  }
+  const firstReadRequest = duplicate ? 3 : natural ? 2 : 1;
   if (duplicate) {
     const choices = page.getByRole("region", { name: "需要你回答的问题", exact: true });
     await expect(choices).toContainText(other.slice(-199));
     await expect(choices).toContainText(target.slice(-199));
     await expect(approval.getByRole("button", { name: "批准", exact: true })).toHaveCount(0);
-    await waitForChatStream(page, 1);
+    await waitForChatStream(page, 2);
     await choices.getByRole("radio", { name: /候选 2/ }).click();
   }
   await waitForChatStream(page, firstReadRequest);

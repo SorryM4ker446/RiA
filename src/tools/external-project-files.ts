@@ -4,13 +4,29 @@ import { t } from "@/lib/locale";
 import { editApprovedExternalFile, prepareExternalEdit, prepareExternalRead, readApprovedExternalFileForChat, verifyExternalFileApproval } from "@/lib/project-files/external";
 import { applyExternalOrganize, prepareExternalOrganizeApproval } from "@/lib/project-files/external-organize";
 import { externalEditModelInput, externalReadModelInput, externalOrganizeModelInput } from "@/lib/project-files/inputs";
-import { discoveryRoots, findExternalProjectFiles } from "@/lib/project-files/external-discovery";
+import { bindDiscovery, discoveryRoot, externalDiscoveryInput, findExternalProjectFiles, verifyDiscovery } from "@/lib/project-files/external-discovery";
+import { externalDiscoveryModelInput } from "@/lib/project-files/inputs/external";
 import { filePathKey } from "@/lib/project-files/external-target";
 import { EXTERNAL_FILE_DISCOVERY } from "./terminal-companions";
 import { implementBuiltin } from "./implement";
 
 export const findExternalProjectFilesTool = implementBuiltin(EXTERNAL_FILE_DISCOVERY, {
-  access: input => ({ write: false, paths: discoveryRoots(input).map(filePathKey) }),
+  modelInputSchema: externalDiscoveryModelInput,
+  // The SDK also validates persisted proposals on resume. A binding identifies
+  // the folder, while the claimed call is the only source of authorization.
+  prepareModelInput: async raw => externalDiscoveryInput.parse(raw),
+  access: input => {
+    const root = discoveryRoot(input);
+    return { write: false, paths: root ? [filePathKey(root)] : [] };
+  },
+  bindForApproval: async (input, context) => {
+    try { bindDiscovery(input, context?.request ?? ""); }
+    catch (error) {
+      if (error instanceof ApiError) return { error };
+      throw error;
+    }
+  },
+  verifyApproval: async input => verifyDiscovery(input),
   execute: ({ input, chatId, userText, signal }) => findExternalProjectFiles(input, chatId, userText?.at(-1) ?? "", signal),
 });
 

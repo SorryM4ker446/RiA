@@ -1118,8 +1118,92 @@ test("file discovery uses the original request and all applied instructions in t
       controller.close();
     } }) };
   });
-  const wire = await wireText(await route.POST(request({ chatId, messages: [ui("find", "Locate report.txt")] })));
+  const user = ui("find", "Locate report.txt");
+  const wire = await wireText(await route.POST(request({ chatId, storedHistory: true, messages: [user] })));
   const reply = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
-  const saved = decodePersistedAssistantToolMessage(reply.content)!;
-  assert.equal((saved.tools[0]?.output as { status?: string })?.status, "found", wire);
+  const tool = decodePersistedAssistantToolMessage(reply.content)!.tools[0];
+  assert.equal(tool.state, "approval-requested", wire);
+  const resumed = await wireText(await route.POST(request({ chatId, storedHistory: true, messages: [user, {
+    id: reply.clientMessageId ?? reply.id, role: "assistant", parts: [{ type: "tool-findExternalProjectFiles", toolCallId: tool.toolCallId,
+      input: tool.input, state: "approval-responded", approval: { id: tool.approval!.id, approved: true } }],
+  }] })));
+  const latest = await db.message.findUniqueOrThrow({ where: { id: reply.id } });
+  const saved = decodePersistedAssistantToolMessage(latest.content)!;
+  assert.equal((saved.tools[0]?.output as { status?: string })?.status, "found", resumed);
+});
+
+test("a common-folder search visits only the confirmed directory and a denial reveals no paths", async t => {
+  const { default: fs } = await import("node:fs/promises");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const { compactionsSettled } = await import("@/lib/chat/compaction");
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
+  const name = "桌面壁纸.png";
+  const downloads = join(root, "downloads");
+  for (const location of ["downloads", "desktop", "documents"]) {
+    const folder = join(root, location);
+    mkdirSync(folder);
+    writeFileSync(join(folder, name), "private file contents");
+    const key = `RIA_USER_${location.toUpperCase()}`, previous = process.env[key];
+    process.env[key] = folder;
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  const walk = t.mock.method(fs, "opendir");
+  syncBuiltinESMExports();
+  t.after(() => { walk.mock.restore(); syncBuiltinESMExports(); });
+  t.after(compactionsSettled);
+  const visited = () => walk.mock.calls.map(call => call.arguments[0]).filter(path => String(path).startsWith(root));
+  let propose = true;
+  const prompts: string[] = [];
+  t.mock.method(languageModel, "doStream", async ({ prompt }: { prompt: LanguageModelV3Prompt }) => {
+    prompts.push(JSON.stringify(prompt));
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      if (propose) controller.enqueue({ type: "tool-call", toolCallId: "find", toolName: "findExternalProjectFiles",
+        input: JSON.stringify({ name, location: "downloads" }) });
+      else {
+        controller.enqueue({ type: "text-start", id: "answer" });
+        controller.enqueue({ type: "text-delta", id: "answer", delta: "Done." });
+        controller.enqueue({ type: "text-end", id: "answer" });
+      }
+      controller.enqueue({ type: "finish", finishReason: { unified: propose ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.close();
+      propose = false;
+    } }) };
+  });
+  for (const [text, approved] of [
+    ["Busca 桌面壁纸.png solo en el escritorio, no en Descargas.", false],
+    ["在下载文件夹找桌面壁纸.png，别搜桌面。", true],
+    ["Busca 桌面壁纸.png solo en Descargas.", true],
+  ] as const) {
+    const { id: chatId } = await db.chat.create({ data: { title: "Locate", approvalRule: "full" } });
+    const user = ui(crypto.randomUUID(), text);
+    const post = (part?: unknown) => route.POST(request({ chatId, messages: part ? [user, part] : [user], storedHistory: true }));
+    propose = true;
+    walk.mock.resetCalls();
+    const wire = await wireText(await post());
+    const reply = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+    const tool = decodePersistedAssistantToolMessage(reply.content)!.tools[0];
+    assert.equal(tool.state, "approval-requested", wire);
+    assert.ok(wire.includes(JSON.stringify(tool.input)), wire);
+    assert.deepEqual(visited(), []);
+    const decision = { id: reply.clientMessageId ?? reply.id, role: "assistant", parts: [{
+      type: "tool-findExternalProjectFiles", toolCallId: tool.toolCallId, input: tool.input,
+      state: "approval-responded", approval: { id: tool.approval!.id, approved },
+    }] };
+    if (approved) {
+      process.env.RIA_USER_DOWNLOADS = join(root, "desktop");
+      const stale = await post(decision);
+      assert.equal(stale.status, 409, await stale.text());
+      assert.deepEqual(visited(), []);
+      process.env.RIA_USER_DOWNLOADS = downloads;
+    }
+    const resumed = await post(decision);
+    assert.equal(resumed.status, 200, await resumed.clone().text());
+    const result = await wireText(resumed);
+    assert.deepEqual(visited(), approved ? [downloads] : [], result);
+    const sent = prompts.at(-1)!;
+    assert.equal(sent.includes(JSON.stringify(join(downloads, name))), approved, result);
+    if (!approved) assert.ok(!sent.includes(basename(root)));
+    assert.doesNotMatch(sent, /private file contents/);
+  }
 });

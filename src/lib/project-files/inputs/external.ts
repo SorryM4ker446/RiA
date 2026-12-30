@@ -6,10 +6,14 @@ import {
 } from "./file";
 
 export const places = ["desktop", "documents", "downloads"] as const;
-export const externalDiscoveryInput = z.strictObject({
+export const externalDiscoveryModelInput = z.strictObject({
   name: z.string().trim().min(2).max(180).describe("A filename or distinctive literal fragment in the user's message. Keep its original language and omit glob characters."),
-  location: z.enum(places).optional().describe("Use a named folder only when the user named it. Otherwise leave this out."),
-  directory: z.string().trim().max(4000).optional().describe("Exact absolute local directory only when the user supplied that directory. Omit with a named folder."),
+  location: z.enum(places).optional().describe("One common folder to confirm with the user. Supply exactly one of location or directory."),
+  directory: z.string().trim().max(4000).optional().describe("Exact absolute local directory supplied by the user, instead of location."),
+});
+// Old completed searches may omit both fields. Only a new request needs a scope.
+export const externalDiscoveryInput = externalDiscoveryModelInput.extend({
+  binding: z.strictObject({ rootId: z.string().regex(/^file-[a-f0-9]{64}$/) }).optional(),
 });
 
 const absolutePath = z.string().min(1).max(4000).describe("Absolute path of the one local text file.");

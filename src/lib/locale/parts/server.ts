@@ -81,8 +81,9 @@ export const serverMessages = {
   "server.editConflict.missingText": "找不到 edits[{index}].oldText。请按原样复制缩进和换行。",
   "server.editConflict.multipleMatches": "edits[{index}].oldText 命中 {count} 处（行 {lines}）。请增加上下文以唯一定位，或用 replaceAll 替换所有命中项。",
   "server.editConflict.overlappingEdits": "edits[{first}] 与 edits[{second}] 在第 {line} 行重叠。请基于原文合并这两处替换。",
-  "server.externalFile.discoveryName": "请使用用户这条消息里实际提到的文件名或名称片段。",
-  "server.externalFile.discoveryScope": "请使用用户说到的位置，或按名称在常用目录中查找。",
+  "server.externalFile.discoveryName": "请使用用户当前消息中的文件名或名称片段。如果缺少文件名，请用户在一条普通聊天消息里同时提供文件名和目录。",
+  "server.externalFile.discoveryScope": "请指定一个查找目录。位置不明确时，请用户在一条普通聊天消息里同时提供文件名和目录。如果使用绝对路径，请用引号括起完整路径。",
+  "server.externalFile.discoveryChanged": "查找位置已变更或无法核对。请拒绝旧请求，重新确认目录后再查找。",
   // --- shared error rendering ---------------------------------------------
   "lib.error.fallback": "请求失败，请稍后重试。",
   // The retry hint wraps a computed number, so both halves live outside the key.
