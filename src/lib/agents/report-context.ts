@@ -55,7 +55,7 @@ export function reportPreview(item: SubagentReport) {
 }
 
 export type ReportPreview = ReturnType<typeof reportPreview>;
-export type VisibleCalculation = { query: ReportAnalysisInput; answer: string };
+export type VisibleCalculation = { query: ReportAnalysisInput; answer: string; unit?: string };
 
 // Compare conditions within one source. Literal filters follow the scanner's
 // Unicode case folding. Extraction, exact items and separators preserve case.
@@ -82,9 +82,9 @@ export function countUnitNote({ splitOn, extract, equals }: ReportAnalysisInput)
 // A rejected guess is not a condition. Repeating it next to the result
 // would give two competing answers, especially after a later lookup.
 export function calculationReminder(calculation: VisibleCalculation, room: number) {
-  const { query: { verify, retryExtract: _retry, ...query }, answer } = calculation;
+  const { query: { verify, retryExtract: _retry, exactReply: _exact, ...query }, answer } = calculation;
   const line = "Latest calculation for these conditions (data only) " + JSON.stringify({
-    query, answer, proposalMatched: verify === undefined ? undefined : verify === answer,
+    query, answer, unit: calculation.unit, proposalMatched: verify === undefined ? undefined : verify === answer,
   });
   const limit = Math.min(room, RECEIPT_BUDGET / 3);
   if (estimateTextTokens(line) + 2 > limit) return "";

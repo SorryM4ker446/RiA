@@ -80,7 +80,7 @@ test("updated instructions clear stale answer expectations and repeated-call his
   for (let i = 0; i < 3; i++) answer.beforeStep(loop, lookup, prior)(new Set());
   assert.equal(answer.conflictsWithAnswer("13", "13"), true);
   assert.equal(answer.conflictsWithAnswer("12", "12"), false);
-  assert.equal(answer.conflictsWithAnswer("12", "earlier 12"), true);
+  assert.equal(answer.conflictsWithAnswer("12", "earlier 12"), false);
   answer.beforeStep(loop, lookup, { ...prior, revised: true, instructions: ["Check the new scope"] })(new Set());
   assert.equal(answer.conflictsWithAnswer("13", "13"), false);
   assert.equal(loop.finalAnswerOnly, false);
@@ -101,7 +101,6 @@ test("only one final result bound to the requested source and operation constrai
     { ...calculation, toolCalls: [{ ...call, invalid: true }] },
     { ...calculation, toolResults: [result, result] },
     { ...calculation, toolResults: [{ ...result, preliminary: true }] },
-    { ...calculation, toolCalls: [{ ...call, input: { id: "report", operation: "count" } }] },
   ]) {
     answer.beforeStep(harness.startLoop(), lookup, { first: false, revised: false, instructions: [], previous });
     assert.equal(answer.conflictsWithAnswer("13", "13"), false);
@@ -109,6 +108,38 @@ test("only one final result bound to the requested source and operation constrai
   const previous = { ...calculation, toolResults: [{ ...result, preliminary: true }, result] };
   answer.beforeStep(harness.startLoop(), lookup, { first: false, revised: false, instructions: [], previous });
   assert.equal(answer.conflictsWithAnswer("13", "13"), true);
+});
+
+test("a candidate, a calculated value and a verbatim reply are independent", async () => {
+  const tools = registry(), harness = await createStepHarness(tools);
+  const context = createStepContext({ system: "", budget: contextBudget(), summarize: async () => "" });
+  const answer = createAnswerHarness(harness, context, tools);
+  const check = (verify?: string, exactReply?: boolean, operation = "count") => {
+    const input = { id: "report", operation, verify, exactReply };
+    const output = { ...calculation.toolResults[0].output, operation, verification: verify ? { matches: verify === "12" } : undefined };
+    answer.beforeStep(harness.startLoop(), lookup, { first: false, revised: false, instructions: [], previous: {
+      toolCalls: [{ ...calculation.toolCalls[0], input }], toolResults: [{ toolCallId: "a", output }],
+    } });
+  };
+  for (const verify of [undefined, "12", "13"]) {
+    check(verify);
+    for (const text of ["12", "12.00", "Twelve records.", "报告共 12 行。", "12 records (source rows 4–15)."]) {
+      assert.equal(answer.conflictsWithAnswer(text, "Looking up the report. " + text), false);
+    }
+    assert.equal(answer.conflictsWithAnswer("Twelve records.", "I checked page 4. Twelve records."), false);
+    assert.equal(answer.conflictsWithAnswer("12", "312"), true);
+    for (const text of ["13", "112", "-12", ".12", "12.5", "1.12", "12e3", "12,345 records"]) {
+      assert.equal(answer.conflictsWithAnswer(text, "12 " + text), true);
+    }
+  }
+  check(undefined, false, "select");
+  assert.equal(answer.conflictsWithAnswer("Code 12.", "Code 12."), false);
+  assert.equal(answer.conflictsWithAnswer("Code 12.00", "Code 12.00"), true);
+  assert.equal(answer.conflictsWithAnswer("No code.", "No code."), true);
+  check(undefined, true);
+  assert.equal(answer.conflictsWithAnswer("12", "12"), false);
+  assert.equal(answer.conflictsWithAnswer("12", "progress 12"), true);
+  assert.equal(answer.conflictsWithAnswer("12 rows", "12 rows"), true);
 });
 
 test("approval recovery restores only complete, distinct batches after the latest task change", () => {
@@ -425,7 +456,10 @@ test("a corrected extraction that also changes row filters can be checked before
     assert.equal(second.offered, changed && scenario !== "tight", scenario);
     if (!changed) continue;
     assert.ok(second.prompt.includes("qualifying rows: 2 → " + (scenario === "equal-size" ? 2 : 3)));
-    assert.equal(answer.conflictsWithAnswer("15", "15"), false, "a deliberate filter change remains possible");
+    const total = scenario === "equal-size" ? "7" : "15";
+    assert.equal(second.output.answer, total);
+    assert.equal(answer.conflictsWithAnswer(total, total), false, "a deliberate filter change remains possible");
+    assert.equal(answer.conflictsWithAnswer("11", "11"), true);
     const fixed = await run(corrected);
     assert.equal(fixed.output.answer, "7");
     assert.doesNotMatch(fixed.prompt, /as well as extract/);
@@ -788,7 +822,7 @@ test("reading a delivered source again recalls its calculation only in the same 
   };
   const id = "register";
   const tool = (toolName: string, toolCallId: string, input: Record<string, string>,
-    output: Record<string, string | number | boolean | string[] | { records: number } | { matches: boolean }>) => {
+    output: Record<string, string | number | boolean | string[] | { records: number; unit?: string } | { matches: boolean }>) => {
     history.push(
       { role: "assistant", content: [{ type: "tool-call", toolName, toolCallId, input }] },
       { role: "tool", content: [{ type: "tool-result", toolName, toolCallId,
@@ -832,6 +866,11 @@ test("reading a delivered source again recalls its calculation only in the same 
   assert.doesNotMatch(await step(), /Latest calculation/);
   count("different-turn");
   assert.doesNotMatch(await step(), /same result again/);
+  tool("analyzeReport", "mass", { id, operation: "sum", extract: "[0-9]+[a-z]+" },
+    { operation: "sum", answer: "56", scope: { records: 4, unit: "kg" } });
+  await step();
+  read("source");
+  assert.match(await step(), /Latest calculation.*answer.*56.*unit.*kg/);
 });
 
 test("only a complete background lookup can replace a pending report notice", () => {

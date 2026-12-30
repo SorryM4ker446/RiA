@@ -881,7 +881,7 @@ export function createStepContext(params: {
             if (!query) continue;
             // An inconclusive scan still needs the analyzer to correct its
             // selection or filters, even on an already delivered report.
-            const rows = (output.scope as { qualifyingLines?: number } | undefined)?.qualifyingLines;
+            const { qualifyingLines: rows, unit } = (output.scope ?? {}) as { qualifyingLines?: number; unit?: unknown };
             if (output.answer === null) {
               started.add(id);
               // Only compare consecutive, visible, single-call steps. A
@@ -900,11 +900,12 @@ export function createStepContext(params: {
                 .filter(key => !["extract", "splitOn", "equals", "nth"].includes(key));
               if (fields.length) changedSelection = { fields, before: inconclusive.rows, after: rows };
             }
-            const current = { query, answer: output.answer };
+            const current = { query, answer: output.answer,
+              ...(query.operation === "sum" && typeof unit === "string" && unit ? { unit } : {}) };
             // Parallel calculations have no latest member. Keep the source
             // marked as scanned without promoting one component on a reread.
             calculated.set(id, parallel ? undefined : current);
-            if (query.verify === output.answer && output.verification?.matches === true) {
+            if (query.verify === undefined || (query.verify === output.answer && output.verification?.matches === true)) {
               if (!firstVerified) firstVerified = query;
               else separate ||= firstVerified.id !== id || differentConditions(firstVerified, query).length > 0;
               if (call === latest) multipleChecks = separate;

@@ -2336,6 +2336,8 @@ for (const [scenario, text, delivery, prefix] of [
   ["includes an earlier guess before the check", "2", "unverified", "3"],
   ["corrects a rejected proposal", "2", "reported"],
   ["contradicts the computed result", "3", "unverified"],
+  ["contradicts the result without a proposal", "3", "unverified"],
+  ["includes units and an explanation", "2 plots qualified, based on the survey.", "reported"],
   ["adds whitespace to an exact result", "2 ", "unverified"],
   ["uses a count as supporting evidence", "Two qualified.", "reported"],
   ["continues with a different lookup", "Closed.", "reported"],
@@ -2349,13 +2351,14 @@ for (const [scenario, text, delivery, prefix] of [
   await db.subagentRun.create({ data: { id, chatId: chat.id, title: "Survey", toolCallId: "survey",
     task: "Read", background: true, report, status: "done", finishedAt: new Date() } });
   const input = { id, operation: "count", records: "Plot ", where: ["clear"],
-    verify: scenario === "uses a count as supporting evidence" ? undefined : "3" };
+    exactReply: scenario === "adds whitespace to an exact result",
+    verify: scenario === "uses a count as supporting evidence" || scenario === "contradicts the result without a proposal" ? undefined : "3" };
   const seen = script(t, [
     { text: prefix, tool: { name: "analyzeReport", input } },
     ...(scenario === "continues with a different lookup" ? [{ tool: { name: "checkSubagents", input: { id, search: "Plot B" } } }] : []),
     { text },
   ], () => assert.fail("no new work"));
-  await ask(chat.id, "Check which plots qualify.");
+  await ask(chat.id, input.exactReply ? "Give only the exact count of qualifying plots." : "Check which plots qualify.");
   assert.ok(seen.parent[0].tools.includes("checkSubagents"));
   assert.ok(seen.parent[0].tools.includes("analyzeReport"));
   if (input.verify) assert.match(seen.parent[1].prompt, /proposed answer conflicts/);

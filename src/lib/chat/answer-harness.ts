@@ -1,12 +1,11 @@
 import { InvalidToolInputError, type ModelMessage, type ToolSet, type UIMessage } from "ai";
 import type { StepHarness } from "@/lib/agent/step-harness";
 import { progressWindow, type ToolStep } from "@/lib/agent/tool-progress";
-import { calculationReminder, differentConditions, prepareReportNotice, repeatedReportReminder, reportFollowUp, reportNoticeBudget, type ReportPreview } from "@/lib/agents/report-context";
+import { calculationReminder, differentConditions, prepareReportNotice, repeatedReportReminder, reportFollowUp, reportLiteral, reportNoticeBudget, type ReportPreview } from "@/lib/agents/report-context";
 import { estimateTextTokens } from "@/lib/models/input-size";
 import { ApiError } from "@/lib/server/api-error";
 import { toolLoadingOf } from "@/tools/deferred";
 import { planReminder } from "@/tools/definitions/update-plan";
-import { reportAnswerExpectation } from "./finish-reason";
 import { completedToolName, skippedToolCall } from "./tool-outcome";
 import type { createStepContext } from "./step-context";
 
@@ -35,17 +34,39 @@ function reportExpectation(step?: ToolStep) {
   if (final.length !== step.toolCalls.length || step.content?.some(part => part.type === "tool-error")) return;
   const results = new Map(final.map(item => [item.toolCallId, item.output]));
   for (const call of step.toolCalls) {
-    const input = call.input as { id?: string; operation?: string; verify?: string } | undefined;
+    const input = call.input as { id?: string; operation?: string; exactReply?: boolean } | undefined;
     const output = results.get(call.toolCallId) as { id?: string; operation?: string; status?: string; answer?: unknown; error?: unknown; skipped?: unknown } | undefined;
     results.delete(call.toolCallId);
     if (!input?.id || !input.operation || output?.id !== input.id || output.operation !== input.operation
       || output.status !== "done" || output.error || output.skipped) return;
-    if (step.toolCalls.length === 1 && typeof input.verify === "string") return reportAnswerExpectation(output);
+    if (step.toolCalls.length === 1 && typeof output.answer === "string" && output.answer.trim()) {
+      return { value: output.answer, exact: input.exactReply === true, literal: input.operation === "select" };
+    }
     if (output.answer !== null) return;
   }
   // Only a complete set of inconclusive scans establishes that no value
   // was obtained. A parallel component cannot constrain a combined answer.
   return null;
+}
+
+// Check the calculated value in the final answer, without treating a
+// candidate supplied to the scanner as an instruction about presentation.
+function consistentValue(text: string, { value, literal }: NonNullable<ReturnType<typeof reportExpectation>>) {
+  if (!/^[+-]?\d+(?:\.\d+)?$/.test(value)) {
+    const left = /^\w/.test(value) ? "(?<!\\w)" : "";
+    const right = /\w$/.test(value) ? "(?!\\w)" : "";
+    return new RegExp(left + reportLiteral(value) + right, "u").test(text);
+  }
+  // Compare whole decimal tokens without rounding. Prose with no figure
+  // (e.g. a count expressed in words) has no mechanically comparable claim.
+  const decimal = (n: string) => n.replace(/^−/, "-").replace(/^\+/, "").replaceAll(",", "").replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
+  const expected = literal ? value : decimal(value);
+  let comparable = false;
+  for (const [token] of text.matchAll(/[+\-−]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?/g)) {
+    if ((literal ? token : decimal(token)) === expected) return true;
+    comparable = true;
+  }
+  return comparable || literal ? false : undefined;
 }
 
 // Compare only complete visible receipts. Field names come from the strict
@@ -225,7 +246,7 @@ export function createAnswerHarness(harness: StepHarness, stepContext: Context, 
     stepContext.setStepNotes(withReports(guidance), optionalTools || condensed !== guidance ? withReports(condensed) : undefined);
   }
 
-  let expectedAnswer: string | null | undefined;
+  let expectedAnswer: ReturnType<typeof reportExpectation>;
   let checkHistory: ModelMessage[] | undefined;
   function beforeStep(progress: ReturnType<StepHarness["startLoop"]>, stepMessages: ModelMessage[], input: {
     first: boolean; previous?: ToolStep; resumed?: readonly ToolStep[]; revised: boolean; instructions: string[];
@@ -242,7 +263,7 @@ export function createAnswerHarness(harness: StepHarness, stepContext: Context, 
     expectedAnswer = changed ? undefined : reportExpectation(previous);
     // Preparation and provider recovery can still fold earlier checks.
     // Keep the step boundary, then evaluate visibility at settlement.
-    checkHistory = typeof expectedAnswer === "string" ? stepMessages.slice() : undefined;
+    checkHistory = expectedAnswer ? stepMessages.slice() : undefined;
     const updates: ModelMessage[] = input.instructions.map(content => ({ role: "user", content }));
     const reminder = tools && "updatePlan" in tools ? planReminder(stepMessages) : null;
     const notes: ModelMessage[] = reminder ? [{ role: "user", content: [{ type: "text", text: reminder }] }] : [];
@@ -266,7 +287,13 @@ export function createAnswerHarness(harness: StepHarness, stepContext: Context, 
         && calls.every(call => call.invalid && !call.providerExecuted);
     },
     conflictsWithAnswer(text: string, transcript: string) {
-      if (expectedAnswer === undefined || (expectedAnswer === text && expectedAnswer === transcript)) return false;
+      if (expectedAnswer === undefined) return false;
+      if (expectedAnswer === null) return true;
+      if (expectedAnswer.exact) return expectedAnswer.value !== text || expectedAnswer.value !== transcript;
+      // Earlier progress can join a final number into a different token. It
+      // cannot contradict a final sentence without a comparable figure.
+      const match = consistentValue(text, expectedAnswer);
+      if (match === undefined || (match && (text === transcript || consistentValue(transcript, expectedAnswer)))) return false;
       return !checkHistory || !stepContext.visibleReportEvidence(checkHistory, announcedAt).multipleChecks;
     },
   };

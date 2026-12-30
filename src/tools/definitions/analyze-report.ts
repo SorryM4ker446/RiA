@@ -8,7 +8,7 @@ const singleLineText = (value: string) => !/[\0\r\n\uD800-\uDFFF]/u.test(value);
 export const analyzeReportInput = z.strictObject({
   id: z.string().trim().min(1).max(40),
   operation: z.enum(["count", "distinct", "sum", "select"]),
-  records: literal.optional().describe("Omit for nonblank lines. Else literal on all records, even excluded. Never a newline."),
+  records: literal.optional().describe("Nonblank lines by default. Else literal on all records, even excluded."),
   after: literal.optional(),
   before: literal.optional(),
   includeBounds: z.enum(["after", "before", "both"]).optional(),
@@ -16,13 +16,14 @@ export const analyzeReportInput = z.strictObject({
   exclude: conditions,
   previous: conditions,
   next: conditions,
-  extract: z.string().min(1).max(240).optional().describe("Case-sensitive Rust regex, no lookaround. Non-overlapping full matches, captures ignored. Default whole lines."),
-  retryExtract: z.boolean().optional().describe("Corrects the last rejected pattern for this field."),
+  extract: z.string().min(1).max(240).optional().describe("Rust regex, case-sensitive, no lookaround. Non-overlapping full matches. Default whole lines."),
+  retryExtract: z.boolean().optional().describe("Retry this field's rejected pattern."),
   nth: z.number().int().min(-50000).max(50000).optional(),
   equals: literal.refine(singleLineText).optional(),
   splitOn: z.string().min(1).max(32).refine(singleLineText).optional()
-    .describe("count + equals only, no extract. Split on each listed character including field separators. Trim items."),
-  verify: z.string().min(1).max(256).refine(value => !!value.trim()).optional().describe("Expected final value. Omit for rules, regexes or components."),
+    .describe("count + equals only. Split on each character, trim items. Include field separators."),
+  verify: z.string().min(1).max(256).refine(value => !!value.trim()).optional().describe("Candidate value to check."),
+  exactReply: z.boolean().optional().describe("User requires only this value verbatim."),
 }).refine(q => !q.retryExtract || !!q.extract, "retryExtract requires the corrected extract pattern.")
   .refine(q => q.nth === undefined || (q.operation === "select" && q.nth !== 0), "nth requires select and starts at 1 or -1.")
   .refine(q => !q.includeBounds || ((q.includeBounds === "before" || !!q.after) && (q.includeBounds === "after" || !!q.before)),
