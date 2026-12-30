@@ -21,7 +21,7 @@ import { loadAccountChatDefaults, parseModelRefValue } from "@/features/chat/pre
 import { fetchGrants, type WorkspaceGrant } from "@/features/chat/directory-permissions";
 import { localizeMessage, t, tf } from "@/lib/locale";
 import { useLocale } from "@/lib/locale/client";
-import { cronOfPreset, isTimeZone, localInputOf, parseCron, presetOfCron, type SchedulePreset } from "@/lib/scheduler/cron";
+import { cronOfPreset, isTimeZone, localInputOf, parseCron, presetOfCron, tomorrowMorning, type SchedulePreset } from "@/lib/scheduler/cron";
 import { modelRefKey, type ModelLibraryItem, type ModelRef } from "@/lib/models/preferences-schema";
 import { cn } from "@/lib/utils/cn";
 import { TASK_TEMPLATES, taskTemplate, type TaskTemplateId } from "@/features/tasks/task-templates";
@@ -35,12 +35,6 @@ const DEFAULT_MODEL = "__default";
 const NO_FOLDER = "__none";
 /** The effort choice that stores nothing: follow the app's reasoning setting. */
 const APP_EFFORT = "__app";
-
-/** Tomorrow at nine, the time a new one-off task starts from. */
-function tomorrowMorning(): string {
-  const day = new Date(Date.now() + 86_400_000);
-  return `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}T09:00`;
-}
 
 /** The time zone as a place name: "Shanghai" for Asia/Shanghai. */
 const zoneLabel = (zone: string) => zone.split("/").at(-1)?.replaceAll("_", " ") || zone;
@@ -83,8 +77,9 @@ function useTurnChoices() {
  * each run works with: its model and folder, what happens to a missed time and
  * the time zone the schedule is read in.
  */
-export function TaskEditor({ task, template = "custom", saving, onSave, onCancel, onChanged }: {
+export function TaskEditor({ task, enable, template = "custom", saving, onSave, onCancel, onChanged }: {
   task: TaskView | null;
+  enable?: boolean;
   /** The template a new task starts from. */
   template?: TaskTemplateId;
   saving: boolean;
@@ -109,8 +104,10 @@ export function TaskEditor({ task, template = "custom", saving, onSave, onCancel
   const [dayOfWeek, setDayOfWeek] = useState(initial.type === "weekly" ? initial.dayOfWeek : 1);
   const [dayOfMonth, setDayOfMonth] = useState(initial.type === "monthly" ? String(initial.dayOfMonth) : "1");
   const [cron, setCron] = useState(initial.type === "custom" ? initial.cron : "0 9 * * 1-5");
-  // A task that already ran once opens on a fresh time rather than the one that passed.
-  const [runAt, setRunAt] = useState(() => task && !task.cron && task.nextRunAt && new Date(task.nextRunAt).getTime() > Date.now() ? localInputOf(new Date(task.nextRunAt), task.timeZone) : tomorrowMorning());
+  // Keep overdue times visible. Only turning a task back on calls for a fresh time.
+  const savedTime = task && !task.cron && task.nextRunAt ? localInputOf(new Date(task.nextRunAt), task.timeZone) : null;
+  const [runAt, setRunAt] = useState(() => !savedTime || (enable && task?.nextRunAt && Date.parse(task.nextRunAt) <= Date.now())
+    ? tomorrowMorning(new Date(), timeZone) : savedTime);
   const [catchUp, setCatchUp] = useState(task?.catchUp ?? true);
   const [model, setModel] = useState(task?.model ? modelRefKey(task.model) : DEFAULT_MODEL);
   const [folder, setFolder] = useState(task?.workspaceGrantId ?? NO_FOLDER);
@@ -169,6 +166,9 @@ export function TaskEditor({ task, template = "custom", saving, onSave, onCancel
       // The template a new task comes from, or the one an existing task keeps.
       const wordingTemplate = task ? task.template : templateId === "dailyBrief" || templateId === "weeklySummary" ? templateId : null;
       const wording = templateWording(wordingTemplate, title.trim(), prompt.trim());
+      // Minute precision cannot identify the saved second or which occurrence
+      // of a repeated local hour was selected. Omit an unchanged instant.
+      const keepTime = runAt === savedTime && timeZone.trim() === task?.timeZone;
       await onSave({
         kind, title: wording.title, timeZone: timeZone.trim(), catchUp,
         ...(!task && (wordingTemplate === "dailyBrief" || wordingTemplate === "weeklySummary") ? { template: wordingTemplate } : {}),
@@ -180,7 +180,7 @@ export function TaskEditor({ task, template = "custom", saving, onSave, onCancel
           reasoningEffort: effort === APP_EFFORT ? null : effort as TaskEffort,
         } : {}),
         // A task run only by hand clears both the repeat and the time.
-        ...(!chosen ? { cron: null, runAt: null } : chosen.type === "once" ? { runAt } : { cron: cronOfPreset(chosen) }),
+        ...(!chosen ? { cron: null, runAt: null } : chosen.type === "once" ? { runAt: keepTime ? undefined : runAt } : { cron: cronOfPreset(chosen) }),
       });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t("tasks.saveFailed"));

@@ -141,23 +141,32 @@ export function nextCronOccurrence(expression: string, timeZone: string, from: D
  * instant it names. Null when it is not a time that exists.
  */
 export function parseRunTime(value: string, timeZone: string): Date | null {
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})?$/.exec(value.trim());
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:\d{2})?$/.exec(value.trim());
   if (!match) return null;
-  if (match[7]) {
-    const instant = new Date(value.trim());
-    return Number.isFinite(instant.getTime()) ? instant : null;
-  }
   const [year, month, day, hour, minute, second] = match.slice(1, 7).map(part => Number(part ?? 0));
   const wall = Date.UTC(year, month - 1, day, hour, minute, second);
   const read = new Date(wall);
   // A date that rolled over (the 31st of June) is not the date that was written.
   if (read.getUTCFullYear() !== year || read.getUTCMonth() !== month - 1 || read.getUTCDate() !== day || hour > 23 || minute > 59 || second > 59) return null;
-  return instantOfLocalTime(wall, timeZone);
+  if (match[8]) {
+    const instant = new Date(match[0]);
+    return Number.isFinite(instant.getTime()) ? instant : null;
+  }
+  const instant = instantOfLocalTime(wall, timeZone);
+  if (instant && match[7]) instant.setUTCMilliseconds(Number(match[7].padEnd(3, "0")));
+  return instant;
 }
 
 /** An instant as the date and time a form shows for it in a zone: `YYYY-MM-DDTHH:mm`. */
 export function localInputOf(instant: Date, timeZone: string): string {
   return new Date(wallTime(instant.getTime(), timeZone)).toISOString().slice(0, 16);
+}
+
+/** The default one-off time advances one calendar day in the task's zone. */
+export function tomorrowMorning(now: Date, timeZone: string): string {
+  const day = new Date(wallTime(now.getTime(), timeZone));
+  day.setUTCDate(day.getUTCDate() + 1);
+  return day.toISOString().slice(0, 10) + "T09:00";
 }
 
 export type SchedulePreset =

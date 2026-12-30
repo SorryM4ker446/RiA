@@ -196,6 +196,36 @@ test("a one-off task stays scheduled after running early, and deleting keeps its
   expect((await browserData(page, `${app.origin}/api/conversations`) as Array<{ id: string }>).map(chat => chat.id)).toEqual([chatId]);
 });
 
+test("editing a one-time task keeps the precise instant through a repeated hour and an overdue display", async ({ page, app }) => {
+  const year = new Date().getUTCFullYear() + 1;
+  const sunday = 1 + (7 - new Date(Date.UTC(year, 10, 1)).getUTCDay()) % 7;
+  const day = `${year}-11-0${sunday}`;
+  const runAt = `${day}T06:30:45.123Z`;
+  await openWorkspace(page, app.origin);
+  const created = await browserApi(page, `${app.origin}/api/tasks`, "POST", {
+    kind: "backupReminder", title: "Archive", enabled: true, runAt, timeZone: "America/New_York",
+  });
+  expect(created.status).toBe(201);
+  await page.goto(`${app.origin}/tasks`);
+  const editor = page.getByRole("dialog", { name: "Edit task", exact: true });
+  let title = "Archive";
+  for (const [next, offset] of [["Renamed", -1], ["Overdue", 1]] as const) {
+    await page.clock.setFixedTime(new Date(Date.parse(runAt) + offset));
+    await rowAction(page, title, "Edit");
+    await expect(editor.getByRole("button", { name: `Date ${day} 01:30`, exact: true })).toBeVisible();
+    await editor.getByLabel("Name", { exact: true }).fill(next);
+    await editor.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(editor).toHaveCount(0);
+    expect((await browserData(page, `${app.origin}/api/tasks`) as Task[])[0]).toMatchObject({ title: next, nextRunAt: runAt });
+    title = next;
+  }
+  await rowAction(page, title, "Edit");
+  await chooseTaskDateTime(page, editor, "Date", `${year}-11-12T12:15`);
+  await editor.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(editor).toHaveCount(0);
+  expect((await browserData(page, `${app.origin}/api/tasks`) as Task[])[0].nextRunAt).toBe(`${year}-11-12T17:15:00.000Z`);
+});
+
 test("re-enabling a recovered one-time task after a clock correction asks for a new date", async ({ page, app }) => {
   const year = new Date().getUTCFullYear() + 1;
   const runAt = `${year}-01-15T14:30:00.000Z`;

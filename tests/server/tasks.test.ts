@@ -14,7 +14,7 @@ import { seedTestModelPreferences } from "../helpers/model-library";
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
 const { db } = await import("@/db");
-const { nextCronOccurrence, parseCron, parseRunTime, presetOfCron, cronOfPreset } = await import("@/lib/scheduler/cron");
+const { nextCronOccurrence, parseCron, parseRunTime, presetOfCron, cronOfPreset, localInputOf, tomorrowMorning } = await import("@/lib/scheduler/cron");
 const { createTask, updateTask, deleteTask, listTasks, claimDueTask, claimTaskNow, completeTask, releaseInterruptedTasks, TASK_LIMITS } = await import("@/lib/scheduler/jobs");
 const { runDueTask, startDueTask, startTaskNow, stopTask, startScheduler } = await import("@/lib/scheduler/runner");
 const { claimNoticesToAnnounce } = await import("@/lib/scheduler/notices");
@@ -218,6 +218,52 @@ test("a time to run once is read in the task's zone, and a time that does not ex
   assert.equal(parseRunTime("2026-06-31T09:30", "UTC"), null);
   assert.equal(parseRunTime("2026-03-29T01:30", "Europe/London"), null, "the clocks jumped over it");
   assert.equal(parseRunTime("tomorrow", "UTC"), null);
+});
+
+test("the next morning follows the task's calendar across time zones and a 25-hour day", () => {
+  const now = new Date("2031-07-03T04:00:00Z");
+  assert.equal(tomorrowMorning(now, "Pacific/Honolulu"), "2031-07-03T09:00");
+  assert.equal(tomorrowMorning(now, "Asia/Tokyo"), "2031-07-04T09:00");
+  const beforeFallBack = new Date("2031-11-02T04:30:00Z");
+  assert.equal(tomorrowMorning(beforeFallBack, "America/New_York"), "2031-11-03T09:00");
+});
+
+test("local and offset times validate the written calendar date before conversion and keep fractions", async () => {
+  for (const zone of ["", "Z", "+05:30", "-04:00"]) {
+    for (const invalid of ["2031-06-31T09:30", "2031-02-29T23:59:59.999", "2032-01-01T24:00"]) {
+      assert.equal(parseRunTime(invalid + zone, "UTC"), null, invalid + zone);
+    }
+  }
+  assert.equal(iso(parseRunTime("2032-02-29T00:10:02.45", "Asia/Kathmandu")), "2032-02-28T18:25:02.450Z");
+  assert.equal(iso(parseRunTime("2032-02-29T00:10:02.45+05:45", "UTC")), "2032-02-28T18:25:02.450Z");
+  await assert.rejects(createTask(daily({ cron: null, runAt: "2031-06-31T09:30Z" }), new Date("2031-01-01")), { code: "VALIDATION_ERROR" });
+  assert.equal(await db.scheduledJob.count(), 0);
+});
+
+test("a one-off task keeps the second occurrence of a repeated minute through edits, then fires exactly once", async () => {
+  const timeZone = "America/New_York";
+  const start = new Date("2031-11-02T04:00Z");
+  const due = "2031-11-02T06:30:45.123Z";
+  const task = await createTask(daily({ cron: null, runAt: "2031-11-02T01:30:45.123-05:00", timeZone }), start);
+  assert.equal(task.nextRunAt, due);
+  const display = localInputOf(new Date(due), timeZone);
+  assert.equal(display, "2031-11-02T01:30");
+  assert.equal(iso(parseRunTime(display, timeZone)), "2031-11-02T05:30:00.000Z");
+  await assert.rejects(updateTask(task.id, { runAt: "2032-04-31T10:00-04:00" }, start), { code: "VALIDATION_ERROR" });
+  assert.equal((await updateTask(task.id, { title: "New title", timeZone }, start))?.nextRunAt, due);
+  assert.equal(await claimDueTask(new Date(Date.parse(due) - 1)), null);
+  const now = new Date(Date.parse(due) + 1);
+  assert.equal((await updateTask(task.id, { title: "Already due", timeZone }, now))?.nextRunAt, due);
+  const run = await claimDueTask(now);
+  assert.equal(run?.id, task.id);
+  assert.ok(await completeTask(task.id, { status: "succeeded" }, now, run!.runId));
+  const renamed = await updateTask(task.id, { title: "Finished", timeZone }, now);
+  assert.equal(renamed?.enabled, false);
+  assert.equal(renamed?.nextRunAt, due);
+  assert.equal(await claimDueTask(new Date(+now + HOUR)), null);
+  assert.equal((await listScheduledRuns(task.id)).length, 1);
+  const changed = await updateTask(task.id, { runAt: "2031-11-03T09:00", timeZone: "Asia/Kathmandu", enabled: true }, now);
+  assert.equal(changed?.nextRunAt, "2031-11-03T03:15:00.000Z");
 });
 
 test("a schedule chosen in the form opens as the same choice", () => {

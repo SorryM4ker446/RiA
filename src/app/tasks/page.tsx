@@ -249,7 +249,7 @@ export default function TasksPage() {
         <DialogContent>
           <DialogHeader title={shown?.task ? t("tasks.editTitle") : t("tasks.create")} description={t("tasks.editorDescription")} />
           {/* Keyed by the opening, so each one starts from the values of what it edits, a second opening of the same task included. */}
-          {shown ? <TaskEditor key={opening} task={shown.task} template={shown.template} saving={pending.includes(shown)} onSave={save} onCancel={() => void closeEditor()} onChanged={noteFormChanged} /> : null}
+          {shown ? <TaskEditor key={opening} task={shown.task} enable={shown.enable} template={shown.template} saving={pending.includes(shown)} onSave={save} onCancel={() => void closeEditor()} onChanged={noteFormChanged} /> : null}
         </DialogContent>
       </Dialog>
       <AlertDialog open={!!closing && closing === editing} onOpenChange={open => { if (!open) setClosing(null); }}>

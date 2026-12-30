@@ -57,6 +57,8 @@ The conversation's own controls for these show the task's values and save to the
 
 Times are read in the task's IANA time zone, which starts as the device's own. A daily 09:00 stays at 09:00 local time across daylight saving changes. A time the clocks skip that day is skipped rather than moved to another hour. A time the clocks pass twice runs once, at the first. A monthly day that a month does not have (the 31st in April) skips that month.
 
+For a one-time task, a timestamp with a UTC offset or `Z` specifies the exact instant. The calendar date must exist even when an offset is supplied. The editor shows the local time to the minute. Editing the title or instructions keeps the original instant, including seconds, fractions and a later occurrence of a repeated hour. Changing the date, time or time zone schedules the displayed time in the selected zone.
+
 A schedule that never occurs (`0 0 31 2 *`) is refused when saved. So is a one-off time that has passed or does not exist in its time zone.
 
 A task that runs once is switched off after it runs at its time. Running it by hand before then leaves that time still to come. A manual start at or after the due time covers that occurrence. If you change the schedule during a run, the new time survives completion and restart, even if the system clock moves back. To run a used-up task again, choose a new time before switching it back on.
