@@ -23,7 +23,7 @@ import { useConfirm } from "@/components/ui/confirm-dialog";
 const example = () => (JSON.stringify([{ question: t("ui.knowledge.retrieval-evaluation.howCanIGetReimbursedFor"), expectedFilenames: [t("ui.knowledge.retrieval-evaluation.travelPolicyMd")], requiredFacts: [t("ui.knowledge.retrieval-evaluation.tenBusinessDays"), t("ui.knowledge.retrieval-evaluation.writtenExplanation")], expectations: [{ kind: "condition", statement: t("ui.knowledge.retrieval-evaluation.taxReceiptsMustBeRetainedWhen") }, { kind: "quantity", statement: t("ui.knowledge.retrieval-evaluation.theDeadlineIsTenBusinessDays") }, { kind: "exception", statement: t("ui.knowledge.retrieval-evaluation.lateSubmissionsRequireAWrittenExplanation") }], answerable: true }, { question: t("ui.knowledge.retrieval-evaluation.doesTheKnowledgeBaseDescribeThe"), answerable: false }], null, 2));
 const metric = (value: number | null) => value == null ? t("ui.knowledge.retrieval-evaluation.notConfiguredNotRun") : `${Math.round(value * 100)}%`;
 
-export function RetrievalEvaluation() {
+export function RetrievalEvaluation({ onEvaluated }: { onEvaluated: () => Promise<void> }) {
   useLocale();
   const confirm = useConfirm();
   const [editedCases, setCases] = useState<string | null>(null);
@@ -63,7 +63,7 @@ export function RetrievalEvaluation() {
     try {
       const response = await workspaceFetch("/api/documents/evaluate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirm: true, generateAnswers: generate, judgeAnswers: judge, ...(templateId ? { assistantTemplateId: templateId } : {}), cases: parsed }), signal: controller.signal });
       const payload = await response.json(); if (!response.ok) throw new Error(getApiErrorMessage(payload, t("ui.knowledge.retrieval-evaluation.evaluationFailed")));
-      if (!controller.signal.aborted) setReport(payload.data);
+      if (!controller.signal.aborted) { setReport(payload.data); await onEvaluated(); }
     } catch (error) { setError(controller.signal.aborted ? t("ui.knowledge.retrieval-evaluation.evaluationCancelledModelRequestsAlreadySent") : error instanceof Error ? error.message : t("ui.knowledge.retrieval-evaluation.evaluationFailed")); }
     finally { if (request.current === controller) { request.current = null; setBusy(false); } }
   }

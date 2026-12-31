@@ -1,6 +1,7 @@
 import { db } from "@/db";
 import { Prisma } from "@prisma/client";
 import { embedTextsWithModel } from "@/lib/ai/embedding";
+import { embeddingTarget } from "@/lib/models/embedding-space";
 import { readPreferences } from "@/lib/models/preferences";
 import { getModelProvider } from "@/lib/models/providers";
 import { libraryModel, type ModelRef } from "@/lib/models/preferences-schema";
@@ -23,6 +24,11 @@ export async function selectedDocumentEmbeddingModel(tx: Prisma.TransactionClien
   const ref = settings.embedding;
   return ref && getModelProvider(ref.providerId).isConfigured() && libraryModel(settings, "embedding", ref) ? ref : null;
 }
+/** A query or batch must retain the revision it started preparing against. */
+export async function documentEmbeddingTarget(signal?: AbortSignal) {
+  const target = await embeddingTarget(signal);
+  return target && getModelProvider(target.model.providerId).isConfigured() ? target : null;
+}
 /**
  * Loads the chosen model's vectors into the search index ahead of the first
  * search, which otherwise waits for it: seconds for a library of a hundred
@@ -39,13 +45,14 @@ export async function warmDocumentSearch() {
  * changed since), or unreadable. Read from the search index, which checks the
  * actual vector and its contextual hash, rather than from non-empty columns.
  */
-export async function semanticCoverage(ids: string[]) {
+export async function semanticCoverage(ids: string[], observed?: ModelRef & { dimensions: number }) {
   const modelRef = await selectedDocumentEmbeddingModel();
   const counts = new Map<string, number>();
   const details = new Map<string, { stale: number; differentModel: number; invalid: number }>();
   if (!modelRef || !ids.length) return { modelRef, counts, details };
   const wanted = new Set(ids);
-  for (const [id, coverage] of await documentVectorCoverage(modelRef)) {
+  const dimensions = observed?.providerId === modelRef.providerId && observed.modelId === modelRef.modelId ? observed.dimensions : undefined;
+  for (const [id, coverage] of await documentVectorCoverage(modelRef, undefined, dimensions)) {
     if (!wanted.has(id)) continue;
     if (coverage.ready) counts.set(id, coverage.ready);
     if (coverage.stale || coverage.invalid) details.set(id, { stale: coverage.stale, differentModel: 0, invalid: coverage.invalid });
@@ -111,8 +118,9 @@ export async function indexDocumentEmbeddings(id: string, expectedHash: string, 
   activeIndexes.add(id);
   try {
     signal?.throwIfAborted();
-    const modelRef = await selectedDocumentEmbeddingModel();
-    if (!modelRef) throw new ApiError({ code: "CONFIGURATION_ERROR", message: t("server.documents.chooseEmbedding") });
+    const target = await documentEmbeddingTarget(signal);
+    if (!target) throw new ApiError({ code: "CONFIGURATION_ERROR", message: t("server.documents.chooseEmbedding") });
+    const modelRef = target.model;
     if (modelRef.providerId !== expectedModel.providerId || modelRef.modelId !== expectedModel.modelId) throw new ApiError({ code: "CONFLICT", message: t("server.documents.embeddingChanged") });
     const document = await db.knowledgeDocument.findUnique({ where: { id }, select: documentVersion });
     if (!document) throw new ApiError({ code: "NOT_FOUND", message: t("errors.documentDeleted") });
@@ -120,14 +128,18 @@ export async function indexDocumentEmbeddings(id: string, expectedHash: string, 
     const index = await documentBatchIndex(modelRef, document, signal);
     const total = document._count.chunks;
     const batch = await nextBatch(document, modelRef, index, signal);
-    await checkVersion(db, document);
     signal?.throwIfAborted();
-    if (!batch.length) return { indexed: total, total, remaining: 0, modelRef };
+    if (!batch.length) {
+      await checkVersion(db, document);
+      signal?.throwIfAborted();
+      return { indexed: total, total, remaining: 0, modelRef };
+    }
     const timeout = AbortSignal.timeout(30_000);
     const embeddingSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     const texts = batch.map(chunk => documentEmbeddingText(chunk, document));
-    const result = await embedTextsWithModel(texts, embeddingSignal, modelRef);
+    const result = await embedTextsWithModel(texts, embeddingSignal, { ...modelRef, revision: target.space.revision }, () => checkVersion(db, document));
     signal?.throwIfAborted();
+    if (result.superseded) throw new ApiError({ code: "CONFLICT", message: t("server.documents.embeddingChanged") });
     // A provider that refused says why: a rejected key or a dropped model is a setting to fix.
     if (!result.modelRef && providerStatusOf(result.error) !== undefined && !timeout.aborted) throw describeProviderFailure(result.error, providerNameOf(modelRef.providerId));
     if (timeout.aborted) throw new ApiError({ code: "TIMEOUT", message: t("server.documents.embeddingTimeout") });
@@ -137,8 +149,11 @@ export async function indexDocumentEmbeddings(id: string, expectedHash: string, 
     const compatible = changedWidth ? [...index.otherDimensions].filter(([, dimensions]) => dimensions * 4 === width) : [];
     const revision = await db.$transaction(async tx => {
       signal?.throwIfAborted();
-      const selected = await selectedDocumentEmbeddingModel(tx);
-      if (selected?.providerId !== modelRef.providerId || selected.modelId !== modelRef.modelId) throw new ApiError({ code: "CONFLICT", message: t("server.documents.embeddingChanged") });
+      const settings = await readPreferences(tx);
+      const selected = libraryModel(settings, "embedding", settings.embedding);
+      if (selected?.providerId !== modelRef.providerId || selected.modelId !== modelRef.modelId || !getModelProvider(modelRef.providerId).isConfigured()
+        || selected.embeddingSpace?.revision !== (result.revision ?? target.space.revision)
+        || (width && selected.embeddingSpace?.dimensions && selected.embeddingSpace.dimensions * 4 !== width)) throw new ApiError({ code: "CONFLICT", message: t("server.documents.embeddingChanged") });
       if (result.modelRef?.providerId !== modelRef.providerId || result.modelRef.modelId !== modelRef.modelId) throw new ApiError({ code: "UPSTREAM_FAILED", message: t("server.documents.embeddingFailed") });
       if (vectors.length !== batch.length || result.embeddings.length !== batch.length || vectors.some(vector => vector.byteLength !== width) ||
           (changedWidth && compatible.length !== index.ready.size)) throw new ApiError({ code: "UPSTREAM_FAILED", message: t("server.documents.embeddingInvalid") });

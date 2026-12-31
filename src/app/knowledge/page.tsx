@@ -9,7 +9,7 @@ import { Status } from "@/components/ui/status";
 import { SelectField, SelectOption } from "@/components/ui/select";
 
 import { getApiErrorMessage as readApiErrorMessage } from "@/lib/api-error-message";
-import { FormEvent, useEffect, useRef, useState, type ReactNode } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 
 import { useAwaitingFirstLoad } from "@/lib/use-awaiting-first-load";
@@ -111,6 +111,7 @@ export default function KnowledgePage() {
   const [documentHits, setDocumentHits] = useState<DocumentSource[] | null>(null);
   const [documentError, setDocumentError] = useState<string | null>(null);
   const [searchingDocuments, setSearchingDocuments] = useState(false);
+  const [indexRefresh, setIndexRefresh] = useState(0);
   const documentSearch = useRef<AbortController | null>(null);
   const [key, setKey] = useState("");
   const [value, setValue] = useState("");
@@ -192,6 +193,14 @@ export default function KnowledgePage() {
     }
   }
 
+  const clearDocumentSearch = useCallback(() => {
+    documentSearch.current?.abort();
+    documentSearch.current = null;
+    setSearchingDocuments(false);
+    setDocumentHits(null);
+    setDocumentError(null);
+  }, []);
+
   async function searchDocuments() {
     const query = search.trim();
     if (!query) return;
@@ -202,7 +211,10 @@ export default function KnowledgePage() {
     setDocumentError(null);
     try {
       const found = await searchDocumentContent(query, [], controller.signal);
-      if (!controller.signal.aborted) setDocumentHits(found.sources);
+      if (!controller.signal.aborted) {
+        setDocumentHits(found.sources);
+        if (found.checkIndex) setIndexRefresh(version => version + 1);
+      }
     } catch (searchError) {
       if (!controller.signal.aborted) setDocumentError(searchError instanceof Error ? searchError.message : t("documents.requestFailed"));
     } finally {
@@ -233,9 +245,7 @@ export default function KnowledgePage() {
     cancelRead();
     setSearch(value);
     setError(null);
-    documentSearch.current?.abort();
-    setDocumentHits(null);
-    setDocumentError(null);
+    clearDocumentSearch();
     const q = value.trim();
     if (entryPage !== firstEntryPage && q === entryPage.q && filter === entryPage.view && !pageNeedsRefresh) {
       intent.current = entryPage;
@@ -253,6 +263,7 @@ export default function KnowledgePage() {
   }
 
   function refreshAfterWrite() {
+    setIndexRefresh(version => version + 1);
     if (!intent.current) return;
     setPageNeedsRefresh(true);
     void loadPending();
@@ -490,6 +501,11 @@ export default function KnowledgePage() {
         </form>
       ) : null}
 
+      {/* Index changes affect entries as well as documents, including in a library with no documents. */}
+      <DocumentLibrary mode={view === "documents" ? "full" : "overview"} hidden={view === "entries" || searching}
+        importOpen={importOpen} onImportClose={() => setImportOpen(false)} onShowAll={() => go("documents")}
+        indexRefresh={indexRefresh} onIndexChanged={clearDocumentSearch} />
+
       {searching ? (
         <section aria-label={t("knowledge.overviewSearch.label")} aria-busy={isLoading || searchingDocuments} className="knowledge-search-results">
           {matchesSearch ? <>
@@ -507,9 +523,6 @@ export default function KnowledgePage() {
           <DocumentSources sources={documentHits ?? []} />
         </section>
       ) : null}
-
-      {/* One library in the same place for the overview and its own view, so an open import survives the step between them. */}
-      {view !== "entries" ? <DocumentLibrary mode={view === "documents" ? "full" : "overview"} hidden={searching} importOpen={importOpen} onImportClose={() => setImportOpen(false)} onShowAll={() => go("documents")} /> : null}
 
       {view === "overview" ? (
         <section aria-label={t("knowledge.entriesTitle")} aria-busy={isLoading} className={searching ? "hidden" : "flex min-w-0 flex-col gap-4 pt-3"} hidden={searching}>

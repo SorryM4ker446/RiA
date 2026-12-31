@@ -1,8 +1,9 @@
 import { Prisma } from "@prisma/client";
 import { db } from "@/db";
 import { embedTextsWithModel } from "@/lib/ai/embedding";
-import { getModelPreferences, readPreferences } from "@/lib/models/preferences";
-import { modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
+import { embeddingTarget } from "@/lib/models/embedding-space";
+import { readPreferences } from "@/lib/models/preferences";
+import { libraryModel, modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { entryVector } from "./entry-embedding";
@@ -22,9 +23,8 @@ import { entryVector } from "./entry-embedding";
 const BATCH_SIZE = 50;
 const MAX_ROWS_PER_RUN = 1000;
 
-export async function currentEmbeddingRef() {
-  const preferences = await getModelPreferences();
-  return preferences.embedding;
+export async function currentEmbeddingRef(tx: Prisma.TransactionClient = db) {
+  return (await readPreferences(tx)).embedding;
 }
 
 function staleFor(ref: ModelRef): Prisma.MemoryWhereInput {
@@ -39,7 +39,7 @@ function staleFor(ref: ModelRef): Prisma.MemoryWhereInput {
 
 export async function staleEmbeddingSummary() {
   return db.$transaction(async tx => {
-    const ref = (await readPreferences(tx)).embedding;
+    const ref = await currentEmbeddingRef(tx);
     const total = await tx.memory.count();
     const stale = ref ? await tx.memory.count({ where: staleFor(ref) }) : total;
     return { total, stale, embedding: ref ? modelRefKey(ref) : null };
@@ -49,8 +49,10 @@ export async function staleEmbeddingSummary() {
 const missingVectors = () => new ApiError({ code: "UPSTREAM_FAILED", message: t("lib.documents.entriesNotEmbedded") });
 
 export async function reindexStaleEmbeddings(): Promise<{ reindexed: number; remaining: number; embedding: string | null; error?: unknown }> {
-  const ref = await currentEmbeddingRef();
-  if (!ref) return { reindexed: 0, remaining: await db.memory.count(), embedding: null };
+  const selection = await embeddingTarget();
+  if (!selection) return { reindexed: 0, remaining: await db.memory.count(), embedding: null };
+  const ref = selection.model;
+  const expected = { ...ref, revision: selection.space.revision };
   const target = modelRefKey(ref);
   const stale = staleFor(ref);
   let reindexed = 0;
@@ -63,10 +65,14 @@ export async function reindexStaleEmbeddings(): Promise<{ reindexed: number; rem
       select: { id: true, key: true, value: true, embeddingModelId: true, embeddingModelProvider: true },
     });
     if (!batch.length) break;
-    const { embeddings, modelRef, error } = await embedTextsWithModel(batch.map(row => `${row.key} ${row.value}`));
+    const { embeddings, modelRef, error, revision, superseded } = await embedTextsWithModel(batch.map(row => `${row.key} ${row.value}`), undefined, expected);
+    if (superseded) break;
     const committed = await db.$transaction(async tx => {
-      const selected = (await readPreferences(tx)).embedding;
-      if (!selected || modelRefKey(selected) !== target) return;
+      const settings = await readPreferences(tx);
+      const selected = libraryModel(settings, "embedding", settings.embedding);
+      if (!selected || modelRefKey(selected) !== target || selected.embeddingSpace?.revision !== (revision ?? expected.revision)) return;
+      const dimensions = selected.embeddingSpace?.dimensions;
+      if (dimensions && embeddings.some(vector => vector && dimensions !== vector.length)) return;
       if (modelRef && modelRefKey(modelRef) !== target) return { indexed: 0, failed: true };
       let indexed = 0, failed = false;
       for (const [offset, row] of batch.entries()) {
@@ -85,6 +91,7 @@ export async function reindexStaleEmbeddings(): Promise<{ reindexed: number; rem
       return { indexed, failed };
     });
     if (!committed) break;
+    if (revision) expected.revision = revision;
     reindexed += committed.indexed;
     if (committed.failed) { failure = error ?? missingVectors(); break; }
     if (!committed.indexed || batch.length < BATCH_SIZE) break;

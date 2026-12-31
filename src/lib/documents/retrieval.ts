@@ -4,7 +4,7 @@ import { tokenizeQuery } from "@/lib/knowledge/entry-retrieval";
 import { embeddingModelSelected, embedTextWithModel, type QueryEmbeddingTarget } from "@/lib/ai/embedding";
 import { documentEmbeddingText, searchToken } from "@/lib/documents/lexical";
 import { hashDocumentContent } from "@/lib/documents/chunks";
-import { selectedDocumentEmbeddingModel } from "@/lib/documents/semantic";
+import { documentEmbeddingTarget } from "@/lib/documents/semantic";
 import { normalizeVector } from "@/lib/documents/vectors";
 import { documentVectorCoverage, searchDocumentVectors } from "@/lib/documents/vector-index";
 import type { ModelRef } from "@/lib/models/preferences-schema";
@@ -80,11 +80,13 @@ export async function retrieveDocuments(query: string, limit = 8, collections: s
   const started = performance.now();
   const policy = retrievalPolicySchema.parse(inputPolicy);
   const diagnostics: DocumentDiagnostics = { outcome: "empty-query", semantic: "not-run", corpusChunks: 0, compatibleVectors: 0, scannedVectors: 0, staleVectors: 0, invalidVectors: 0, lexicalCandidates: 0, semanticCandidates: 0, selectedSources: 0, contextChars: 0, durationMs: 0, policy };
+  let queryWidth: number | undefined;
+  let queryRevision: string | undefined;
   const finish = async (sources: (DocumentSource & { score: number })[], modelRef?: ModelRef | null) => {
     signal?.throwIfAborted();
     // Rebuild the list locally if the model changed during ranking or while
     // reading neighboring passages. A semantic hit can affect both.
-    if (modelRef && diagnostics.semantic === "ready" && !await embeddingModelSelected(modelRef)) {
+    if (modelRef && diagnostics.semantic === "ready" && !await embeddingModelSelected(modelRef, queryWidth, queryRevision)) {
       return retrieveDocuments(query, limit, collections, signal, inputPolicy, null);
     }
     signal?.throwIfAborted();
@@ -121,7 +123,8 @@ export async function retrieveDocuments(query: string, limit = 8, collections: s
     .map(row => ({ id: row.id, score: Number(row.score) })).filter(row => row.score > 0);
 
   let semantic: Array<{ id: string; score: number }> = [];
-  const modelRef = await selectedDocumentEmbeddingModel();
+  const selectedModel = await documentEmbeddingTarget(signal);
+  const modelRef = selectedModel && { ...selectedModel.model, revision: selectedModel.space.revision };
   diagnostics.lexicalCandidates = lexical.length;
   diagnostics.semantic = !modelRef ? "not-configured" : embedQuery === null ? "failed" : "unindexed";
   // A stored blob alone is not a usable vector. The index checks its bytes
@@ -139,10 +142,14 @@ export async function retrieveDocuments(query: string, limit = 8, collections: s
     signal?.throwIfAborted();
     const vector = normalizeVector(result.embedding);
     if (vector && result.modelRef?.providerId === modelRef.providerId && result.modelRef.modelId === modelRef.modelId) {
-      diagnostics.semantic = "ready";
       // No fixed similarity threshold: every model has its own scale, and even within one the
       // scores of right and wrong passages overlap. The closest passages are ranked and fused.
+      queryWidth = vector.length;
+      queryRevision = result.revision;
       const found = await searchDocumentVectors({ model: modelRef, query: vector, collections: scope, signal });
+      // The query reveals the current dimensions. A gateway can retain a
+      // model ID while changing its vector space between calls.
+      diagnostics.semantic = found.compatible ? "ready" : found.invalid ? "failed" : "unindexed";
       semantic = found.results;
       diagnostics.compatibleVectors = found.compatible;
       diagnostics.scannedVectors = found.scanned;

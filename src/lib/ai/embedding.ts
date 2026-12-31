@@ -3,6 +3,7 @@ import { attemptAccess } from "@/lib/models/attempt-access";
 import { getEmbeddingModel } from "@/lib/ai/client";
 import { setupServerProxy } from "@/lib/server/proxy";
 import { getModelPreferences } from "@/lib/models/preferences";
+import { embeddingTarget, observeEmbeddingSpace } from "@/lib/models/embedding-space";
 import { getModelProvider } from "@/lib/models/providers";
 import { libraryModel, modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
 
@@ -48,17 +49,24 @@ function offlineEmbedding(value: string): number[] {
   return magnitude === 0 ? vector : vector.map((component) => component / magnitude);
 }
 
-function isEmbeddingAvailable(): boolean {
-  return getModelProvider(SMOKE_EMBEDDING_PROVIDER).isConfigured();
-}
-
 const SMOKE_EMBEDDING_PROVIDER = "openrouter";
 
-export type QueryEmbeddingTarget = { model: ModelRef; hasVectors: () => Promise<boolean> };
+type ExpectedEmbedding = ModelRef & { revision?: string };
+export type QueryEmbeddingTarget = { model: ExpectedEmbedding; hasVectors: () => Promise<boolean> };
+type EmbeddingResult = {
+  embeddings: Array<number[] | null>;
+  modelRef: ModelRef | null;
+  revision?: string;
+  superseded?: boolean;
+  error?: unknown;
+};
 
-export async function embeddingModelSelected(model: ModelRef) {
-  const current = (await getModelPreferences()).embedding;
-  return !!current && modelRefKey(current) === modelRefKey(model);
+export async function embeddingModelSelected(model: ModelRef, width?: number, revision?: string) {
+  const settings = await getModelPreferences();
+  const current = libraryModel(settings, "embedding", settings.embedding);
+  return !!current && modelRefKey(current) === modelRefKey(model)
+    && (!revision || current.embeddingSpace?.revision === revision)
+    && (!width || !current.embeddingSpace?.dimensions || current.embeddingSpace.dimensions === width);
 }
 
 /**
@@ -67,7 +75,7 @@ export async function embeddingModelSelected(model: ModelRef) {
  * to keyword scoring. A failed call also returns its `error`, so a caller that
  * must say why (building an index) can.
  */
-export async function embedTextsWithModel(values: string[], signal?: AbortSignal, expected?: ModelRef, beforeSubmit?: () => Promise<void>): Promise<{ embeddings: Array<number[] | null>; modelRef: ModelRef | null; error?: unknown }> {
+export async function embedTextsWithModel(values: string[], signal?: AbortSignal, expected?: ExpectedEmbedding, beforeSubmit?: () => Promise<void>): Promise<EmbeddingResult> {
   if (values.length === 0) {
     return { embeddings: values.map(() => null), modelRef: null };
   }
@@ -78,39 +86,73 @@ export async function embedTextsWithModel(values: string[], signal?: AbortSignal
     return { embeddings: values.map(offlineEmbedding), modelRef: { providerId: SMOKE_EMBEDDING_PROVIDER, modelId: SMOKE_EMBEDDING_MODEL_ID } };
   }
 
-  if (!isEmbeddingAvailable()) {
-    return { embeddings: values.map(() => null), modelRef: null };
-  }
-
   const normalized = values.map((value) => value.replace(/\s+/g, " ").trim());
 
   const access = attemptAccess(beforeSubmit);
+  const obsolete = new DOMException("Embedding target changed", "AbortError");
+  let revision: string | undefined;
+  let requestModel: ModelRef | null = null;
   try {
-    const preferences = await getModelPreferences();
-    const modelRef = preferences.embedding;
-    if (!modelRef || (expected && modelRefKey(expected) !== modelRefKey(modelRef)) || !libraryModel(preferences, "embedding", modelRef)) return { embeddings: values.map(() => null), modelRef: null };
-    if (!getModelProvider(modelRef.providerId).isConfigured()) return { embeddings: values.map(() => null), modelRef: null };
+    const target = await embeddingTarget(signal);
+    if (!target && !expected) return { embeddings: values.map(() => null), modelRef: null };
+    if (!target || (expected && modelRefKey(expected) !== modelRefKey(target.model))
+      || (expected?.revision && expected.revision !== target.space.revision)) throw obsolete;
+    const { model: modelRef, space } = target;
+    const provider = getModelProvider(modelRef.providerId);
+    if (!provider.isConfigured()) return { embeddings: values.map(() => null), modelRef: null };
+    requestModel = modelRef;
+    revision = space.revision;
+    // A lease keeps a model in the library. Only the current selection
+    // authorizes sending these texts, including each later SDK sub-batch.
+    const submit = async () => {
+      await access.beforeSubmit?.();
+      if (!await embeddingModelSelected(modelRef, undefined, space.revision)) throw obsolete;
+      const current = getModelProvider(modelRef.providerId);
+      if (!current.isConfigured() || current.revision !== provider.revision) throw obsolete;
+    };
     setupServerProxy();
-    const { embeddings } = await embedMany({ model: getEmbeddingModel(modelRef, access.beforeSubmit), values: normalized, abortSignal: signal, maxRetries: 0, maxParallelCalls: 1 });
-    return { embeddings: embeddings.map((embedding) => (Array.isArray(embedding) ? embedding : null)), modelRef };
+    const { embeddings } = await embedMany({ model: getEmbeddingModel(modelRef, submit), values: normalized, abortSignal: signal, maxRetries: 0, maxParallelCalls: 1 });
+    if (embeddings.length !== values.length) throw new Error("Invalid embedding count");
+    // A missing row shifts positions, but an empty vector retains its
+    // position. Entry indexing can still publish valid siblings.
+    let width: number | undefined;
+    const checked = embeddings.map(vector => {
+      if (!Array.isArray(vector) || !vector.length || !vector.every(Number.isFinite)) return null;
+      width ??= vector.length;
+      if (vector.length !== width) throw new Error("Inconsistent embedding dimensions");
+      return vector;
+    });
+    signal?.throwIfAborted();
+    const current = getModelProvider(modelRef.providerId);
+    if (!current.isConfigured() || current.revision !== provider.revision) throw obsolete;
+    // embedMany may combine several independent responses. A missing vector
+    // does not invalidate successful siblings, whose widths must all agree.
+    if (width && width <= 16_384 && checked.some(vector => vector?.some(value => value !== 0)) && width !== space.dimensions) {
+      revision = await observeEmbeddingSpace(modelRef, width, space, signal);
+      if (!revision) throw obsolete;
+    } else if (!await embeddingModelSelected(modelRef, width, revision)) throw obsolete;
+    return { embeddings: checked, modelRef, revision };
   } catch (error) {
     if (!access.canFallback()) throw error;
+    if (error === obsolete || (requestModel && !await embeddingModelSelected(requestModel, undefined, revision))) {
+      return { embeddings: values.map(() => null), modelRef: null, superseded: true };
+    }
     console.warn("embedding generation failed, falling back to keyword scoring", error instanceof Error ? error.name : "UnknownError");
-    return { embeddings: values.map(() => null), modelRef: null, error };
+    return { embeddings: values.map(() => null), modelRef: null, revision, error };
   }
 }
 
-export async function embedTextWithModel(value: string, signal?: AbortSignal, beforeSubmit?: () => Promise<void>, target?: QueryEmbeddingTarget): Promise<{ embedding: number[] | null; modelRef: ModelRef | null }> {
+export async function embedTextWithModel(value: string, signal?: AbortSignal, beforeSubmit?: () => Promise<void>, target?: QueryEmbeddingTarget): Promise<{ embedding: number[] | null; modelRef: ModelRef | null; revision?: string; superseded?: boolean }> {
   // A queued search can lose its last comparable vector or selected model
   // while waiting for a slot or permission. Keep a real refusal distinct.
   const obsolete = new DOMException("Query embedding is no longer needed", "AbortError");
   const submit = target ? async () => {
     await beforeSubmit?.();
-    if (signal?.aborted || !await target.hasVectors() || !await embeddingModelSelected(target.model)) throw obsolete;
+    if (signal?.aborted || !await target.hasVectors()) throw obsolete;
   } : beforeSubmit;
   try {
     const result = await embedTextsWithModel([value], signal, target?.model, submit);
-    return { embedding: result.embeddings[0] ?? null, modelRef: result.modelRef };
+    return { embedding: result.embeddings[0] ?? null, modelRef: result.modelRef, revision: result.revision, superseded: result.superseded };
   } catch (error) {
     if (error !== obsolete) throw error;
     return { embedding: null, modelRef: null };

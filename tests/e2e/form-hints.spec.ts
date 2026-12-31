@@ -3,11 +3,17 @@ import { openDocumentImport, previewImportButton } from "../helpers/knowledge";
 
 const hint = (page: Page) => page.locator(".form-hint");
 
-/** Whether the browser's own bubble was held back, read once the app has handled the event. */
+/** Capture each event synchronously. Its final defaultPrevented flag is
+ * available after submission, even before the next timer runs. */
 async function watchInvalid(page: Page) {
-  await page.evaluate(() => {
-    (window as unknown as { invalidEvents: boolean[] }).invalidEvents = [];
-    window.addEventListener("invalid", event => { setTimeout(() => (window as unknown as { invalidEvents: boolean[] }).invalidEvents.push(event.defaultPrevented)); }, true);
+  return page.evaluateHandle(() => {
+    const events: Event[] = [];
+    const record = (event: Event) => events.push(event);
+    window.addEventListener("invalid", record, true);
+    return () => {
+      window.removeEventListener("invalid", record, true);
+      return events.map(event => event.defaultPrevented);
+    };
   });
 }
 
@@ -36,12 +42,14 @@ test("a refused form explains itself in the app's own style and language, at the
   const submit = previewImportButton(page);
   await expect(submit).toBeVisible();
   await formHintsReady(page);
-  await watchInvalid(page);
+  const invalid = await watchInvalid(page);
   await submit.click();
+  const prevented = await invalid.evaluate(read => read());
+  await invalid.dispose();
 
   await expect(hint(page)).toHaveText("请先选择文件");
   await expect(hint(page)).toHaveAttribute("role", "alert");
-  expect(await page.evaluate(() => (window as unknown as { invalidEvents: boolean[] }).invalidEvents)).toEqual([true]);
+  expect(prevented).toEqual([true]);
   const field = page.getByLabel("选择知识文档");
   await expect(field).toBeFocused();
   await expect(field).toHaveAttribute("aria-invalid", "true");

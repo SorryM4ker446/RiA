@@ -27,9 +27,12 @@ import { DocumentSources } from "@/components/knowledge/document-sources";
 import { RetrievalEvaluation } from "./retrieval-evaluation";
 import { getApiErrorMessage } from "@/lib/api-error-message";
 import { DOCUMENT_LIMITS, type DocumentSource } from "@/lib/documents/types";
-import { documentRequest, listDocuments, searchDocumentContent, type DocumentIndexing, type DocumentSummary, type DocumentPreview } from "./document-client";
+import { MAX_VECTOR_DIMENSIONS } from "@/lib/documents/vectors";
+import { SettingsLink } from "@/features/settings/settings-context";
+import { onModelPreferencesChanged } from "@/features/models/preference-events";
+import { documentRequest, listDocuments, rebuildEmbeddings, searchDocumentContent, type DocumentIndexing, type DocumentSummary, type DocumentPreview, type EmbeddingChange } from "./document-client";
 import { maintainDocumentIndexes, type IndexProgress } from "./index-maintenance";
-import { IndexStatus } from "./index-status";
+import { AutomaticIndexingNotice, IndexStatus } from "./index-status";
 import { batchItems, DOCUMENT_EXTENSIONS, importBatch, isDocumentFile, type BatchItem, type BatchStatus } from "./document-batch";
 import { documentReadiness } from "./document-status";
 import { KnowledgeFolders } from "./knowledge-folders";
@@ -51,12 +54,14 @@ export const OVERVIEW_DOCUMENTS = 5;
  * in its own view it is the whole library with topic filter, content search and index upkeep. Importing
  * opens as a card at the top of the list from the page's own action, and folds away once a document is saved.
  */
-export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hidden = false }: {
+export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hidden = false, indexRefresh, onIndexChanged }: {
   mode: "overview" | "full";
   importOpen: boolean;
   onImportClose: () => void;
   onShowAll: () => void;
   hidden?: boolean;
+  indexRefresh: number;
+  onIndexChanged: () => void;
 }) {
   useLocale();
   const confirm = useConfirm();
@@ -85,6 +90,12 @@ export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hi
   const [dragging, setDragging] = useState(false);
   const [progress, setProgress] = useState<IndexProgress[]>([]);
   const [automaticIndexing, setAutomaticIndexing] = useState<DocumentIndexing>({ running: false, failed: null });
+  const [embeddingChange, setEmbeddingChange] = useState<EmbeddingChange>();
+  const indexTarget = useRef<{ key: string | null; controller: AbortController } | null>(null);
+  const clearSearch = useCallback(() => {
+    searchRequest.current?.abort();
+    setResults(null); setDiagnostics(null);
+  }, []);
   // Watches the automatic indexing only while it is running, and stops with this page.
   // Scanned pages being read are watched the same way, so the row counts the pages as they are read.
   const indexingRunning = automaticIndexing.running || documents.some(document => document.ocr && document.ocr.status !== "done" && document.ocr.status !== "failed");
@@ -97,15 +108,30 @@ export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hi
     listRequest.current = controller;
     const signal = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal;
     try {
-      const { documents: updated, indexing } = await listDocuments(signal);
+      const { documents: updated, indexing, embeddingChange } = await listDocuments(signal);
       if (signal.aborted) return;
+      // The response describes one embedding model for the entire library.
+      // A different target invalidates queued batches, not imports or edits.
+      const model = embeddingChange ?? updated[0]?.semantic?.modelRef;
+      const key = model ? model.providerId + ":" + model.modelId : null;
+      const previous = indexTarget.current;
+      if (!previous || previous.key !== key || embeddingChange) {
+        previous?.controller.abort();
+        indexTarget.current = { key, controller: new AbortController() };
+        setProgress([]);
+        if (previous && previous.key !== key) {
+          clearSearch();
+          onIndexChanged();
+        }
+      }
       setDocuments(updated); setAutomaticIndexing(indexing); setListError("");
+      setEmbeddingChange(embeddingChange);
     } catch (failure) {
       if (!signal.aborted) setListError(failureMessage ?? (failure instanceof Error ? failure.message : t("documents.requestFailed")));
     } finally {
       if (listRequest.current === controller) { listRequest.current = null; setLoading(false); }
     }
-  }, []);
+  }, [clearSearch, onIndexChanged]);
   const refreshIfIdle = useCallback(() => {
     if (!listRequest.current && !operation.current) return refresh();
   }, [refresh]);
@@ -114,13 +140,20 @@ export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hi
     const timer = setInterval(refreshIfIdle, 3_000);
     return () => clearInterval(timer);
   }, [indexingRunning, refreshIfIdle]);
-  useEffect(() => {
+  useEffect(() => { void refresh(); }, [refresh, indexRefresh]);
+  useEffect(() => onModelPreferencesChanged(() => {
+    // The settings overlay leaves this page mounted. Keep filenames and
+    // drafts, but don't offer the old model's status or confirmation again.
+    setEmbeddingChange(undefined);
+    setAutomaticIndexing({ running: false, failed: null });
+    setDocuments(current => current.map(document => ({ ...document, semantic: undefined })));
     void refresh();
-    return () => {
-      listRequest.current?.abort(); listRequest.current = null;
-      operation.current?.abort(); operation.current = null;
-    };
-  }, [refresh]);
+  }), [refresh]);
+  useEffect(() => () => {
+    listRequest.current?.abort(); listRequest.current = null;
+    operation.current?.abort(); operation.current = null;
+    indexTarget.current?.controller.abort(); indexTarget.current = null;
+  }, []);
 
   async function run(action: (signal: AbortSignal) => Promise<void>) {
     if (operation.current) return;
@@ -187,10 +220,6 @@ export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hi
       await refresh(signal, t("ui.knowledge.document-library.documentSavedButRefreshingTheList"));
     });
   }
-  function clearSearch() {
-    searchRequest.current?.abort();
-    setResults(null); setDiagnostics(null);
-  }
   async function search(event: FormEvent) {
     event.preventDefault();
     await run(async signal => {
@@ -199,7 +228,10 @@ export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hi
       searchRequest.current = controller;
       try {
         const found = await searchDocumentContent(query, searchCollection ? [searchCollection] : [], AbortSignal.any([signal, controller.signal]));
-        if (!signal.aborted && !controller.signal.aborted) { setResults(found.sources); setDiagnostics(found.diagnostics); }
+        if (!signal.aborted && !controller.signal.aborted) {
+          setResults(found.sources); setDiagnostics(found.diagnostics);
+          if (found.checkIndex) await refresh(signal);
+        }
       } catch (failure) {
         if (!controller.signal.aborted) throw failure;
       } finally { searchRequest.current = null; }
@@ -222,11 +254,16 @@ export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hi
   }
 
   async function buildSemanticIndexes(targets: DocumentSummary[]) {
-    if (operation.current || !targets.length) return;
+    const target = indexTarget.current?.controller.signal;
+    if (!target || operation.current || !targets.length || embeddingChange) return;
     const models = [...new Set(targets.flatMap(document => document.semantic?.modelRef ? [document.semantic.modelRef.modelId] : []))];
     if (!models.length || !(await confirm({ title: t("ui.confirm.buildIndex"), description: tf("ui.knowledge.document-library.sendPendingChunksFromDocumentsTo", { v0: targets.length, v1: formatList(models) }) })) || operation.current) return;
+    if (target.aborted) return;
     await run(async signal => {
-      const items = await maintainDocumentIndexes(targets, signal, items => { if (!signal.aborted || operation.current?.signal === signal) setProgress(items); });
+      const items = await maintainDocumentIndexes(targets, AbortSignal.any([target, signal]), items => {
+        if (!target.aborted && (!signal.aborted || operation.current?.signal === signal)) setProgress(items);
+      });
+      if (target.aborted) return;
       if (!signal.aborted) {
         const failure = items.find(item => item.status === "failed");
         if (failure) setError(failure.error ?? t("ui.knowledge.document-library.indexingFailedCompletedBatchesArePreserved"));
@@ -234,6 +271,36 @@ export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hi
         await refresh(signal, t("ui.knowledge.document-library.indexBatchesFinishedButStatusRefresh"));
         setResults(null); setDiagnostics(null);
       } else if (operation.current?.signal === signal) toast(t("ui.knowledge.document-library.indexingCancelledCompletedBatchesArePreserved"));
+    });
+  }
+
+  const tooWide = embeddingChange && embeddingChange.documents > 0 && embeddingChange.dimensions > MAX_VECTOR_DIMENSIONS;
+  const impact = embeddingChange && tf("documents.embeddingChange.impact", {
+    provider: embeddingChange.providerName ?? embeddingChange.providerId, model: embeddingChange.modelId,
+    dimensions: embeddingChange.dimensions, documents: embeddingChange.documents, entries: embeddingChange.entries,
+  });
+  function rebuild(change: EmbeddingChange) {
+    return run(async signal => {
+      const confirmed = await confirm({
+        title: t("documents.embeddingChange.action"),
+        description: <span className="flex flex-col gap-2 wrap-anywhere">
+          <span>{impact}</span>
+          <span className="font-mono text-xs">{change.providerId}</span>
+          <span>{t("documents.embeddingChange.fee")}</span>
+        </span>,
+        action: t("documents.embeddingChange.confirm"),
+      });
+      if (!confirmed || signal.aborted) return;
+      try {
+        await rebuildEmbeddings(change, signal);
+        if (signal.aborted) return;
+        clearSearch(); onIndexChanged();
+        toast(t("documents.embeddingChange.scheduled"));
+      } finally {
+        // An expired confirmation or a lost receipt also needs a fresh
+        // snapshot. Never repeat a potentially billable request here.
+        await refresh(signal);
+      }
     });
   }
 
@@ -252,7 +319,20 @@ export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hi
   }
   const listed = mode === "overview" ? documents.slice(0, OVERVIEW_DOCUMENTS) : documents;
   // `hidden` alone loses to the flex layout class, so the class that hides it travels with the attribute.
-  return <section aria-label={t("documents.libraryTitle")} className={hidden ? "hidden" : "flex min-w-0 flex-col gap-4"} hidden={hidden}>
+  return <>
+    {embeddingChange && <Alert className="flex min-w-0 flex-wrap items-center gap-3">
+      <div className="min-w-0 flex-1 basis-64">
+        <AlertTitle>{t(tooWide ? "documents.embeddingChange.switch" : "documents.embeddingChange.title")}</AlertTitle>
+        <AlertDescription className="wrap-anywhere">{impact}</AlertDescription>
+        {tooWide && <AlertDescription>{tf("documents.embeddingChange.limit", { max: MAX_VECTOR_DIMENSIONS })}</AlertDescription>}
+      </div>
+      {tooWide ? <SettingsLink className="text-sm underline-offset-4 hover:underline" section="models">{t("chatPage.openModels")}</SettingsLink>
+        : <Button size="sm" variant="outline" disabled={busy || automaticIndexing.running || !!listError}
+            onClick={() => void rebuild(embeddingChange)}>{t("documents.embeddingChange.action")}</Button>}
+    </Alert>}
+    {!embeddingChange && (mode !== "full" || !documents.length) && <AutomaticIndexingNotice automatic={automaticIndexing} />}
+    {error && <Alert variant="destructive"><AlertTitle>{t("ui.knowledge.document-library.documentOperationIncomplete")}</AlertTitle><AlertDescription><span>{localizeMessage(error)}</span><Button size="sm" variant="ghost" className="ml-2 h-auto px-2 py-0.5 align-baseline" onClick={() => void run(refresh)}>{t("ui.chat.chat-toolbar.retry")}</Button></AlertDescription></Alert>}
+    <section aria-label={t("documents.libraryTitle")} className={hidden ? "hidden" : "flex min-w-0 flex-col gap-4"} hidden={hidden}>
     {mode === "overview" ? <header className="knowledge-section-head justify-between">
       <div className="flex items-baseline gap-2"><h2 className="text-base font-semibold tracking-title">{t("documents.libraryTitle")}</h2><span className="text-xs text-muted-foreground">{documents.length} {t("ui.knowledge.document-library.documents")}</span></div>
       {documents.length ? <button type="button" className="see-all-link" onClick={onShowAll}>{tf("knowledge.showAllCount", { count: documents.length })}<ChevronRight aria-hidden="true" /></button> : null}
@@ -292,7 +372,6 @@ export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hi
         <div className="flex flex-wrap gap-2"><Button size="sm" disabled={busy} onClick={() => void savePreview()}>{t("ui.knowledge.document-library.confirmDocumentSave")}</Button><Button size="sm" disabled={busy} variant="ghost" onClick={() => { setPreview(null); previewData.current = null; }}>{t("ui.knowledge.document-library.discardPreview")}</Button></div>
       </section> : null}
     </div> : null}</Reveal>
-    <Reveal className="-mt-4">{error ? <Alert variant="destructive" className="mt-4"><AlertTitle>{t("ui.knowledge.document-library.documentOperationIncomplete")}</AlertTitle><AlertDescription><span>{localizeMessage(error)}</span><Button size="sm" variant="ghost" className="ml-2 h-auto px-2 py-0.5 align-baseline" onClick={() => void run(refresh)}>{t("ui.chat.chat-toolbar.retry")}</Button></AlertDescription></Alert> : null}</Reveal>
     {mode === "full" ? <>
       <KnowledgeFolders collections={[...new Set(documents.map(document => document.collection).filter((value): value is string => Boolean(value)))]} onChanged={() => { clearSearch(); void refresh(); }} />
       {/* Searching the content may embed the query, so it runs on Enter rather than as you type. */}
@@ -312,7 +391,7 @@ export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hi
           <div className="flex min-w-0 flex-wrap items-center gap-2"><Link className="min-w-0 break-words text-sm font-medium hover:underline underline-offset-4" href={`/knowledge/documents/${document.id}`}>{breakable(document.filename)}</Link>{document.collection && <span className="min-w-0 truncate rounded bg-muted px-1.5 text-xs leading-5 text-muted-foreground">{document.collection}</span>}</div>
         </div>
         <span className="col-meta col-optional">{document._count.chunks} {t("documents.chunkUnit")} · {formatNumber(document.characterCount)} {t("documents.characterUnit")}</span>
-        <span className="col-meta col-optional">{(readiness => readiness ? <Status tone={readiness.tone} title={readiness.detail}>{readiness.label}</Status> : null)(documentReadiness(document, automaticIndexing.running))}</span>
+        <span className="col-meta col-optional">{(readiness => readiness ? <Status tone={readiness.tone} title={readiness.detail}>{readiness.label}</Status> : null)(documentReadiness(document, automaticIndexing.running, tooWide))}</span>
         <time className="col-meta col-end" dateTime={document.indexedAt} title={new Date(document.indexedAt).toLocaleString(t("documents.dateLocale"))}>{formatRelativeTime(document.indexedAt)}</time>
         <div className="flex shrink-0 items-center justify-end gap-0.5">
           <DropdownMenu modal={false}>
@@ -330,12 +409,13 @@ export function DocumentLibrary({ mode, importOpen, onImportClose, onShowAll, hi
     {mode === "full" ? <>
       {/* Index upkeep and retrieval checks only mean something once there is a document. */}
       <Reveal>{documents.length > 0 ? <div className="flex flex-col">
-        <IndexStatus documents={documents} progress={progress} busy={busy} automatic={automaticIndexing} start={() => void buildSemanticIndexes(documents.filter(document => document.semantic?.modelRef && document.semantic.indexed < document.semantic.total))} cancel={() => operation.current?.abort()} lastSearch={results !== null ? diagnostics : null}>
-          <RetrievalEvaluation />
+        <IndexStatus documents={documents} progress={progress} busy={busy} automatic={automaticIndexing} needsRebuild={!!embeddingChange} start={() => void buildSemanticIndexes(documents.filter(document => document.semantic?.modelRef && document.semantic.indexed < document.semantic.total))} cancel={() => operation.current?.abort()} lastSearch={results !== null ? diagnostics : null}>
+          <RetrievalEvaluation onEvaluated={refresh} />
         </IndexStatus>
       </div> : null}</Reveal>
     </> : null}
-  </section>;
+  </section>
+  </>;
 }
 
 const BATCH_TONES: Record<BatchStatus, "neutral" | "success" | "warning" | "danger"> = { waiting: "neutral", importing: "neutral", retrying: "warning", added: "success", updated: "success", unchanged: "neutral", failed: "danger", skipped: "warning" };

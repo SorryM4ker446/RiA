@@ -3,7 +3,7 @@ import { Prisma } from "@prisma/client";
 import { cosineSimilarity, embeddingModelSelected, embedTextWithModel } from "@/lib/ai/embedding";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 import { entryVector } from "./entry-embedding";
-import { currentEmbeddingRef } from "./entry-reindex";
+import { embeddingTarget } from "@/lib/models/embedding-space";
 
 type RankingPolicy = {
   excludeToolMemories: boolean;
@@ -97,8 +97,9 @@ function entryScope(policy: RankingPolicy) {
  * the entries here: edits and withdrawals can land during the provider call. */
 export async function entryQueryTarget(policy: RankingPolicy, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  const model = await currentEmbeddingRef();
-  if (!model) return null;
+  const target = await embeddingTarget(signal);
+  if (!target) return null;
+  const model = { ...target.model, revision: target.space.revision };
   const hasVectors = () => hasEntryVector(model, policy, signal);
   return await hasVectors() ? { model, hasVectors } : null;
 }
@@ -134,7 +135,7 @@ export async function getEntrySearchCandidates(query: string, policy: RankingPol
   const embedding = entryVector(embedded?.embedding);
   if (!queryTokens.length && !embedding) return { queryTokens, candidates: [], modelChanged: false };
   const candidates = await db.memory.findMany({ where: entryScope(policy), orderBy: [{ updatedAt: "desc" }, { id: "desc" }] });
-  const modelChanged = !!embedded?.modelRef && !await embeddingModelSelected(embedded.modelRef);
+  const modelChanged = !!embedded?.modelRef && !await embeddingModelSelected(embedded.modelRef, embedding?.length, embedded.revision);
   signal?.throwIfAborted();
   const now = Date.now();
   return {

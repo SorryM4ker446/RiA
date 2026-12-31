@@ -1,3 +1,4 @@
+import { pendingEmbeddingChange } from "@/lib/models/embedding-space";
 import { db } from "@/db";
 import { DOCUMENT_INDEX_VERSION } from "@/lib/documents/chunks";
 import { indexDocumentEmbeddings, selectedDocumentEmbeddingModel, semanticCoverage } from "@/lib/documents/semantic";
@@ -39,6 +40,7 @@ async function indexPending(modelRef: ModelRef) {
     for (;;) {
       const current = await selectedDocumentEmbeddingModel();
       if (current?.providerId !== modelRef.providerId || current.modelId !== modelRef.modelId) { work.again = true; return; }
+      if ((await pendingEmbeddingChange())?.counts.has(document.id)) break;
       const result = await indexDocumentEmbeddings(document.id, document.contentHash, modelRef).catch(error => {
         if (skippable(error)) return null;
         throw error;
@@ -51,6 +53,8 @@ async function indexPending(modelRef: ModelRef) {
   for (;;) {
     const current = await selectedDocumentEmbeddingModel();
     if (current?.providerId !== modelRef.providerId || current.modelId !== modelRef.modelId) { work.again = true; return; }
+    // A different dimension under the same model is handled only after
+    // confirmation. The normal pass still owns missing entries.
     const entries = await reindexStaleEmbeddings();
     if (entries.embedding !== modelRefKey(modelRef)) { work.again = true; return; }
     if (!entries.remaining) break;
