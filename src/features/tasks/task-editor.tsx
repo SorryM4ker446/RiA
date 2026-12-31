@@ -22,7 +22,8 @@ import { fetchGrants, type WorkspaceGrant } from "@/features/chat/directory-perm
 import { localizeMessage, t, tf } from "@/lib/locale";
 import { useLocale } from "@/lib/locale/client";
 import { cronOfPreset, isTimeZone, localInputOf, parseCron, presetOfCron, tomorrowMorning, type SchedulePreset } from "@/lib/scheduler/cron";
-import { modelRefKey, type ModelLibraryItem, type ModelRef } from "@/lib/models/preferences-schema";
+import { isModelModeAvailable, modelRefKey, type ModelLibraryItem, type ModelRef } from "@/lib/models/preferences-schema";
+import { modelChoiceLabels } from "@/features/models/model-label";
 import { cn } from "@/lib/utils/cn";
 import { TASK_TEMPLATES, taskTemplate, type TaskTemplateId } from "@/features/tasks/task-templates";
 
@@ -121,7 +122,9 @@ export function TaskEditor({ task, enable, template = "custom", saving, onSave, 
   const choices = useTurnChoices();
   const changed = useFormChanged([templateId, kind, title, prompt, timeZone, repeat, time, minute, dayOfWeek, dayOfMonth, cron, runAt, catchUp, model, folder, approvalRule, usesMemory, notify, effort]);
   useEffect(() => { onChanged?.(changed); }, [changed, onChanged]);
-  const defaultModelName = choices.defaultModel ? choices.models.find(item => modelRefKey(item) === modelRefKey(choices.defaultModel!))?.name ?? choices.defaultModel.modelId : null;
+  const choiceLabel = modelChoiceLabels(choices.models, "chat");
+  const defaultItem = choices.defaultModel && choices.models.find(item => modelRefKey(item) === modelRefKey(choices.defaultModel!));
+  const defaultModelName = defaultItem ? choiceLabel(defaultItem) : choices.defaultModel?.modelId ?? null;
 
   /** Starting from another template replaces what it fills in; the time zone, model and folder stay. */
   function chooseTemplate(next: TaskTemplateId) {
@@ -290,9 +293,9 @@ export function TaskEditor({ task, enable, template = "custom", saving, onSave, 
               {kind === "prompt" ? <>
                 <Row label={t("tasks.field.model")} htmlFor={field("model")}>
                   <SelectField disabled={saving} id={field("model")} variant="ghost" size="sm" fluid className="max-w-60" value={model} onValueChange={setModel}>
-                    <SelectOption value={DEFAULT_MODEL}>{defaultModelName ? `${t("tasks.model.default")} · ${defaultModelName}` : t("tasks.model.default")}</SelectOption>
-                    {missingModel && task?.model ? <SelectOption value={model}>{tf("tasks.model.unavailable", { modelId: task.model.modelId })}</SelectOption> : null}
-                    {choices.models.map(item => <SelectOption key={modelRefKey(item)} value={modelRefKey(item)}>{item.name}</SelectOption>)}
+                    <SelectOption value={DEFAULT_MODEL} disabled={!!defaultItem && !isModelModeAvailable(defaultItem, "chat")}>{defaultModelName ? `${t("tasks.model.default")} · ${defaultModelName}` : t("tasks.model.default")}</SelectOption>
+                    {missingModel && task?.model ? <SelectOption value={model} disabled>{tf("tasks.model.unavailable", { modelId: task.model.modelId })}</SelectOption> : null}
+                    {choices.models.map(item => <SelectOption key={modelRefKey(item)} value={modelRefKey(item)} disabled={!isModelModeAvailable(item, "chat")}>{choiceLabel(item)}</SelectOption>)}
                   </SelectField>
                 </Row>
                 <Row label={t("tasks.field.folder")} htmlFor={field("folder")}>

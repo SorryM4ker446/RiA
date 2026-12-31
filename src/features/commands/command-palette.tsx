@@ -13,7 +13,8 @@ import { useOpenSettings } from "@/features/settings/settings-context";
 import { settingsSections } from "@/features/settings/settings-overlay";
 import { conversationsApi, type Conversation } from "@/features/conversations/api-client";
 import { sendChatCommand, type ChatCommand } from "@/features/commands/chat-commands";
-import { modelRefKey, type ModelLibraryItem } from "@/lib/models/preferences-schema";
+import { isModelModeAvailable, modelRefKey, type ModelLibraryItem } from "@/lib/models/preferences-schema";
+import { modelChoiceLabels } from "@/features/models/model-label";
 
 type Icon = ComponentType<{ className?: string; "aria-hidden"?: boolean }>;
 type Item = { id: string; group: string; label: string; icon: Icon; hint?: string; run: () => void };
@@ -260,13 +261,17 @@ export function CommandPalette({ pages }: { pages: PalettePage[] }) {
       action();
     };
     const mod = modifierLabel();
+    const choiceLabel = modelChoiceLabels(models);
     const all: Item[] = [
       { id: "new", group: t("commands.group.actions"), label: t("commands.newConversation"), icon: MessageSquarePlus, hint: `${mod} Shift O`, run: close(() => chat({ type: "new-conversation" })) },
       { id: "focus", group: t("commands.group.actions"), label: t("commands.focusComposer"), icon: TextCursorInput, hint: "Shift Esc", run: close(() => chat({ type: "focus-composer" })) },
       { id: "records", group: t("commands.group.actions"), label: t("commands.toggleRecords"), icon: PanelRight, hint: `${mod} Shift E`, run: close(() => chat({ type: "toggle-records" })) },
       { id: "help", group: t("commands.group.actions"), label: t("commands.shortcuts"), icon: Keyboard, hint: `${mod} /`, run: close(() => setHelp(true)) },
       ...pages.map(page => ({ id: `page:${page.href}`, group: t("commands.group.pages"), label: page.label, icon: page.icon, run: close(() => router.push(page.href)) })),
-      ...models.map(model => ({ id: `model:${modelRefKey(model)}`, group: t("commands.group.models"), label: model.name, icon: Cpu, run: close(() => chat({ type: "select-model", model: modelRefKey(model) })) })),
+      ...models.filter(model => isModelModeAvailable(model, "chat")).map(model => ({
+        id: `model:${modelRefKey(model)}`, group: t("commands.group.models"), label: choiceLabel(model), icon: Cpu,
+        run: close(() => chat({ type: "select-model", model: modelRefKey(model) })),
+      })),
       ...settingsSections().map(section => ({ id: `settings:${section.id}`, group: t("commands.group.settings"), label: section.label, icon: Settings2, run: close(() => openSettings(section.id)) })),
     ];
     const text = query.trim().toLowerCase();
