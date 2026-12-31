@@ -37,6 +37,20 @@ test("without a model the home page offers to add one instead of a box that cann
   await expect(settingsDialog(page).getByRole("tab", { name: "模型", exact: true })).toHaveAttribute("aria-selected", "true");
 });
 
+test("a missing default with other chat models offers to select one before quick ask", async ({ page, app }) => {
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  const settings = await browserData(page, "/api/models");
+  const cleared = await browserApi(page, "/api/models", "PUT", { ...settings, chat: { model: null, fallback: null } });
+  expect(cleared.status).toBe(200);
+  await page.goto(`${app.origin}/`);
+  const note = page.getByRole("note");
+  await expect(note).toContainText("先选择一个模型");
+  await expect(page.getByRole("textbox", { name: "快速提问", exact: true })).toHaveCount(0);
+  await note.getByRole("button", { name: "选择模型", exact: true }).click();
+  await expect(settingsDialog(page).getByRole("tab", { name: "模型", exact: true })).toHaveAttribute("aria-selected", "true");
+});
+
 test("the quick ask starts a new conversation and sends the question there", async ({ page, app }) => {
   const errors: string[] = []; page.on("pageerror", error => errors.push(error.message));
   await openWorkspace(page, app.origin);

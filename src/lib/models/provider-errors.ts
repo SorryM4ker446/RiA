@@ -7,20 +7,37 @@ import { getModelProvider } from "@/lib/models/providers";
  * made: a conversation, indexing documents, generating an image. Only a status
  * that waiting cannot change gets its own message: telling someone whose key
  * was revoked to "try again later" sends them back to the same failure.
- * Statuses follow DeepSeek's and OpenRouter's documented error codes.
  */
 
 /** Where the person fixes a failure, carried in an error's `details.fix` for the page to offer. */
 export type ProviderFix = "apiKeys" | "models";
 
+/** A quota refusal can share HTTP 429 with a temporary rate limit. */
+export function insufficientQuota(error: unknown) {
+  type Reason = { code?: unknown; type?: unknown };
+  const value = error as (Reason & { data?: Reason & { error?: Reason; response?: { error?: Reason } } }) | null;
+  return [value, value?.data, value?.data?.error, value?.data?.response?.error]
+    .some(reason => reason?.code === "insufficient_quota" || reason?.type === "insufficient_quota");
+}
+
 /** The HTTP status a provider answered with, looking through the wrappers the SDK puts around it. */
-export function providerStatusOf(error: unknown): number | undefined {
+function providerResponse(error: unknown) {
   for (let cause = error, depth = 0; cause && typeof cause === "object" && depth < 4; depth++) {
     const status = (cause as { statusCode?: unknown }).statusCode;
-    if (typeof status === "number") return status;
+    if (typeof status === "number" || insufficientQuota(cause)) return { status, cause };
     cause = (cause as { lastError?: unknown; cause?: unknown }).lastError ?? (cause as { cause?: unknown }).cause;
   }
   return undefined;
+}
+
+export function providerStatusOf(error: unknown): number | undefined {
+  const status = providerResponse(error)?.status;
+  return typeof status === "number" ? status : undefined;
+}
+
+export function describeProviderError(error: unknown, providerName?: string) {
+  const response = providerResponse(error);
+  return describeProviderStatus(insufficientQuota(response?.cause) ? 402 : response?.status, providerName);
 }
 
 /** A provider's display name for a call's provider id, when it is one RiA knows. */
@@ -51,5 +68,5 @@ export function describeProviderStatus(status: unknown, providerName?: string): 
  */
 export function describeProviderFailure(error: unknown, providerName?: string): Error {
   if (error instanceof ApiError || (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError"))) return error;
-  return describeProviderStatus(providerStatusOf(error), providerName);
+  return describeProviderError(error, providerName);
 }

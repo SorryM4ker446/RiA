@@ -294,3 +294,38 @@ for (const providerId of ["openrouter", "deepseek"] as const) {
     }
   });
 }
+
+test("catalog refresh applies explicit tool and capacity changes without revoking omitted fields", async t => {
+  process.env.OPENROUTER_API_KEY = "catalog-test-key";
+  const { addModel, getModelPreferences } = await import("@/lib/models/preferences");
+  t.after(async () => { await db.workspacePreference.deleteMany(); });
+  const id = "example/agent";
+  const base = { id, output_modalities: ["text"] };
+  let row: object = { ...base, supported_parameters: ["tools", "web_search"], context_length: 128000, top_provider: { max_completion_tokens: 4096 } };
+  t.mock.method(globalThis, "fetch", async () => Response.json({ data: [row, { ...base, id: "example/agent:online" }] }));
+  const refresh = () => getCatalog("openrouter", "chat", true);
+  const saved = async () => (await getModelPreferences()).library.find(item => item.modelId === id)!;
+  const catalog = await refresh();
+  assert.equal(catalog.models.find(model => model.modelId === id)!.providerSearch, false);
+  assert.equal(catalog.models.find(model => model.modelId.endsWith(":online"))!.providerSearch, true);
+  await addModel({ providerId: "openrouter", modelId: id });
+  const initial = await saved();
+  assert.equal(initial.supportsTools, true);
+  assert.equal(initial.contextLength, 128000);
+  row = base;
+  await refresh();
+  const partial = await saved();
+  assert.equal(partial.supportsTools, true);
+  assert.equal(partial.contextLength, 128000);
+  assert.equal(partial.maxOutputTokens, 4096);
+  row = { ...base, supported_parameters: [], context_length: 32000, top_provider: { max_completion_tokens: 1024 } };
+  assert.equal((await refresh()).libraryChanged, true);
+  const revoked = await saved();
+  assert.equal(revoked.supportsTools, false);
+  assert.equal(revoked.contextLength, 32000);
+  assert.equal(revoked.maxOutputTokens, 1024);
+  row = { ...base, supported_parameters: { tools: {} } };
+  assert.equal((await refresh()).libraryChanged, true);
+  assert.equal((await saved()).supportsTools, true);
+  assert.ok(!(await refresh()).libraryChanged);
+});

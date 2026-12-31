@@ -15,7 +15,7 @@ import { PageHeader } from "@/components/layout/page-header";
 import { WindowControls } from "@/components/layout/window-controls";
 import { useDesktopRuntime } from "@/lib/use-desktop-runtime";
 import { defaultSettingsSection, resolveSettingsSection, SETTINGS_PARAM, settingsUrl, type SettingsSectionId } from "@/lib/settings/sections";
-import { SettingsContext, SettingsSectionContext, useSettingsContext } from "@/features/settings/settings-context";
+import { SettingsContext, SettingsProviderScope, SettingsSectionContext, useSettingsContext } from "@/features/settings/settings-context";
 import { ServiceSettings } from "@/features/settings/service-settings";
 import { YourRia } from "@/features/settings/your-ria";
 import { LanguageSettings } from "@/features/settings/language";
@@ -109,11 +109,11 @@ function SectionContent({ id, active, sortAttempt }: { id: SettingsSectionId; ac
   useLocale();
   switch (id) {
     case "ria": return <YourRia active={active} attempted={sortAttempt} />;
-    case "services": return <ServiceSettings />;
+    case "services": return <ServiceSettings active={active} />;
     case "application": return <><PageHeader level={2} title={t("ui.settings.application")} /><div className="settings-panel flex flex-col"><LanguageSettings /><ThemeSettings /><CloseBehaviourSettings /><HotkeySettings /><UpdateSettings /><DiagnosticsSettings /></div></>;
     case "automation": return <><PageHeader level={2} title={t("ui.settings.automationNotifications")} /><div className="settings-panel flex flex-col"><TaskNotificationSettings /><BackgroundTaskRules /><NoticeCenter /><WorkspaceReviewPreview /></div></>;
     case "files": return <><PageHeader level={2} title={t("ui.settings.filePermissions")} /><div className="settings-panel"><DirectoryGrantSettings /></div></>;
-    case "models": return <ModelSettings />;
+    case "models": return <ModelSettings active={active} />;
     case "usage": return <UsageSettings />;
     case "extensions": return <ExtensionManager />;
     case "backups": return <BackupSettings active={active} />;
@@ -254,7 +254,7 @@ function SettingsOverlay({ selectTriggerRef }: { selectTriggerRef: React.RefObje
         onPointerDownOutside={event => { if ((event.target as Element | null)?.closest(".toast-stack, .settings-scrim-bar")) event.preventDefault(); }}
         onClickCapture={guardLink}
       >
-        {shown ? <SettingsWindow key={opening} open={section !== null} section={shown} kept={unsavedSections} desktop={desktop} anchor={anchor} onAnchorShown={clearAnchor} onSelect={select} /> : null}
+        {shown ? <SettingsProviderScope key={opening}><SettingsWindow open={section !== null} section={shown} kept={unsavedSections} desktop={desktop} anchor={anchor} onAnchorShown={clearAnchor} onSelect={select} /></SettingsProviderScope> : null}
       </Dialog.Content>
     </Dialog.Portal>
   </Dialog.Root>;
@@ -278,9 +278,18 @@ function SettingsWindow({ open, section, kept, desktop, anchor, onAnchorShown, o
   // Storage is managed from the desktop app; the browser lists it only when a link opened it there.
   const visibleGroups = groups.map(group => ({ ...group, items: group.items.filter(item => item.id !== "storage" || desktop || section === "storage") }));
 
-  // On a narrow window the side list becomes a scrolling row; keep the open section in view.
+  // Keep arrow keys and the current tab aligned with the rendered navigation
+  // even when resizing the window turns the side list into a scrolling row.
+  const [orientation, setOrientation] = useState<"vertical" | "horizontal">("vertical");
   useEffect(() => {
-    root.current?.querySelector(`[role="tab"][data-state="active"]`)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const list = root.current?.querySelector(".settings-window-tabs");
+    if (!list) return;
+    const observer = new ResizeObserver(() => {
+      setOrientation(getComputedStyle(list).flexDirection === "row" ? "horizontal" : "vertical");
+      list.querySelector('[role="tab"][data-state="active"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
+    observer.observe(list);
+    return () => observer.disconnect();
   }, [section]);
 
   // A link can point at one part of a section. That part may only appear once
@@ -301,7 +310,7 @@ function SettingsWindow({ open, section, kept, desktop, anchor, onAnchorShown, o
     return () => observer.disconnect();
   }, [anchor, section, onAnchorShown]);
 
-  return <Tabs ref={root} value={section} onValueChange={value => onSelect(value as SettingsSectionId)} orientation="vertical" className="settings-window-body">
+  return <Tabs ref={root} value={section} onValueChange={value => onSelect(value as SettingsSectionId)} orientation={orientation} className="settings-window-body">
     <aside className="settings-window-nav">
       <Dialog.Title className="settings-window-title">{t("nav.settings")}</Dialog.Title>
       <TabsList aria-label={t("ui.settings.settingsCategories")} className="settings-window-tabs">

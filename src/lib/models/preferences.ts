@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { isGatewayId } from "../../../electron/model-providers";
+import { configuredGateways, gatewayRow, offersGatewayModel } from "./providers/gateway";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { db } from "@/db";
 import { ApiError } from "@/lib/server/api-error";
@@ -125,6 +128,12 @@ async function persist(tx: PreferenceTx, settings: ModelPreferences) {
   const { imageRequestsPerMinute, ...otherCallLimits } = callLimits;
   const stored: Prisma.InputJsonValue = {
     ...rest,
+    library: rest.library.map(item => {
+      if (!item.unavailableModes) return item;
+      const stored = { ...item };
+      delete stored.unavailableModes;
+      return stored;
+    }),
     ...(auxiliary ? { auxiliary } : {}),
     callLimits: imageRequestsPerMinute === DEFAULT_IMAGE_REQUESTS_PER_MINUTE ? otherCallLimits : callLimits,
   };
@@ -154,7 +163,25 @@ export async function readPreferences(tx: PreferenceTx, freshChat?: CatalogModel
   if (!record) return defaultModelPreferences();
   const legacy = storedModelPreferencesSchema.safeParse(record.settings);
   if (!legacy.success) throw new ApiError({ code: "CONFIGURATION_ERROR", message: t("lib.models.invalidSettings") });
-  if (legacy.data.version === 4) return legacy.data;
+  if (legacy.data.version === 4) {
+    const settings = legacy.data;
+    if (settings.library.some(row => isGatewayId(row.providerId))) {
+      const active = configuredGateways();
+      for (const row of settings.library) {
+        if (!isGatewayId(row.providerId)) continue;
+        const gateway = active.get(row.providerId);
+        row.unavailableModes = row.modes.filter(mode => !offersGatewayModel(gateway, row.modelId, mode));
+        const chat = gateway && gatewayRow(gateway, row.modelId, "chat");
+        if (chat) row.name = chat.name;
+        row.supportsTools = row.modes.includes("chat") && !!chat?.supportsTools;
+        row.supportsWebSearch = false;
+        row.supportsToolImageInput = row.modes.includes("chat") && !!chat?.supportsToolImageInput;
+        row.endpointImageInput = row.modes.includes("image") && row.modelId === gateway?.imageModelId ? gateway.imageEditing ?? null : null;
+        row.supportsImageInput = row.modes.includes("chat") ? !!chat?.supportsImageInput : row.endpointImageInput === true;
+      }
+    }
+    return settings;
+  }
   // A plain read may have raced a save or another upgrade. Read the row
   // again inside the transaction that will publish the upgraded document.
   if (tx === db) return db.$transaction(inner => readPreferences(inner, freshChat));
@@ -183,6 +210,15 @@ export async function readPreferences(tx: PreferenceTx, freshChat?: CatalogModel
 
 export async function getModelPreferences(): Promise<ModelPreferences> { return readPreferences(db); }
 
+/** Only the embedding pipeline can change this observation. Preferences supplied by the UI never replace the library. */
+export async function saveEmbeddingSpace(tx: Prisma.TransactionClient, settings: ModelPreferences,
+  space: NonNullable<ModelLibraryItem["embeddingSpace"]>) {
+  const model = libraryModel(settings, "embedding", settings.embedding);
+  if (!model) throw new ApiError({ code: "CONFLICT", message: t("server.documents.embeddingChanged") });
+  model.embeddingSpace = space;
+  await persist(tx, settings);
+}
+
 export async function saveModelPreferences(value: unknown) {
   return (await writeModelPreferences(value, "replace")).data;
 }
@@ -196,8 +232,25 @@ export async function writeModelPreferences(value: unknown, mode: "replace" | "p
     const library = current.library;
     const legacyCandidates = current.legacyCandidates.filter(candidate => !libraryModel(current, candidate.mode, candidate.ref));
     const settings = preferencesSchema.parse({ ...edited, library, legacyCandidates });
-    await persist(tx, settings);
+    // Keep retired defaults readable while editing unrelated settings, but
+    // reject new assignments against the server's current library.
+    function validateSelection(mode: LibraryMode, next?: ModelRef | null, previous?: ModelRef | null) {
+      if (next && (!previous || modelRefKey(previous) !== modelRefKey(next)) && !libraryModel(current, mode, next)) {
+        throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.models.notInCatalog") });
+      }
+    }
+    for (const mode of modelModes) {
+      validateSelection(mode, settings[mode].model, current[mode].model);
+      validateSelection(mode, settings[mode].fallback, current[mode].fallback);
+    }
+    validateSelection("embedding", settings.embedding, current.embedding);
+    validateSelection("chat", settings.auxiliary, current.auxiliary);
     const index = !!settings.embedding && (!current.embedding || modelRefKey(current.embedding) !== modelRefKey(settings.embedding));
+    // Invalidate calls and rebuild confirmations even if the user comes
+    // back before the very first response. Keep any known width and vectors.
+    const selected = index && libraryModel(settings, "embedding", settings.embedding);
+    if (selected) selected.embeddingSpace = { ...selected.embeddingSpace, revision: randomUUID() };
+    await persist(tx, settings);
     return { data: settings, index };
   }));
 }
@@ -233,8 +286,17 @@ export async function modelInLibrary(mode: LibraryMode, ref: ModelRef | null | u
 async function catalogMatches(tx: PreferenceTx, ref: ModelRef) {
   const snapshots = await tx.modelCatalogSnapshot.findMany({ where: { providerId: ref.providerId } });
   const generators = cachedGeneratorIds(snapshots);
-  return snapshots.flatMap(snapshot =>
-    catalogRows(snapshot, generators, ref.modelId).map(item => ({ item, fetchedAt: snapshot.fetchedAt })));
+  const provider = getModelProvider(ref.providerId);
+  const matches = snapshots.flatMap(snapshot =>
+    catalogRows(snapshot, generators, ref.modelId)
+      .map(item => ({ item, fetchedAt: snapshot.fetchedAt })));
+  for (const mode of provider.offeredModes) {
+    const item = provider.manualModels?.(mode).find(row => row.modelId === ref.modelId);
+    if (item && !matches.some(match => match.item.modes.includes(mode))) {
+      matches.push({ item, fetchedAt: new Date() });
+    }
+  }
+  return matches;
 }
 
 export async function addModel(ref: ModelRef): Promise<{ data: ModelLibraryItem; alreadyAdded: boolean; defaulted: GenerationMode[] }> {
@@ -267,7 +329,8 @@ export async function addModel(ref: ModelRef): Promise<{ data: ModelLibraryItem;
     // Drop catalog-only information, including endpoint prices and output metadata.
     const next = modelLibraryItemSchema.strip().parse({
       ...(chat ?? latest.item),
-      modes,
+      embeddingSpace: existing?.embeddingSpace,
+      modes: isGatewayId(ref.providerId) ? [...new Set([...(existing?.modes ?? []), ...modes])] : modes,
       supportsImageInput: chat?.supportsImageInput ?? (hasImageGeneration ? endpointImageInput === true : latest.item.supportsImageInput),
       endpointImageInput,
       imageConstraints: hasImageGeneration ? image?.imageConstraints : undefined,
@@ -281,7 +344,12 @@ export async function addModel(ref: ModelRef): Promise<{ data: ModelLibraryItem;
     // A mode with no default yet takes the first model added for it, so the
     // model someone just added is the one their next conversation uses. A
     // default that is already set is never replaced.
-    const defaulted = modelModes.filter(mode => next.modes.includes(mode) && !existing?.modes.includes(mode) && !current[mode].model
+    if (isGatewayId(ref.providerId)) {
+      const gateway = configuredGateways().get(ref.providerId);
+      next.unavailableModes = next.modes.filter(mode => !offersGatewayModel(gateway, ref.modelId, mode));
+      if (next.modes.includes("image")) next.endpointImageInput = image?.endpointImageInput ?? null;
+    }
+    const defaulted = modelModes.filter(mode => modes.includes(mode) && !existing?.modes.includes(mode) && !current[mode].model
       && (mode !== "image" || !next.imageConstraints?.minReferences));
     const settings = preferencesSchema.parse({
       ...current,
@@ -290,7 +358,7 @@ export async function addModel(ref: ModelRef): Promise<{ data: ModelLibraryItem;
       ...Object.fromEntries(defaulted.map(mode => [mode, { ...current[mode], model: { providerId: next.providerId, modelId: next.modelId } }])),
     });
     await persist(tx, settings);
-    return { data: next, alreadyAdded: Boolean(existing), defaulted };
+    return { data: next, alreadyAdded: !!existing && modes.every(mode => existing.modes.includes(mode)), defaulted };
   }));
 }
 
@@ -335,9 +403,19 @@ export async function syncChatCatalog(tx: Prisma.TransactionClient, providerId: 
       // An explicit input list supersedes a saved capability. The adapter
       // decides which of the provider's inputs RiA can actually send.
       const supportsImageInput = row.providerSupportsImageInput === undefined ? item.supportsImageInput : row.supportsImageInput;
-      if (supportsImageInput === item.supportsImageInput && JSON.stringify(reasoning) === JSON.stringify(item.reasoning)) return [item];
+      const updates = {
+        supportsImageInput,
+        supportsTools: row.toolsUnspecified ? item.supportsTools : row.supportsTools,
+        supportsToolImageInput: row.supportsToolImageInput ?? item.supportsToolImageInput,
+        supportsWebSearch: row.supportsWebSearch ?? item.supportsWebSearch,
+        providerSearch: row.providerSearch,
+        contextLength: row.contextLength ?? item.contextLength,
+        maxOutputTokens: row.maxOutputTokens ?? item.maxOutputTokens,
+      };
+      if (Object.entries(updates).every(([key, value]) => item[key as keyof typeof updates] === value)
+        && JSON.stringify(reasoning) === JSON.stringify(item.reasoning)) return [item];
       changed = true;
-      return [{ ...item, reasoning, supportsImageInput }];
+      return [{ ...item, ...updates, reasoning }];
     }
     const modes = item.modes.filter(mode => mode !== "chat");
     if (generator.outputs.includes("image") && !modes.includes("image")) modes.push("image");

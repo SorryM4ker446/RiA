@@ -13,7 +13,12 @@ export function AlertDialogContent({ className, children, ...props }: React.Comp
   const { capture, restore } = useDialogFocus(props.onCloseAutoFocus);
   return (
     <AlertDialogPrimitive.Portal>
-      <AlertDialogPrimitive.Overlay ref={capture} className="alert-dialog-overlay" />
+      <AlertDialogPrimitive.Overlay ref={capture} className="alert-dialog-overlay"
+        onPointerDown={event => {
+          // Radix releases the parent dialog before the scrim finishes
+          // fading. A second click here still belongs to the confirmation.
+          if (event.currentTarget.dataset.state === "closed") event.stopPropagation();
+        }} />
       <AlertDialogPrimitive.Content className={cn("alert-dialog-content", className)} {...props} onCloseAutoFocus={restore}>
         {children}
       </AlertDialogPrimitive.Content>

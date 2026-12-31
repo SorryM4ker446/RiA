@@ -1,5 +1,6 @@
 import { ApiError } from "@/lib/server/api-error";
 import { isContextOverflow } from "./context-overflow";
+import { insufficientQuota } from "./provider-errors";
 import { canFallback } from "./usage";
 
 /**
@@ -38,7 +39,7 @@ function retryAfterMs(error: unknown, now = Date.now()): number | null {
  * missing model and an account out of balance, none of which waiting will change.
  */
 export function retryDelay(error: unknown, retries: number, signal?: AbortSignal, limit = MODEL_RETRIES, random: () => number = Math.random): number | null {
-  if (retries >= limit || signal?.aborted) return null;
+  if (retries >= limit || signal?.aborted || insufficientQuota(error)) return null;
   const status = object(error).statusCode;
   const transient = (status === 408 || status === 409) && !(error instanceof ApiError) && !isContextOverflow(error)
     || (canFallback(error, signal) && status !== 404 && status !== 402);

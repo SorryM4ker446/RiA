@@ -68,7 +68,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
       {children}
       <AlertDialog open={open} onOpenChange={next => { if (!next) settle(false); }}>
         {options ? (
-          <AlertDialogContent ref={dialog}>
+          <AlertDialogContent ref={dialog} inert={!open}>
             <AlertDialogHeader>
               <AlertDialogTitle>{options.title}</AlertDialogTitle>
               <AlertDialogDescription>{options.description}</AlertDialogDescription>

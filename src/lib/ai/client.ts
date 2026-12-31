@@ -9,17 +9,9 @@ import type { ModelLibraryItem, ModelRef } from "@/lib/models/preferences-schema
 type ModelValidator = (model: ModelLibraryItem) => void;
 
 /**
- * The only place a provider adapter is turned into something a call site uses.
- *
- * Every entry point takes a `ModelRef` — provider plus model id — and resolves
- * the protocol here, so no route, tool or page ever names a provider. The
- * library lease rides on the returned model rather than on each call site,
- * which is what keeps a new provider from shipping without the membership check.
- *
- * A provider that does not offer a mode has no factory for it. That is a
- * refusal with a reason, not a `undefined` that surfaces as a crash later: the
- * library already keeps such a model out of the mode's selectors, so reaching
- * here means a caller asked for something the provider does not do.
+ * Resolve SDK models by provider and model ID. Each wrapped invocation
+ * acquires a library lease, including chat attempts using a fallback.
+ * A missing factory means the adapter cannot serve the requested mode.
  */
 function requireResult<T>(value: T | undefined, mode: string): T {
   if (value) return value;

@@ -41,9 +41,12 @@ export function usageCost(mode: LibraryMode, usage: unknown, metadata: unknown, 
   const missing = mode === "chat" && provider.usage != null && values.raw == null && inputTotal === 0 && outputTotal === 0;
   const inputTokens = missing ? null : inputTotal;
   const outputTokens = missing ? null : outputTotal;
-  const imageRequestCost = mode === "image" && Array.isArray(provider.images) ? object(provider.images[0]).requestCost : undefined;
-  const upstream = finite(provider.cost ?? object(provider.usage).cost ?? imageRequestCost)
-    ?? finite(object(object(metadata).deepseek).cost);
+  const openai = object(object(metadata).openai);
+  const imageCost = (images: unknown) => mode === "image" && Array.isArray(images) ? object(images[0]).requestCost : undefined;
+  const upstream = finite(provider.cost ?? object(provider.usage).cost ?? imageCost(provider.images))
+    ?? finite(object(object(metadata).deepseek).cost)
+    ?? finite(openai.cost ?? imageCost(openai.images)) ?? finite(object(object(metadata).anthropic).cost)
+    ?? (mode === "chat" ? finite(object(values.raw).cost) : null);
   if (upstream !== null) return { inputTokens, outputTokens, cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite, costUsd: upstream, costSource: "provider" };
   let cost: number | null = null;
   if (rate && mode === "image" && rate.perRequest != null) cost = rate.perRequest;

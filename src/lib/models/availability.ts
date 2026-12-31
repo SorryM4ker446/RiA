@@ -21,7 +21,7 @@ export type LibraryAvailability = Record<string, ModelAvailability>;
 function listedSomewhere(item: ModelLibraryItem, catalogs: Record<string, Record<string, CatalogState>>) {
   const providerCatalogs = catalogs[item.providerId];
   if (!providerCatalogs) return false;
-  return item.modes.some(mode => providerCatalogs[mode]?.models.some(row => row.modelId === item.modelId));
+  return item.modes.some(mode => !item.unavailableModes?.includes(mode) && providerCatalogs[mode]?.models.some(row => row.modelId === item.modelId));
 }
 
 function readFailure(catalogs: Record<string, Record<string, CatalogState>>, item: ModelLibraryItem) {
@@ -29,6 +29,7 @@ function readFailure(catalogs: Record<string, Record<string, CatalogState>>, ite
   let reason: CatalogFailureReason | null = null;
   let unread = false;
   for (const mode of item.modes) {
+    if (item.unavailableModes?.includes(mode)) continue;
     const state = providerCatalogs[mode];
     if (!state) { unread = true; continue; }
     // A remembered failure is reported even when its rows are being shown from
@@ -82,6 +83,10 @@ export function resolveLibraryAvailability(
       availability[key] = { state: "unconfigured", reason: null };
       continue;
     }
+    if (item.modes.every(mode => item.unavailableModes?.includes(mode))) {
+      availability[key] = { state: "notInCatalog", reason: null };
+      continue;
+    }
     const { reason, unread } = readFailure(catalogs, item);
     if (reason) {
       availability[key] = { state: "catalogUnavailable", reason };
@@ -108,5 +113,6 @@ export function describeProviders() {
     providerId: provider.id,
     displayName: provider.displayName,
     configured: provider.isConfigured(),
+    ...(provider.revision && { modes: provider.offeredModes }),
   }));
 }

@@ -79,6 +79,7 @@ export const clientMessages = {
   // A model id is interpolated between the two halves, so neither half carries
   // the surrounding spaces.
   "chatState.imageInputUnsupported": "当前聊天模型 {modelId} 不支持图片输入，请切换视觉模型或移除附件。",
+  "chatState.imageInputUnverified": "暂时无法确认 {modelId} 是否支持图片。请重新加载模型库或移除图片。",
   "chatState.toolRunFailed": "工具执行失败",
   // Default title for a brand new conversation; the user's own text replaces
   // it as soon as the model answers.
@@ -113,6 +114,7 @@ export const clientMessages = {
   "mediaGen.imageFailed": "图片生成失败，请稍后重试。",
   "mediaGen.untitledFile": "未命名文件",
   "mediaGen.reuseEdit": "继续编辑",
+  "mediaGen.reuseReference": "添加为参考图",
   "mediaGen.attachImageFailed": "加入图片附件失败",
 
   // --- conversations hook (src/features/chat/use-conversations.ts) ---------
@@ -120,6 +122,7 @@ export const clientMessages = {
 
   // --- chat preferences -----------------------------------------------------
   "chatPrefs.defaultsLoadFailed": "无法读取默认模型。",
+  "chatPrefs.reloadModels": "重新加载模型库",
   "chatPrefs.saveFailed": "无法保存此会话的模型选择。",
   "chatPrefs.staleModelWarning": "此会话保存的模型已不在“我的模型”中，请重新选择。",
 

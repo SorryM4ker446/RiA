@@ -77,7 +77,9 @@
   width: min(66rem, calc(100vw - 48px));
   height: min(46rem, calc(100dvh - 104px));
   margin: auto;
-  overflow: hidden;
+  /* Field focus and anchored links should scroll only the section. A
+     scrollable frame can move the close button and navigation off screen. */
+  overflow: clip;
   border-radius: var(--radius-window);
   background: hsl(var(--background));
   color: hsl(var(--foreground));
@@ -597,6 +599,11 @@
   .settings-field {
     flex-direction: column;
     align-items: stretch;
+  }
+
+  .settings-field > .flex-1 {
+    width: 100%;
+    max-width: 100%;
   }
 
   .settings-field > [data-slot="field-content"], .settings-field > [data-slot="field-label"] {

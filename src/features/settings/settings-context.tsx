@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useContext, useLayoutEffect, useId, type ComponentProps, type RefObject } from "react";
+import { createContext, useContext, useLayoutEffect, useId, useState, type ComponentProps, type ReactNode, type RefObject } from "react";
 import { SETTINGS_PARAM, type SettingsSectionId } from "@/lib/settings/sections";
 
 export type SettingsContextValue = {
@@ -29,6 +29,32 @@ export function useSettingsContext() {
 /** Opens the settings overlay, at the default section when none is named. */
 export function useOpenSettings() {
   return useSettingsContext().open;
+}
+
+type ProviderSection = "services" | "models";
+type ProviderSelection = Partial<Record<ProviderSection, string>>;
+const ProviderContext = createContext<{
+  selected: ProviderSelection;
+  select: (section: ProviderSection, id: string) => void;
+} | null>(null);
+
+/** Keep the two selections for this settings window, without persisting keys or changing chat defaults. */
+export function SettingsProviderScope({ children }: { children: ReactNode }) {
+  const [selected, setSelected] = useState<ProviderSelection>({});
+  return <ProviderContext.Provider value={{
+    selected, select: (section, id) => setSelected(current => ({ ...current, [section]: id })),
+  }}>{children}</ProviderContext.Provider>;
+}
+
+export function useSettingsProvider(section: ProviderSection) {
+  const { open } = useSettingsContext();
+  const context = useContext(ProviderContext);
+  if (!context) throw new Error("Provider selection requires a settings window");
+  const openProvider = (target: ProviderSection, id: string) => {
+    context.select(target, id);
+    open(target, target === "models" ? "model-catalog" : "service-keys");
+  };
+  return [context.selected[section] ?? null, (id: string) => context.select(section, id), openProvider] as const;
 }
 
 /**

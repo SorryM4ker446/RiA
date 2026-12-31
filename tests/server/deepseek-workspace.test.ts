@@ -203,6 +203,7 @@ test("an image request naming a DeepSeek model is refused before any generation"
 // --- Switching between providers, and keeping the two apart ----------------
 
 test("a failing primary is replaced by the configured fallback, and each attempt is recorded against its own provider", async () => {
+  process.env.OPENROUTER_API_KEY = "test-fallback-key";
   const openrouterRef: ModelRef = { providerId: "openrouter", modelId: "anthropic/claude-opus-4.6" };
   const now = new Date().toISOString();
   const libraryRow = (ref) => ({

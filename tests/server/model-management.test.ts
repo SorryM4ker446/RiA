@@ -16,7 +16,7 @@ const {db}=await import("@/db");
 const {getModelPreferences,saveModelPreferences,removeModel,withModelLease}=await import("@/lib/models/preferences");
 const { preferenceChanges, refreshPreferences } = await import("@/lib/models/preference-edits");
 const {preferredModel}=await import("@/lib/models/preferences");
-const {defaultModelPreferences,providerIds,upgradeModelPreferences}=await import("@/lib/models/preferences-schema");
+const {defaultModelPreferences,providerIds,modelRefSchema,upgradeModelPreferences}=await import("@/lib/models/preferences-schema");
 const {listModelProviders,getModelProvider}=await import("@/lib/models/providers");
 const usageCostModule=await import("@/lib/models/usage");
 const {usageCost,recordModelAttempt,usageSummary}=usageCostModule;
@@ -69,15 +69,18 @@ test("home reads only the chat default flag without querying catalogs or usage",
   const url = "/api/models?view=chat-default";
   await payload(await models.GET(req(url, "GET", undefined, "")), 401);
   // Prisma delegates expose their methods through a proxy, without own descriptors.
-  const { findUnique } = db.modelCatalogSnapshot;
+  const { findUnique, findMany } = db.modelCatalogSnapshot;
   const { groupBy } = db.modelRequest;
-  const catalogs = t.mock.fn(findUnique);
+  const individualCatalog = t.mock.fn(findUnique);
+  const catalogs = t.mock.fn(findMany);
   const failures = t.mock.fn(groupBy);
   t.after(() => {
     db.modelCatalogSnapshot.findUnique = findUnique;
+    db.modelCatalogSnapshot.findMany = findMany;
     db.modelRequest.groupBy = groupBy;
   });
-  db.modelCatalogSnapshot.findUnique = catalogs;
+  db.modelCatalogSnapshot.findUnique = individualCatalog;
+  db.modelCatalogSnapshot.findMany = catalogs;
   db.modelRequest.groupBy = failures;
   const response = await models.GET(req(url));
   assert.match(response.headers.get("cache-control") ?? "", /no-store/);
@@ -85,9 +88,11 @@ test("home reads only the chat default flag without querying catalogs or usage",
   await db.workspacePreference.deleteMany({});
   assert.deepEqual(await payload(await models.GET(req(url))), { data: { hasModel: false } });
   assert.equal(catalogs.mock.callCount(), 0);
+  assert.equal(individualCatalog.mock.callCount(), 0);
   assert.equal(failures.mock.callCount(), 0);
   await payload(await models.GET(req("/api/models")));
-  assert.ok(catalogs.mock.callCount() > 0);
+  assert.equal(catalogs.mock.callCount(), 1, "one snapshot read for all providers");
+  assert.equal(individualCatalog.mock.callCount(), 0);
   assert.ok(failures.mock.callCount() > 0);
 });
 
@@ -313,11 +318,12 @@ test("existing preferences default to 12 image requests and the API validates up
   assert.deepEqual((await payload(await models.GET(req("/api/models")))).data.callLimits, changedLimits);
 });
 test("every registered provider id is one a stored model reference may name",()=>{
-  // A library row names a provider by id. An adapter that is registered but
-  // missing from `providerIds` could be called but never stored, which is
-  // exactly the kind of gap that only shows up on a user's machine.
-  for(const provider of listModelProviders()) assert.ok(providerIds.includes(provider.id),`${provider.id} is not in providerIds`);
-  assert.equal(getModelProvider("openrouter").id,"openrouter");
+  assert.deepEqual(listModelProviders().map(provider=>provider.id),providerIds);
+  for(const providerId of providerIds) {
+    const ref = {providerId, modelId:"shared-id"};
+    assert.deepEqual(modelRefSchema.parse(JSON.parse(JSON.stringify(ref))),ref);
+    assert.equal(getModelProvider(providerId).id,providerId);
+  }
   assert.throws(()=>getModelProvider("unknown"),/Unknown model provider/);
 });
 test("new installations start empty and old saved model IDs migrate only as candidates",async()=>{
@@ -787,7 +793,10 @@ test("GET /api/models reports availability beside the library without fetching a
   assert.deepEqual(data.availability[`openrouter:${CHAT_MODEL_REF.modelId}`],{state:"ready",reason:null});
   // Every registered provider is listed, whether or not this instance has a key
   // for it: an unconfigured one is something the user can go and configure.
-  assert.deepEqual(data.providers,[{providerId:"openrouter",displayName:"OpenRouter",configured:true},{providerId:"deepseek",displayName:"DeepSeek",configured:false}]);
+  assert.deepEqual(data.providers.map(provider=>provider.providerId),providerIds);
+  for (const [providerId, displayName] of Object.entries({ openrouter: "OpenRouter", deepseek: "DeepSeek", openai: "OpenAI", anthropic: "Anthropic" })) {
+    assert.deepEqual(data.providers.find(provider=>provider.providerId===providerId), { providerId, displayName, configured: providerId==="openrouter" });
+  }
   assert.equal(calls.length,0);
 });
 test("entry reindexing counts stale vectors, rebuilds them and is a safe no-op without a model",async()=>{

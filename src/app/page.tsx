@@ -48,7 +48,8 @@ export default function HomePage() {
   // Keep the prerendered page independent of build time and the server's time zone.
   const [now, setNow] = useState<Date | null>(null);
   const [question, setQuestion] = useState("");
-  const [hasModel, setHasModel] = useState<boolean | null>(null);
+  const [chatDefault, setChatDefault] = useState<{ hasModel: boolean; canChoose?: boolean } | null>(null);
+  const hasModel = chatDefault?.hasModel;
   const [tasks, setTasks] = useState<TaskView[]>([]);
   const [notices, setNotices] = useState<Notice[]>([]);
   const requests = useRef<Partial<Record<Source, AbortController>>>({});
@@ -64,7 +65,7 @@ export default function HomePage() {
       if (!response.ok) return;
       const { data } = await response.json();
       if (controller.signal.aborted) return;
-      if (source === "model") setHasModel(data.hasModel);
+      if (source === "model") setChatDefault(data);
       else if (source === "tasks") {
         setTasks(data);
         setNow(new Date());
@@ -174,8 +175,8 @@ export default function HomePage() {
 
         {hasModel === false ? (
           <div className="home-setup" role="note">
-            <span>{t("home.today.noModel")}</span>
-            <Button size="sm" onClick={() => openSettings("models")}>{t("home.today.addModel")}</Button>
+            <span>{t(chatDefault?.canChoose ? "chat.modelHint.choose" : "home.today.noModel")}</span>
+            <Button size="sm" onClick={() => openSettings("models")}>{t(chatDefault?.canChoose ? "chat.modelHint.chooseAction" : "home.today.addModel")}</Button>
           </div>
         ) : (
           <form className="home-ask" onSubmit={ask}>

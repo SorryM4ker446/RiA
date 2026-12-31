@@ -7,12 +7,31 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { Empty, EmptyHeader, EmptyTitle, EmptyDescription } from "@/components/ui/empty";
-import { modelRefKey } from "@/lib/models/preferences-schema";
+import { isGatewayId } from "../../../electron/model-providers";
+import { acceptsToolImages, modelRefKey } from "@/lib/models/preferences-schema";
 import { imageConstraintError, imageModelUnavailable } from "@/lib/media/limits";
 import type { CatalogModel } from "@/lib/models/providers/types";
 import { CatalogPriceDetails } from "@/features/models/catalog-price-details";
+import { needsModelId } from "./model-label";
 
 const BATCH_SIZE = 8;
+
+export function chatCapabilityLabels(item: Pick<CatalogModel, "providerId" | "supportsTools" | "supportsImageInput"
+  | "supportsToolImageInput" | "supportsWebSearch">, catalog = false) {
+  const gateway = isGatewayId(item.providerId);
+  const labels = [];
+  if (item.supportsImageInput) labels.push(t(catalog ? "models.catalog.imageInput" : "models.badge.imageInput"));
+  if (!item.supportsTools) {
+    labels.push(t(gateway ? "models.badge.gatewayTools" : "models.badge.noTools"));
+    return labels;
+  }
+  labels.push(t(catalog ? "models.catalog.toolCall" : "models.badge.tools"));
+  if (acceptsToolImages(item)) labels.push(t("models.badge.toolImage"));
+  else if (item.supportsImageInput || gateway) labels.push(t("models.badge.noToolImage"));
+  if (item.supportsWebSearch === true) labels.push(t("models.badge.searchTool"));
+  if (item.supportsWebSearch === false) labels.push(t(gateway ? "models.badge.gatewaySearch" : "models.badge.noSearchTool"));
+  return labels;
+}
 
 export function ImageModelNotice({ model, catalog }: { model: Pick<CatalogModel, "imageConstraints" | "endpointImageInput">; catalog?: boolean }) {
   const notice = imageModelUnavailable(model.imageConstraints, catalog ? undefined : model.endpointImageInput)
@@ -78,7 +97,12 @@ export function CatalogResults({ models, added, busy, pending, loading = false, 
             <ul className="flex flex-col">{models.slice(0, count).map(item => <li key={modelRefKey(item)} className="catalog-row flex min-w-0 items-center justify-between gap-3 rounded-lg px-3 py-3">
               <div className="flex min-w-0 flex-col gap-1">
                 <p className="break-words font-medium tracking-label">{item.name}</p>
-                <p className="break-all font-mono text-xs text-muted-foreground">{`${item.modelId}${item.contextLength ? ` · ${tf("models.catalog.contextLength", { tokens: formatNumber(item.contextLength) })}` : ""}${item.supportsImageInput ? ` · ${t("models.catalog.imageInput")}` : ""}${item.supportsTools ? ` · ${t("models.catalog.toolCall")}` : ""}`}</p>
+                <p className="break-all font-mono text-xs text-muted-foreground empty:hidden">{[
+                  needsModelId(item) && item.modelId,
+                  item.contextLength && tf("models.catalog.contextLength", { tokens: formatNumber(item.contextLength) }),
+                  ...(item.modes.includes("chat") ? chatCapabilityLabels(item, true) : []),
+                  item.providerSearch && t("models.badge.providerSearch"),
+                ].filter(Boolean).join(" · ")}</p>
                 <ImageModelNotice model={item} catalog />
                 <CatalogPriceDetails name={item.name} pricing={item.pricing} info={item.priceInfo} />
               </div>

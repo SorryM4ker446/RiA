@@ -1,10 +1,37 @@
+import { createHmac, randomBytes } from "node:crypto";
 import { z } from "zod";
+import { isGatewayId, modelProviders, type ProviderId } from "../../../electron/model-providers";
+import { configuredGateways } from "./providers/gateway";
 import { catalogPriceInfoSchema } from "./catalog-prices";
 import { catalogModalities, supportsCatalogOutput } from "./catalog-outputs";
-import { libraryModes, modelLibraryItemSchema, modelRefKey, type LibraryMode, type ModelRef } from "./preferences-schema";
+import { libraryModes, modelLibraryItemSchema, modelRefKey, providerIdSchema, type LibraryMode, type ModelRef } from "./preferences-schema";
 import type { CatalogModel } from "./providers/types";
 
 type Snapshot = { mode: string; providerId: string; models: unknown };
+
+// Browser development has no OS credential record. Keep its account
+// directories local to this service lifetime, including across route bundles.
+const runtime = globalThis as typeof globalThis & { riaCatalogSalt?: Buffer };
+export function catalogRevision(id: ProviderId) {
+  if (isGatewayId(id)) return configuredGateways().get(id)?.revision ?? null;
+  const provider = modelProviders[id];
+  if (!("accountCatalog" in provider)) return undefined;
+  const key = process.env[provider.apiKeyEnv]?.trim();
+  if (!key) return null;
+  const revision = process.env[`RIA_CATALOG_${id.toUpperCase()}`];
+  if (process.env.APP_RUNTIME === "desktop" && revision) return revision;
+  return createHmac("sha256", runtime.riaCatalogSalt ??= randomBytes(32)).update(key).digest("hex");
+}
+
+/** One revision covers the entire directory, including its last failure. */
+export function snapshotModels(snapshot: Snapshot) {
+  const id = providerIdSchema.safeParse(snapshot.providerId);
+  if (!id.success) return null;
+  const revision = catalogRevision(id.data);
+  const stored = snapshot.models as { revision?: unknown; rows?: unknown } | null;
+  const rows = revision === undefined ? snapshot.models : revision && stored?.revision === revision ? stored.rows : null;
+  return Array.isArray(rows) ? rows : null;
+}
 
 // Catalog snapshots predate both the output metadata and the current list of
 // modes. The same rows drive offline browsing and adding a model by id.
@@ -14,6 +41,7 @@ const storedModel = z.object({
   outputs: z.array(z.string()).optional(),
   providerSearch: z.boolean().default(false),
   providerSupportsImageInput: z.boolean().optional(),
+  toolsUnspecified: z.boolean().optional(),
   priceInfo: catalogPriceInfoSchema.optional(),
 });
 
@@ -21,8 +49,8 @@ const storedModel = z.object({
 export function cachedGeneratorIds(snapshots: Snapshot[]) {
   const ids = new Set<string>();
   for (const snapshot of snapshots) {
-    if ((snapshot.mode !== "image" && snapshot.mode !== "video") || !Array.isArray(snapshot.models)) continue;
-    for (const row of snapshot.models) {
+    if (snapshot.mode !== "image" && snapshot.mode !== "video") continue;
+    for (const row of snapshotModels(snapshot) ?? []) {
       if (row?.providerId !== snapshot.providerId || typeof row.modelId !== "string") continue;
       if (snapshot.mode === "image" && row.outputs !== undefined) {
         const parsed = storedModel.safeParse(row);
@@ -52,8 +80,8 @@ export function legacyChatListings(
   const imageOutputs = new Set<string>();
   const chatOutputs = new Set<string>();
   for (const snapshot of snapshots) {
-    if (snapshot.mode !== "chat" || !Array.isArray(snapshot.models)) continue;
-    for (const row of snapshot.models) {
+    if (snapshot.mode !== "chat") continue;
+    for (const row of snapshotModels(snapshot) ?? []) {
       if (row?.providerId !== snapshot.providerId || typeof row.modelId !== "string") continue;
       const key = modelRefKey(row);
       const item = saved.get(key);
@@ -87,9 +115,10 @@ export function legacyChatListings(
 }
 
 export function catalogRows(snapshot: Snapshot, generators: ReadonlySet<string>, modelId?: string): CatalogModel[] {
-  if (!Array.isArray(snapshot.models) || !libraryModes.some(mode => mode === snapshot.mode)) return [];
+  const models = snapshotModels(snapshot);
+  if (!models || !libraryModes.some(mode => mode === snapshot.mode)) return [];
   const videoOutputs = new Set<string>();
-  const rows = snapshot.models.flatMap(value => {
+  const rows = models.flatMap(value => {
     if (modelId && value?.modelId !== modelId) return [];
     const parsed = storedModel.safeParse(value);
     if (!parsed.success || parsed.data.providerId !== snapshot.providerId) return [];

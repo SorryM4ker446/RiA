@@ -5,6 +5,7 @@ import { readJsonBody } from "@/lib/server/request-body";
 import { enforceRateLimit } from "@/lib/server/rate-limit";
 import { protectDataOperation } from "@/lib/server/data-operations";
 import { getModelPreferences, INHERITED_QUEUE_REVIEW_ID, writeModelPreferences } from "@/lib/models/preferences";
+import { isModelModeAvailable, libraryModel } from "@/lib/models/preferences-schema";
 import { scheduleDocumentIndexing } from "@/lib/documents/auto-index";
 import { readCachedCatalogs } from "@/lib/models/catalog";
 import { describeProviders, libraryModelFailures, resolveLibraryAvailability } from "@/lib/models/availability";
@@ -16,7 +17,11 @@ export const GET = protectDataOperation(async (req: NextRequest) => {
     await requireLocalWorkspace(req);
     if (req.nextUrl.searchParams.get("view") === "chat-default") {
       const settings = await getModelPreferences();
-      return Response.json({ data: { hasModel: Boolean(settings.chat.model) } }, { headers: { "Cache-Control": "private, no-store" } });
+      // A retired connection keeps its saved reference. Quick ask must wait
+      // for an explicit replacement even if another connection lists that ID.
+      const hasModel = !!libraryModel(settings, "chat", settings.chat.model);
+      const canChoose = !hasModel && settings.library.some(item => isModelModeAvailable(item, "chat"));
+      return Response.json({ data: { hasModel, ...(canChoose && { canChoose }) } }, { headers: { "Cache-Control": "private, no-store" } });
     }
     // Availability reads the stored snapshots only. A page load must not turn
     // into a live request to a provider: an unread category reports "not

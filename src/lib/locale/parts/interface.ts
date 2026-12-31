@@ -124,8 +124,6 @@ export const interfaceMessages = {
   "ui.settings.incomplete": "，未完成",
   "ui.settings.statusUnknown": "，状态未知",
   "ui.settings.configureModelServiceKeysKeysAre": "配置模型服务密钥。密钥加密保存在此设备，不会随备份迁移。",
-  "ui.settings.openRouterFeatures": "聊天、联网搜索和图片生成",
-  "ui.settings.chatOnly": "聊天与联网搜索",
   "ui.settings.connectionSiteOptions": "连接与站点选项",
   "ui.settings.proxyOpenRouter": "代理 / OpenRouter",
   "ui.settings.localSecurityRuntimeInformation": "本地安全",

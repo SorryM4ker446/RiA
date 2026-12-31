@@ -1,25 +1,29 @@
 "use client";
 import { useLocale } from "@/lib/locale/client";
 
-import { t, localizeMessage } from "@/lib/locale";
+import { formatList, t, tf, localizeMessage } from "@/lib/locale";
 
 import { FormEvent, useEffect, useState } from "react";
-import { CheckCircle2, ChevronDown, ShieldCheck, KeyRound } from "lucide-react";
+import { CheckCircle2, ChevronDown, ChevronRight, ShieldCheck, KeyRound } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { PageHeader } from "@/components/layout/page-header";
 import { Reveal } from "@/components/ui/reveal";
-import { Status } from "@/components/ui/status";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import { SettingsSection } from "@/features/settings/settings-section";
-import { SettingsLink, useSettingsContext, useSettingsDirty } from "@/features/settings/settings-context";
+import { SettingsLink, useSettingsContext, useSettingsDirty, useSettingsProvider } from "@/features/settings/settings-context";
+import { ProviderPicker } from "@/features/settings/provider-picker";
+import { gatewayEdit, gatewayForm, newGatewayId, type GatewayEdit } from "./gateway-editor";
+import { GatewayFields, GatewayModels, type GatewayAction } from "./gateway-fields";
+import { ProviderModeTests } from "./provider-mode-tests";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Field, FieldContent, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Field, FieldContent, FieldDescription, FieldGroup, FieldLabel, FieldTitle } from "@/components/ui/field";
 import { settingsRequest } from "@/features/settings/api-client";
 import { libraryModel, type ModelPreferences } from "@/lib/models/preferences-schema";
 import { useDesktopRuntime } from "@/lib/use-desktop-runtime";
+import { hasAnyProviderKey, modelProviders, providerCredentials, supportsDirectProbe, type ProviderKeyInput } from "../../../electron/model-providers";
 
 /** Scrolls to a part of this section without writing a fragment into the page's address. */
 function scrollToPart(id: string) {
@@ -30,41 +34,47 @@ function scrollToPart(id: string) {
  * Provider keys and connection options. Models and their defaults are chosen
  * in the models section; the readiness list here only says how far that is.
  */
-export function ServiceSettings() {
+export function ServiceSettings({ active = true }: { active?: boolean }) {
   useLocale();
   const windowDesktop = useDesktopRuntime();
   const { unsavedSections, saving } = useSettingsContext();
+  const [selected, selectProvider, openProvider] = useSettingsProvider("services");
   const confirm = useConfirm();
   const [settings, setSettings] = useState<DesktopSettingsView | null>(null);
   const [modelState, setModelState] = useState<ModelPreferences | null>(null);
-  const [openrouterApiKey, setOpenrouterApiKey] = useState("");
-  const [deepseekApiKey, setDeepseekApiKey] = useState("");
+  const [keyEdits, setKeyEdits] = useState<ProviderKeyInput>({});
+  const [gateway, setGateway] = useState<GatewayEdit | null>(null);
+  const [checking, setChecking] = useState<GatewayAction | null>(null);
   const [outboundProxyUrl, setOutboundProxyUrl] = useState("");
   const [webFakeIpDoh, setWebFakeIpDoh] = useState(false);
   const [openrouterSiteName, setOpenrouterSiteName] = useState("");
   const [openrouterHttpReferer, setOpenrouterHttpReferer] = useState("");
-  const [clearOpenrouterApiKey, setClearOpenrouterApiKey] = useState(false);
-  const [clearDeepseekApiKey, setClearDeepseekApiKey] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  // A library write can finish while this tab is open. Wait for the write
+  // before showing which models and defaults a connection change affects.
+  const readModels = active && !saving;
+  if (!readModels && modelState) setModelState(null);
+  useEffect(() => {
+    if (!readModels || !window.riaDesktop) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    settingsRequest<{ data: ModelPreferences }>("/api/models", { signal })
+      .then(models => { if (!signal.aborted) setModelState(models.data); })
+      .catch(() => { if (!signal.aborted) setModelState(null); });
+    return () => controller.abort();
+  }, [readModels]);
+
   useEffect(() => {
     const bridge = window.riaDesktop;
     if (!bridge) return;
 
-    Promise.all([
-      bridge.getSettings(),
-      // The readiness steps describe what is configured, and two of the three
-      // live in model settings rather than in the desktop store. A failure here
-      // must not block the section, so it is settled separately below.
-      // Unknown readiness is shown as unknown rather than as a failure.
-      settingsRequest<{ data: ModelPreferences }>("/api/models").catch(() => null),
-    ])
-      .then(([loadedSettings, models]) => {
+    bridge.getSettings()
+      .then(loadedSettings => {
         setSettings(loadedSettings);
-        if (models?.data) setModelState(models.data);
         setOutboundProxyUrl(loadedSettings.outboundProxyUrl);
         setWebFakeIpDoh(loadedSettings.webFakeIpDoh === true);
         setOpenrouterSiteName(loadedSettings.openrouterSiteName);
@@ -75,7 +85,8 @@ export function ServiceSettings() {
         const url = new URL(window.location.href);
         if (url.searchParams.get("saved") === "1") setNotice(t("settings.notice.saved"));
         else if (url.searchParams.get("restarted") === "1") setNotice(t("settings.notice.restarted"));
-        else if (url.searchParams.get("welcome") === "1") setNotice(t("settings.notice.welcome"));
+        else if (url.searchParams.get("welcome") === "1" && !loadedSettings.unreadableKeys?.length
+          && !loadedSettings.gateways?.some(item => !item.hasKey)) setNotice(t("settings.notice.welcome"));
         if (url.searchParams.has("saved") || url.searchParams.has("restarted") || url.searchParams.has("welcome")) {
           url.searchParams.delete("saved");
           url.searchParams.delete("restarted");
@@ -88,23 +99,85 @@ export function ServiceSettings() {
   }, []);
 
   const modelCount = modelState?.library.length ?? 0;
-  const hasDefaultModel = Boolean(modelState && libraryModel(modelState, "chat", modelState.chat.model));
+  const gateways = settings?.gateways ?? [];
+  const pending = gateway && gatewayForm(gateway, gateways);
+  const pendingId = pending ? pending.draft.id ?? newGatewayId : null;
+  const pendingName = (pending?.remove ? pending.saved?.name : pending?.draft.name.trim()) || t("settings.gateway.new");
+  const providers = [...providerCredentials.map(item => ({
+    providerId: item.id, displayName: item.displayName, configured: Boolean(settings?.[item.configured]),
+    unreadable: settings?.unreadableKeys?.includes(item.id),
+    pending: Boolean(keyEdits[item.input] || keyEdits[item.clear]),
+  })), ...gateways.map(item => ({
+    providerId: item.id, displayName: item.name, configured: item.hasKey, unreadable: !item.hasKey, detail: item.baseURL, pending: item.id === pendingId,
+  })), ...(pendingId === newGatewayId ? [{
+    providerId: newGatewayId, displayName: pendingName, configured: false, unreadable: false, pending: true,
+  }] : [])];
+  const current = providers.find(item => item.providerId === selected) ?? providers.find(item => item.configured)
+    ?? providers.find(item => item.unreadable) ?? providers[0];
+  const defaultRef = modelState?.chat.model;
+  const defaultModel = modelState && libraryModel(modelState, "chat", defaultRef);
+  const defaultProvider = providers.find(item => item.providerId === defaultRef?.providerId);
+  const needsKey = defaultProvider && !defaultProvider.configured;
+  const defaultDetail = !modelState ? t("ui.settings.modelConfigurationNotLoaded")
+    : needsKey ? defaultProvider.displayName + " · " + t("models.availability.unconfigured")
+    : defaultModel?.name ?? (defaultRef ? tf("models.connectionUnavailable", { model: defaultRef.modelId })
+      : t("ui.settings.noGlobalDefaultModelSavedYet"));
+  const field = providerCredentials.find(item => item.id === current.providerId);
+  const clear = !!field && !!keyEdits[field.clear];
+  const selectedGateway = gateways.find(item => item.id === current.providerId);
+  const form = current.providerId === pendingId ? pending : selectedGateway ? gatewayForm(gatewayEdit(selectedGateway), gateways) : null;
+  const blocked = !!pending && pendingId !== current.providerId;
+  const features = field ? field.modes.map(mode => t(`models.mode.${mode}`)) : [t("models.mode.chat")];
+  if (field?.webSearch) features.push(t("settings.providerSearch"));
+  if (form && form.draft.protocol !== "messages") {
+    if (form.draft.imageModelId) features.push(t("models.mode.image"));
+    if (form.draft.embeddingModelId) features.push(t("models.mode.embedding"));
+  }
+  const edits = providerCredentials.filter(item => keyEdits[item.input] || keyEdits[item.clear]);
   // The connection fields start empty until the desktop settings load, so an
   // edit counts against what was loaded, or against empty when nothing was.
   const loaded = settings ?? { outboundProxyUrl: "", openrouterSiteName: "", openrouterHttpReferer: "" };
-  const keysChanged = Boolean(openrouterApiKey || deepseekApiKey || clearOpenrouterApiKey || clearDeepseekApiKey)
-    || outboundProxyUrl !== loaded.outboundProxyUrl || openrouterSiteName !== loaded.openrouterSiteName || openrouterHttpReferer !== loaded.openrouterHttpReferer
+  const connectionChanged = outboundProxyUrl !== loaded.outboundProxyUrl || openrouterSiteName !== loaded.openrouterSiteName || openrouterHttpReferer !== loaded.openrouterHttpReferer
     || webFakeIpDoh !== (settings?.webFakeIpDoh === true);
+  const keysChanged = edits.length > 0 || !!pending || connectionChanged;
+  // An explicit deletion needs neither plaintext nor a working key store.
+  const deleteOnly = !connectionChanged && (!pending || pending.remove) && edits.every(item => keyEdits[item.clear]);
+  const blockSubmit = isSaving || saving || !!checking || !settings || (!!pending && !pending.change)
+    || (!settings.encryptionAvailable && !deleteOnly);
   useSettingsDirty(keysChanged, isSaving);
+
+  async function discardGateway() {
+    if (!pending || !await confirm({
+      title: t("settings.gateway.confirmDiscard"),
+      description: tf("settings.gateway.discardHint", { name: pendingName }),
+      action: t("settings.gateway.discard"),
+      destructive: true,
+    })) return;
+    setGateway(null);
+    // Unmount checks and catalog entries belonging to the discarded target.
+    if (pendingId === current.providerId) selectProvider(providerCredentials[0].id);
+  }
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const bridge = window.riaDesktop;
-    if (!bridge || !settings || isSaving || saving) return;
-    // Both actions can replace the entire renderer, including hidden forms.
-    if (Array.from(unsavedSections).some(section => section !== "services") && !await confirm({
-      title: t("ui.settingsOverlay.discardTitle"),
-      description: t("settings.restartDiscardOthers"),
+    if (!bridge || blockSubmit) return;
+    // Changes to hidden providers are saved together. Name every deletion
+    // before restarting the service, which also replaces other open forms.
+    const deletions = edits.filter(item => keyEdits[item.clear]).map(item => item.displayName);
+    const discardsOthers = Array.from(unsavedSections).some(section => section !== "services");
+    const affected = pending && (pending.remove || pending.replacing) ? pending.saved : undefined;
+    if ((affected || deletions.length || discardsOthers) && !await confirm({
+      title: affected ? t(pending?.remove ? "settings.gateway.confirmRemove" : "settings.gateway.confirmReplace")
+        : t(deletions.length ? "settings.confirmDeleteKeys" : "ui.settingsOverlay.discardTitle"),
+      description: <span className="flex flex-col gap-2 wrap-anywhere">
+        {affected && <>
+          {tf(pending?.remove ? "settings.gateway.removed" : "settings.gateway.replaced", { name: affected.name })}
+          <GatewayModels saved={affected} models={modelState} affected />
+        </>}
+        {deletions.length > 0 && <span>{tf("settings.deleteKeysWarning", { providers: formatList(deletions) })}</span>}
+        {discardsOthers && <span>{t("settings.restartDiscardOthers")}</span>}
+      </span>,
       action: t(!keysChanged && bridge.restartService ? "settings.restart" : "settings.saveAndRestart"),
       destructive: true,
     })) return;
@@ -118,21 +191,22 @@ export function ServiceSettings() {
         setNotice(t("settings.notice.restarting"));
         return;
       }
+      const keys: ProviderKeyInput = {};
+      for (const { input, clear } of providerCredentials) {
+        keys[input] = keyEdits[clear] ? "" : keyEdits[input] ?? "";
+        keys[clear] = keyEdits[clear] ?? false;
+      }
       const result = await bridge.saveSettings({
-        openrouterApiKey: clearOpenrouterApiKey ? "" : openrouterApiKey,
-        deepseekApiKey: clearDeepseekApiKey ? "" : deepseekApiKey,
-        clearOpenrouterApiKey,
-        clearDeepseekApiKey,
+        ...keys,
+        ...(pending && { gatewayChange: pending.change }),
         outboundProxyUrl,
         webFakeIpDoh,
         openrouterSiteName,
         openrouterHttpReferer,
       });
       setSettings(result.settings);
-      setOpenrouterApiKey("");
-      setDeepseekApiKey("");
-      setClearOpenrouterApiKey(false);
-      setClearDeepseekApiKey(false);
+      setKeyEdits({});
+      setGateway(null);
       setOutboundProxyUrl(result.settings.outboundProxyUrl);
       setWebFakeIpDoh(result.settings.webFakeIpDoh === true);
       setOpenrouterSiteName(result.settings.openrouterSiteName);
@@ -146,9 +220,10 @@ export function ServiceSettings() {
   }
 
   const steps = settings ? [
-    { done: settings.hasOpenrouterApiKey || settings.hasDeepseekApiKey, known: true, label: t("settings.step.provider"), target: "service-keys", detail: t("ui.settings.configureAtLeastOneModelProvider") },
+    { done: hasAnyProviderKey(settings), known: true, label: t("settings.step.provider"), target: "service-keys", detail: t("ui.settings.configureAtLeastOneModelProvider") },
     { done: modelCount > 0, known: Boolean(modelState), label: t("settings.step.models"), target: null, anchor: "model-library", detail: modelState ? modelCount + t("ui.settings.modelsAdded") : t("ui.settings.modelConfigurationNotLoaded") },
-    { done: hasDefaultModel, known: Boolean(modelState), label: t("settings.step.default"), target: null, anchor: "model-preferences", detail: hasDefaultModel ? libraryModel(modelState!, "chat", modelState!.chat.model)!.name : modelState ? t("ui.settings.noGlobalDefaultModelSavedYet") : t("ui.settings.modelConfigurationNotLoaded") },
+    { done: !!defaultModel && !!defaultProvider?.configured, known: Boolean(modelState), label: t("settings.step.default"),
+      target: needsKey ? "service-keys" : null, providerId: needsKey ? defaultProvider.providerId : null, anchor: "model-preferences", detail: defaultDetail },
   ] : [];
 
   return (
@@ -170,7 +245,11 @@ export function ServiceSettings() {
                 return (
                   <li key={step.label} data-complete={step.known ? step.done : "unknown"}>
                     {step.target
-                      ? <a href={`#${step.target}`} className="settings-readiness-link" onClick={event => { event.preventDefault(); scrollToPart(step.target!); }}>{content}</a>
+                      ? <a href={`#${step.target}`} className="settings-readiness-link" onClick={event => {
+                        event.preventDefault();
+                        if (step.providerId) selectProvider(step.providerId);
+                        scrollToPart(step.target!);
+                      }}>{content}</a>
                       : <SettingsLink section="models" anchor={step.anchor} className="settings-readiness-link">{content}</SettingsLink>}
                   </li>
                 );
@@ -181,19 +260,67 @@ export function ServiceSettings() {
               {windowDesktop && isLoading && !settings ? <p className="flex items-center gap-2 text-sm text-muted-foreground"><Spinner aria-hidden="true" className="size-4" />{t("settings.loading")}</p> : (
                 <form onSubmit={onSubmit}>
                 <fieldset className="flex min-w-0 flex-col gap-5" disabled={isSaving}>
-                  <FieldGroup className="settings-fields gap-0">
-                    {[
-                      { id: "openrouter-key", label: "OpenRouter API Key", value: openrouterApiKey, onChange: setOpenrouterApiKey, configured: settings?.hasOpenrouterApiKey, clear: clearOpenrouterApiKey, onClear: setClearOpenrouterApiKey, clearLabel: t("settings.clearOpenrouter"), placeholder: "sk-or-v1-…", hint: t("ui.settings.openRouterFeatures") },
-                      { id: "deepseek-key", label: "DeepSeek API Key", value: deepseekApiKey, onChange: setDeepseekApiKey, configured: settings?.hasDeepseekApiKey, clear: clearDeepseekApiKey, onClear: setClearDeepseekApiKey, clearLabel: t("settings.clearDeepseek"), placeholder: t("settings.deepseekPlaceholder"), hint: t("ui.settings.chatOnly") },
-                    ].map(field => (
-                      <Field key={field.id} orientation="horizontal" className="settings-field" data-disabled={!settings?.encryptionAvailable || field.clear}>
-                        <FieldContent><FieldLabel htmlFor={field.id}>{field.label}</FieldLabel><FieldDescription>{field.hint}</FieldDescription></FieldContent>
-                        <div className="flex min-w-0 flex-1 flex-col gap-2">
-                          <div className="flex items-center gap-3"><Input id={field.id} autoComplete="off" disabled={!settings?.encryptionAvailable || field.clear} onChange={event => field.onChange(event.target.value)} placeholder={field.placeholder} type="password" value={field.value} /><Status tone={field.configured ? "success" : "neutral"}>{field.configured ? t("settings.configured") : t("settings.notConfigured")}</Status></div>
-                          {field.configured && <label className="flex items-center gap-2 text-xs text-muted-foreground"><input checked={field.clear} onChange={event => field.onClear(event.target.checked)} type="checkbox" />{field.clearLabel}</label>}
+                  <FieldGroup className="gap-5">
+                    <Field orientation="horizontal" className="settings-field">
+                      <FieldContent>
+                        <FieldTitle>{t("models.providerLabel")}</FieldTitle>
+                        <FieldDescription>{formatList(features)}</FieldDescription>
+                      </FieldContent>
+                      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                        <div className="min-w-0 flex-1 basis-48">
+                          <ProviderPicker providers={providers} value={current.providerId} onValueChange={selectProvider}
+                            onAdd={settings?.encryptionAvailable && !pending ? () => {
+                              setGateway(gatewayEdit());
+                              selectProvider(newGatewayId);
+                            } : undefined}
+                            label={t("models.providerLabel")} disabled={isSaving} />
                         </div>
-                      </Field>
-                    ))}
+                        {current.configured && <Button variant="ghost" size="sm" disabled={form?.replacing || form?.remove}
+                          onClick={() => openProvider("models", current.providerId)}>
+                          {t("settings.viewModels")}<ChevronRight aria-hidden="true" />
+                        </Button>}
+                      </div>
+                    </Field>
+                    {(edits.length > 0 || pending) && <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      {edits.map(item => <Button key={item.id} variant="secondary" size="sm" aria-pressed={item.id === field?.id}
+                        className={keyEdits[item.clear] ? "text-destructive" : undefined} onClick={() => selectProvider(item.id)}>
+                        {item.displayName} · {t(keyEdits[item.clear] ? "settings.pendingDelete" : "settings.pendingKey")}
+                      </Button>)}
+                      {pending && pendingId && <>
+                        <Button variant="secondary" size="sm" aria-pressed={!blocked}
+                          className="max-w-full" onClick={() => selectProvider(pendingId)}>
+                          <span className="truncate">{pendingName}</span>
+                          <span>· {t(pending.remove ? "settings.pendingDelete" : "settings.pendingKey")}</span>
+                        </Button>
+                        <Button variant="ghost" size="sm" onClick={discardGateway}>{t("settings.gateway.discard")}</Button>
+                      </>}
+                    </div>}
+                    {current.unreadable && <p role="alert" className="text-xs text-destructive">{t("settings.gateway.unreadableKey")}</p>}
+                    {form && <>
+                      {blocked && <FieldDescription>{t("settings.gateway.single")}</FieldDescription>}
+                      <GatewayFields key={current.providerId} form={form} active={active} models={modelState}
+                        locked={isSaving || blocked} encryptionAvailable={!!settings?.encryptionAvailable} busy={checking} setBusy={setChecking}
+                        onChange={edit => setGateway(gatewayForm(edit, gateways).changed ? edit : null)} />
+                    </>}
+                    {field && <Field key={field.id} orientation="horizontal" className="settings-field" data-disabled={!settings?.encryptionAvailable || clear || !!checking}>
+                      <FieldContent>
+                        <FieldLabel htmlFor={`${field.id}-key`}>{field.displayName} API Key</FieldLabel>
+                      </FieldContent>
+                      <div className="flex min-w-0 flex-1 flex-col gap-2">
+                        <Input id={`${field.id}-key`} autoComplete="off" disabled={!settings?.encryptionAvailable || clear}
+                          type="password" value={keyEdits[field.input] ?? ""} placeholder={current.configured ? t("settings.keepKey") : "sk-…"}
+                          onChange={event => setKeyEdits({ ...keyEdits, [field.input]: event.target.value })} />
+                        {(current.configured || current.unreadable) && <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                          <input checked={clear} disabled={!!checking || !settings}
+                            onChange={event => setKeyEdits({ ...keyEdits, [field.clear]: event.target.checked })} type="checkbox" />
+                          {tf("settings.clearProviderKey", { provider: field.displayName })}
+                        </label>}
+                      </div>
+                    </Field>}
+                    {field && supportsDirectProbe(field.id) && <ProviderModeTests key={"tests-" + field.id} providerId={field.id} setBusy={setChecking}
+                      draft={{ name: field.displayName, apiKey: keyEdits[field.input] || undefined,
+                        protocol: field.protocol, baseURL: modelProviders[field.id].baseURL }}
+                      active={active && !clear && !isSaving && !!(current.configured || keyEdits[field.input])} />}
                   </FieldGroup>
                   <details className="settings-disclosure">
                     <summary className="settings-disclosure-trigger">{t("ui.settings.connectionSiteOptions")}<span className="ml-auto text-xs text-muted-foreground">{t("ui.settings.proxyOpenRouter")}</span><ChevronDown aria-hidden="true" className="size-4" /></summary>
@@ -210,8 +337,9 @@ export function ServiceSettings() {
                     </FieldGroup>
                   </details>
                   {!settings?.encryptionAvailable && <Alert variant="destructive"><AlertTitle>{t("settings.encryptionUnavailableTitle")}</AlertTitle><AlertDescription>{t("settings.encryptionUnavailableBody")}</AlertDescription></Alert>}
-                  <div className="flex justify-end">
-                    <Button disabled={isSaving || saving || !settings || (keysChanged && !settings.encryptionAvailable)} type="submit" size="sm">
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    {pending && !pending.change && <FieldDescription className="text-xs">{t("settings.gateway.incomplete")}</FieldDescription>}
+                    <Button disabled={blockSubmit} type="submit" size="sm">
                       {isSaving && <Spinner data-icon="inline-start" aria-hidden="true" />}
                       {t(!keysChanged && windowDesktop && window.riaDesktop?.restartService ? "settings.restart" : "settings.saveAndRestart")}
                     </Button>

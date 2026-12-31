@@ -1,3 +1,4 @@
+import { modelProviders } from "../../electron/model-providers";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -30,8 +31,9 @@ export function createTestDatabase() {
   process.env.MEDIA_DIRECTORY = join(root, "media");
   process.env.LEGACY_VIDEO_DIRECTORY = join(root, "legacy-videos");
   process.env.APP_RUNTIME = "test";
+  process.env.RIA_MODEL_GATEWAYS = "[]";
   process.env.APP_ORIGIN = "";
-  process.env.OPENROUTER_API_KEY = "";
+  for (const { apiKeyEnv } of Object.values(modelProviders)) process.env[apiKeyEnv] = "";
   process.env.OUTBOUND_PROXY_URL = "";
   return () => {
     if (dirname(root) !== resolve(tmpdir()) || !basename(root).startsWith("ria-server-")) {

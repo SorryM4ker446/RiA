@@ -1,33 +1,65 @@
 import type { JSONArray, LanguageModelV3Content, LanguageModelV3GenerateResult, LanguageModelV3Prompt, LanguageModelV3StreamPart, SharedV3ProviderOptions } from "@ai-sdk/provider";
 import type { ModelMessage } from "ai";
 import { z } from "zod";
-import { modelRefSchema, type ModelRef } from "./preferences-schema";
+import { modelRefSchema, type ModelRef, type ProviderId } from "./preferences-schema";
 
+// Opt in only when we can reconstruct this protocol's native items.
 const protocols = {
   deepseek: "deepseek-chat-completions-v1",
   openrouter: "openrouter-chat-completions-v1",
-} as const;
+  openai: "openai-responses-v1",
+} as const satisfies Partial<Record<ProviderId, string>>;
+const replayProtocol: Partial<Record<ProviderId, string>> = protocols;
 
-const originSchema = modelRefSchema.extend({ protocol: z.enum(protocols), responseId: z.uuid().optional() });
+const originSchema = modelRefSchema.extend({ protocol: z.enum(protocols), responseId: z.uuid().optional(),
+  requestedModelId: modelRefSchema.shape.modelId.optional() })
+  .refine(origin => replayProtocol[origin.providerId] === origin.protocol);
 type ReasoningOrigin = z.infer<typeof originSchema>;
+const encryptedItem = z.object({ itemId: z.string().min(1), reasoningEncryptedContent: z.string().min(1) });
 export const reasoningReplaySchema = z.object({
   origin: originSchema,
   details: z.array(z.json()).min(1).transform((details): JSONArray => details).optional(),
+  openai: encryptedItem.optional(),
 });
 export type ReasoningReplay = z.infer<typeof reasoningReplaySchema>;
 
-export function readReasoningReplay(metadata?: SharedV3ProviderOptions): ReasoningReplay | undefined {
+// A Responses text item carries its phase independently of encrypted
+// reasoning. Only the phase can accompany its text on a stateless replay.
+export const textPhaseSchema = z.object({
+  origin: originSchema.refine(origin => origin.providerId === "openai" && !!origin.responseId),
+  phase: z.enum(["commentary", "final_answer"]),
+});
+
+export function readTextPhase(metadata?: SharedV3ProviderOptions) {
+  if (!metadata?.openai?.phase) return;
+  return textPhaseSchema.safeParse({ origin: metadata.riaReasoning, phase: metadata.openai.phase }).data;
+}
+
+export function textPhaseMetadata({ origin, phase }: z.infer<typeof textPhaseSchema>, toProvider = false): SharedV3ProviderOptions {
+  return toProvider ? { openai: { phase } } : { riaReasoning: origin, openai: { phase } };
+}
+
+export function readReasoningReplay(metadata?: SharedV3ProviderOptions, part: "reasoning" | "tool-call" = "reasoning"): ReasoningReplay | undefined {
   if (!metadata?.riaReasoning) return;
   const parsed = originSchema.safeParse(metadata.riaReasoning);
   if (!parsed.success) return;
   const origin = parsed.data;
+  if (part === "tool-call" && origin.providerId !== "openrouter") return;
   if (origin.providerId === "deepseek") return { origin };
+  if (origin.providerId === "openai") {
+    const item = encryptedItem.safeParse(metadata.openai);
+    return item.success ? { origin, openai: item.data } : undefined;
+  }
+  if (origin.providerId !== "openrouter") return;
   const details = metadata?.openrouter?.reasoning_details;
   if (Array.isArray(details) && details.length) return { origin, details };
 }
 
 export function reasoningReplayMetadata(replay: ReasoningReplay): SharedV3ProviderOptions {
-  return { riaReasoning: replay.origin, ...(replay.details ? { openrouter: { reasoning_details: replay.details } } : {}) };
+  const { origin, openai, details } = replay;
+  return { riaReasoning: origin,
+    ...(origin.providerId === "openai" && openai ? { openai } : {}),
+    ...(origin.providerId === "openrouter" && details ? { openrouter: { reasoning_details: details } } : {}) };
 }
 
 export function canReplayReasoning(replay: ReasoningReplay | undefined, target?: ModelRef) {
@@ -36,17 +68,28 @@ export function canReplayReasoning(replay: ReasoningReplay | undefined, target?:
   if (target.providerId === "openrouter" && (target.modelId.startsWith("openrouter/")
     || target.modelId.startsWith("~") || target.modelId.includes("@preset/"))) return false;
   const { origin } = replay;
-  return Boolean(origin.responseId) && origin.providerId === target.providerId
-    && origin.modelId === target.modelId && origin.protocol === protocols[target.providerId];
+  if (!origin.responseId || origin.providerId !== target.providerId || origin.protocol !== replayProtocol[target.providerId]) return false;
+  if (origin.modelId === target.modelId) return true;
+  // Responses can report a dated snapshot of the requested model. Only
+  // the original selection can resume that snapshot via its undated ID.
+  return target.providerId === "openai" && target.modelId === origin.requestedModelId
+    && origin.modelId.replace(/-\d{4}-\d{2}-\d{2}$/, "") === target.modelId;
 }
 
 export function reasoningOrigin(ref: ModelRef, responseModelId: string, responseId: string): ReasoningOrigin | undefined {
-  const parsed = originSchema.safeParse({ providerId: ref.providerId, modelId: responseModelId, protocol: protocols[ref.providerId], responseId });
+  const protocol = replayProtocol[ref.providerId];
+  if (!protocol) return;
+  const parsed = originSchema.safeParse({ providerId: ref.providerId, modelId: responseModelId, protocol, responseId,
+    ...(ref.providerId === "openai" && ref.modelId !== responseModelId ? { requestedModelId: ref.modelId } : {}) });
   return parsed.success ? parsed.data : undefined;
 }
 
 /** Record the model reported by the provider for this response. */
 export function tagReasoningPart<T extends LanguageModelV3StreamPart | LanguageModelV3Content>(part: T, origin?: ReasoningOrigin): T {
+  if ((part.type === "text" || part.type === "text-start" || part.type === "text-end") && part.providerMetadata?.openai) {
+    const phase = origin && readTextPhase({ ...part.providerMetadata, riaReasoning: origin });
+    return { ...part, providerMetadata: phase ? textPhaseMetadata(phase) : withoutReasoningReplay(part.providerMetadata) };
+  }
   if (part.type !== "reasoning" && part.type !== "reasoning-start" && part.type !== "reasoning-delta" && part.type !== "reasoning-end"
     && !(part.type === "tool-call" && part.providerMetadata?.openrouter?.reasoning_details)) return part;
   return { ...part, providerMetadata: origin ? { ...part.providerMetadata, riaReasoning: origin } : withoutReasoningReplay(part.providerMetadata) };
@@ -71,7 +114,16 @@ export function tagGeneratedReasoning(result: LanguageModelV3GenerateResult, ori
 
 export function withoutReasoningReplay(options?: SharedV3ProviderOptions, keepDetails = false): SharedV3ProviderOptions | undefined {
   if (!options) return options;
-  const { riaReasoning: _origin, ...rest } = options;
+  // Responses item IDs and ciphertext must come from a validated reasoning
+  // part. Discard references attached to text, tools or untrusted UI history.
+  const { riaReasoning: _origin, openai: _openai, ...rest } = options;
+  // The Messages adapter alone keeps verified blocks for its next tool
+  // step. Keep them out of SDK step history as well as persisted messages.
+  if (rest.anthropic?.signature !== undefined || rest.anthropic?.redactedData !== undefined) {
+    const { signature: _signature, redactedData: _data, ...anthropic } = rest.anthropic;
+    if (Object.keys(anthropic).length) rest.anthropic = anthropic;
+    else delete rest.anthropic;
+  }
   if (!keepDetails && rest.openrouter?.reasoning_details !== undefined) {
     const { reasoning_details: _details, ...openrouter } = rest.openrouter;
     if (Object.keys(openrouter).length) rest.openrouter = openrouter;
@@ -94,9 +146,14 @@ export function projectReasoning<Message extends ModelMessage | LanguageModelV3P
     const responses = new Map<string, { reasoning?: JSONArray; tool?: JSONArray }>();
     const content = message.content.flatMap(part => {
       const options = "providerOptions" in part ? part.providerOptions : undefined;
-      const replay = part.type === "reasoning" || part.type === "tool-call" ? readReasoningReplay(options) : undefined;
+      const phase = part.type === "text" && readTextPhase(options);
+      if (phase && canReplayReasoning(phase, ref)) return [{ ...part, providerOptions: textPhaseMetadata(phase, toProvider) }];
+      const replay = part.type === "reasoning" || part.type === "tool-call" ? readReasoningReplay(options, part.type) : undefined;
       const compatible = canReplayReasoning(replay, ref);
       if (part.type === "reasoning" && !compatible) return [];
+      if (part.type === "reasoning" && compatible && replay?.openai) {
+        return [{ ...part, providerOptions: toProvider ? { openai: replay.openai } : reasoningReplayMetadata(replay) }];
+      }
       if (!options || (compatible && !toProvider)) return [part];
       if (compatible && replay?.details && replay.origin.responseId) {
         const id = replay.origin.responseId;

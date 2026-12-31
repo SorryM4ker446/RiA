@@ -3,7 +3,10 @@ import { useLocale } from "@/lib/locale/client";
 
 import { formatDateTime, t, tf, localizeMessage } from "@/lib/locale";
 
-import { SelectField, SelectOption } from "@/components/ui/select";
+import { canBrowseCatalog, isGatewayId, modelProviders, type ProviderId } from "../../../electron/model-providers";
+import { isModelSelectable, modelChoiceLabels, needsModelId } from "./model-label";
+import { ProviderPicker } from "@/features/settings/provider-picker";
+import { useDesktopRuntime } from "@/lib/use-desktop-runtime";
 import { PageHeader } from "@/components/layout/page-header";
 import { ToolbarSearch } from "@/components/layout/page-toolbar";
 import { Reveal } from "@/components/ui/reveal";
@@ -11,26 +14,25 @@ import { Info, MoreHorizontal, Trash2 } from "lucide-react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Status } from "@/components/ui/status";
 import { useToast } from "@/components/ui/toast";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
-import { CatalogResults, ImageModelNotice } from "@/features/models/catalog-results";
-import { imageModelUnavailable } from "@/lib/media/limits";
+import { CatalogResults, ImageModelNotice, chatCapabilityLabels } from "@/features/models/catalog-results";
 import { ContextSettings } from "@/features/models/context-settings";
 import { RefreshButton } from "@/components/ui/refresh-button";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { preferenceChanges, refreshPreferences } from "@/lib/models/preference-edits";
 import { savePreferences, settingsRequest, jsonRequest } from "@/features/settings/api-client";
-import { callLimitRanges, libraryModes, modelModes, modelRefKey, type ModelLibraryItem, type ModelPreferences, type ModelRef, type GenerationMode, type LibraryMode } from "@/lib/models/preferences-schema";
+import { callLimitRanges, isModelModeAvailable, libraryModes, modelModes, modelRefKey, type ModelLibraryItem, type ModelPreferences, type ModelRef, type GenerationMode, type LibraryMode } from "@/lib/models/preferences-schema";
 import type { LibraryAvailability, LibraryModelFailure, ModelAvailability } from "@/lib/models/availability";
 import type { CatalogModel } from "@/lib/models/providers/types";
-import { useSettingsDirty } from "@/features/settings/settings-context";
+import { useSettingsContext, useSettingsDirty, useSettingsProvider } from "@/features/settings/settings-context";
 import { announceModelPreferencesChanged } from "@/features/models/preference-events";
 import { animateRemoval, removalKey } from "@/lib/ui/removal";
-type CatalogState = { models: CatalogModel[]; fetchedAt: string | null; stale: boolean; source: "live" | "cache" | "empty"; error: string | null; failure: string | null; skipped: number; libraryChanged?: boolean };
-type ProviderSummary = { providerId: string; displayName: string; configured: boolean };
+import type { CatalogState } from "@/lib/models/catalog";
+type ProviderSummary = { providerId: ProviderId; displayName: string; configured: boolean; modes?: readonly LibraryMode[] };
 const modeNames = (): Record<LibraryMode, string> => ({ chat: t("models.mode.chat"), image: t("models.mode.image"), embedding: t("models.mode.embedding") });
 // Radix reserves the empty string for "no selection" and throws if an item
 // declares it, so "not configured" needs a value that cannot collide with a
@@ -66,26 +68,81 @@ const fromSelectValue = (value: string): ModelRef | null => {
   return rest.length ? { providerId: providerId as ModelRef["providerId"], modelId: rest.join(":") } : null;
 };
 
+function modelChoices(library: ModelLibraryItem[], mode: LibraryMode) {
+  const label = modelChoiceLabels(library, mode);
+  return library.filter(item => item.modes.includes(mode)).map(item => ({
+    key: modelRefKey(item), label: label(item),
+    disabled: !isModelSelectable(item, mode),
+  }));
+}
+
+function ModelSettingSelect({ choices, value, label, empty, paired, disabled, onChange }: {
+  choices: ReturnType<typeof modelChoices>; value: ModelRef | null; label: string; empty: string; paired?: boolean;
+  disabled: boolean; onChange: (next: ModelRef | null) => void;
+}) {
+  const selected = toSelectValue(value);
+  const choice = choices.find(item => item.key === selected);
+  const missing = value && !choice ? tf("models.removedPrefix", { value: value.modelId }) : undefined;
+  return <Select disabled={disabled} onValueChange={id => onChange(fromSelectValue(id))} value={selected}>
+    <SelectTrigger aria-label={label} title={choice?.label ?? missing ?? empty}
+      className={paired ? "min-w-0 flex-1 basis-48" : "w-[15.5rem] max-w-full"}>
+      <SelectValue className="line-clamp-2 whitespace-normal wrap-anywhere" />
+    </SelectTrigger>
+    <SelectContent>
+      <SelectGroup>
+        <SelectItem value={UNSET}>{empty}</SelectItem>
+        {missing && <SelectItem value={selected} disabled>{missing}</SelectItem>}
+        {choices.map(item => <SelectItem key={item.key} value={item.key} disabled={item.disabled}>
+          <span className="whitespace-normal wrap-anywhere">{item.label}</span>
+        </SelectItem>)}
+      </SelectGroup>
+    </SelectContent>
+  </Select>;
+}
+
 /** The model library, the official catalogs, and the defaults and limits every call follows. */
-export function ModelSettings() {
+function LibraryCapabilities({ item }: { item: ModelLibraryItem }) {
+  const labels = item.modes.map(mode => isModelModeAvailable(item, mode)
+    ? modeNames()[mode] : tf("models.badge.inactiveMode", { mode: modeNames()[mode] }));
+  const chat = isModelModeAvailable(item, "chat");
+  const image = isModelModeAvailable(item, "image");
+  if (chat) labels.push(...chatCapabilityLabels(item));
+  if (image) labels.push(tf("models.badge.imageEndpoint", { status: item.endpointImageInput === null
+    ? t("models.badge.endpointUnverified") : t(item.endpointImageInput ? "models.badge.endpointCompatible" : "models.badge.endpointIncompatible") }));
+  return <>
+    <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+      {labels.join(" · ")}
+      {chat && item.providerSearch && <Status tone="warning">{t("models.badge.providerSearch")}</Status>}
+    </p>
+    {image && <ImageModelNotice model={item} />}
+  </>;
+}
+
+export function ModelSettings({ active = true }: { active?: boolean }) {
   useLocale();
   const toast = useToast();
+  const visible = useRef(active);
+  useLayoutEffect(() => { visible.current = active; }, [active]);
   const [form, setForm] = useState<{ base: ModelPreferences; draft: ModelPreferences } | null>(null);
   const settings = form?.draft;
   const setSettings = (draft: ModelPreferences) => setForm(current => current && { ...current, draft });
-  const [catalogMode, setCatalogMode] = useState<LibraryMode>("chat");
+  const desktop = useDesktopRuntime();
   // The catalog is browsed one provider at a time. Two entries with the same
   // model id are different models, so mixing them into one list would hide
   // which one the add button would add.
-  const [catalogProvider, setCatalogProvider] = useState<string | null>(null);
+  const [catalogProvider, setCatalogProvider, openProvider] = useSettingsProvider("models");
   const [catalogs, setCatalogs] = useState<Record<string, Partial<Record<LibraryMode, CatalogState>>>>({});
-  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<{ provider?: string; mode: LibraryMode; query: string }>({ mode: "chat", query: "" });
   const [availability, setAvailability] = useState<LibraryAvailability>({});
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
-  const [warnings, setWarnings] = useState<string[]>([]), [busy, setBusy] = useState(false), [error, setError] = useState("");
+  const { saving } = useSettingsContext();
+  const [warnings, setWarnings] = useState<string[]>([]), [running, setBusy] = useState(false), [error, setError] = useState("");
   // Models being added or removed. Only their own button or row waits: the rest of the page stays as
   // it is, so a library change does not dim and undim every control on it.
   const [pendingModels, setPendingModels] = useState<ReadonlySet<string>>(() => new Set());
+  // A service restart invalidates requests to this catalog. Our own pending
+  // library writes may still queue changes to other models.
+  const busy = running || (saving && !pendingModels.size);
   const pendingKeys = useRef(new Set<string>());
   const libraryWrites = useRef<Promise<void>>(Promise.resolve());
   const load = useCallback(async () => {
@@ -96,27 +153,49 @@ export function ModelSettings() {
     setProviders(preferences.providers ?? []);
     setWarnings(preferences.recentFailures.map(item => tf("models.notFoundOn", { modelId: item.modelId, date: formatDateTime(item.failedAt, { month: "short", day: "numeric" }) })));
   }, []);
-  const loadCatalog = useCallback(async (providerId: string, mode: LibraryMode, force = false) => {
-    const query2 = force ? "" : `?providerId=${encodeURIComponent(providerId)}&mode=${mode}`;
-    const response = await settingsRequest<{ catalogs: Record<string, Partial<Record<LibraryMode, CatalogState>>> }>(`/api/models/catalog${query2}`, force ? jsonRequest("POST", { providerId, mode }) : undefined);
+  const latestCatalog = useRef(new Map<string, symbol>());
+  const loadCatalog = useCallback(async (providerId: ProviderId, mode: LibraryMode, force = false) => {
+    const key = providerId + ":" + mode;
+    const token = Symbol();
+    latestCatalog.current.set(key, token);
+    const suffix = force ? "" : `?providerId=${encodeURIComponent(providerId)}&mode=${mode}`;
+    const response = await settingsRequest<{ catalogs: Record<string, Partial<Record<LibraryMode, CatalogState>>> }>(`/api/models/catalog${suffix}`, force ? jsonRequest("POST", { providerId, mode }) : undefined);
+    if (latestCatalog.current.get(key) !== token) return;
     const catalog = response.catalogs[providerId] ?? {};
+    if (!catalog[mode]) throw new Error(t("models.error.loadCatalog"));
     setCatalogs(current => ({ ...current, [providerId]: { ...current[providerId], ...catalog } }));
-    if (catalog[mode]?.libraryChanged) {
+    if (catalog[mode].libraryChanged || force || catalog[mode].source === "live" || catalog[mode].failure) {
       const refresh = libraryWrites.current.then(load);
       libraryWrites.current = refresh.catch(() => {});
       await refresh;
-      announceModelPreferencesChanged();
+      if (catalog[mode].libraryChanged) announceModelPreferencesChanged();
     }
+    return catalog[mode];
   }, [load]);
-  const activeProvider = catalogProvider ?? providers[0]?.providerId ?? null;
+  const selected = providers.find(provider => provider.providerId === catalogProvider)
+    ?? providers.find(provider => provider.configured) ?? providers[0];
+  const activeProvider = selected?.providerId;
+  const definition = isGatewayId(activeProvider) ? selected : modelProviders[activeProvider];
+  const canBrowse = selected && canBrowseCatalog(activeProvider, selected.configured);
+  const modes: readonly LibraryMode[] = definition?.modes ?? libraryModes;
+  const catalogMode = filter.provider === activeProvider && modes.includes(filter.mode) ? filter.mode : modes[0];
+  const query = filter.provider === activeProvider ? filter.query : "";
   const activeCatalog = activeProvider ? catalogs[activeProvider]?.[catalogMode] : undefined;
   useEffect(() => { void load().catch(cause => setError(cause instanceof Error ? cause.message : t("models.error.load"))); }, [load]);
   // The provider list arrives with the preferences, so the first provider is
   // only known after that load; until then there is nothing to fetch.
   useEffect(() => {
-    if (!activeProvider || activeCatalog) return;
-    void loadCatalog(activeProvider, catalogMode).catch(cause => setError(cause instanceof Error ? cause.message : t("models.error.loadCatalog")));
-  }, [activeProvider, activeCatalog, catalogMode, loadCatalog]);
+    if (!canBrowse || activeCatalog) return;
+    let current = true;
+    void loadCatalog(activeProvider, catalogMode).catch(cause => {
+      if (!current) return;
+      const error = cause instanceof Error ? cause.message : t("models.error.loadCatalog");
+      const failed: CatalogState = { providerId: activeProvider, mode: catalogMode, error,
+        source: "empty", stale: false, failure: null, skipped: 0, models: [], fetchedAt: null };
+      setCatalogs(previous => ({ ...previous, [activeProvider]: { ...previous[activeProvider], [catalogMode]: failed } }));
+    });
+    return () => { current = false; };
+  }, [activeProvider, canBrowse, activeCatalog, catalogMode, loadCatalog]);
   async function addFromCatalog(item: CatalogModel) {
     const key = modelRefKey(item);
     const result = await settingsRequest<{ data: ModelLibraryItem; alreadyAdded: boolean; defaulted: GenerationMode[] }>("/api/models/library", jsonRequest("POST", { action: "add", model: { providerId: item.providerId, modelId: item.modelId } }));
@@ -136,7 +215,7 @@ export function ModelSettings() {
   async function run(operation: () => Promise<void>) { setBusy(true); setError(""); try { await operation(); } catch (cause) { setError(cause instanceof Error ? cause.message : t("models.error.act")); } finally { setBusy(false); } }
   /** One model's library change: its own control waits, and a failure leaves the list as it was shown. */
   async function changeLibrary(key: string, operation: () => Promise<void>) {
-    if (pendingKeys.current.has(key)) return;
+    if (busy || pendingKeys.current.has(key)) return;
     pendingKeys.current.add(key);
     setPendingModels(new Set(pendingKeys.current));
     setError("");
@@ -144,7 +223,11 @@ export function ModelSettings() {
     // including the removal animation, so an older snapshot cannot undo a later add.
     const write = libraryWrites.current.then(operation);
     libraryWrites.current = write.catch(() => {});
-    try { await write; } catch (cause) { setError(cause instanceof Error ? cause.message : t("models.error.act")); }
+    try { await write; } catch (cause) {
+      const message = cause instanceof Error ? cause.message : t("models.error.act");
+      if (visible.current) setError(message);
+      else toast({ title: localizeMessage(message), tone: "error" });
+    }
     finally {
       pendingKeys.current.delete(key);
       setPendingModels(new Set(pendingKeys.current));
@@ -167,7 +250,7 @@ export function ModelSettings() {
     return [...new Set(refs.map(ref => modelRefKey(ref)))];
   }, [settings]);
   const filteredModels = useMemo(() => (activeCatalog?.models ?? []).filter(item => `${item.modelId} ${item.name} ${item.description}`.toLowerCase().includes(query.toLowerCase())), [activeCatalog, query]);
-  const added = useMemo(() => new Set(settings?.library.map(item => modelRefKey(item)) ?? []), [settings]);
+  const added = useMemo(() => new Set(settings?.library.filter(item => isModelModeAvailable(item, catalogMode)).map(item => modelRefKey(item)) ?? []), [settings, catalogMode]);
   async function save() {
     if (!form) return;
     const write = libraryWrites.current.then(async () => {
@@ -180,8 +263,15 @@ export function ModelSettings() {
     await write;
   }
   const dirty = !!form && preferenceChanges(form.base, form.draft).length > 0;
-  useSettingsDirty(dirty, busy && dirty);
-  const providerName = (providerId: string) => providers.find(provider => provider.providerId === providerId)?.displayName ?? providerId;
+  // Keep this queue and its draft alive when the user visits another panel.
+  // Restart and close must wait for all writes, including a queued removal.
+  useSettingsDirty(dirty, pendingModels.size > 0 || (running && dirty));
+  const choices = {
+    chat: modelChoices(settings?.library ?? [], "chat"),
+    image: modelChoices(settings?.library ?? [], "image"),
+    embedding: modelChoices(settings?.library ?? [], "embedding"),
+  };
+  const providersById = new Map(providers.map(provider => [provider.providerId, provider]));
   // Written out rather than interpolated: the locale table is typed by key, and
   // a computed string would quietly fall out of that check.
   const availabilityLabels: Record<ModelAvailability["state"], () => string> = {
@@ -191,7 +281,12 @@ export function ModelSettings() {
     catalogUnavailable: () => t("models.availability.catalogUnavailable"),
     notInCatalog: () => t("models.availability.notInCatalog"),
   };
-  const availabilityLabel = (state: ModelAvailability["state"] | undefined) => availabilityLabels[state ?? "ready"]();
+  function availabilityLabel(item: ModelLibraryItem) {
+    // An add response contains the library entry but no availability map.
+    const state = providersById.get(item.providerId)?.configured === false
+      ? "unconfigured" : availability[modelRefKey(item)]?.state;
+    return state && state !== "ready" ? <Status className="max-w-full whitespace-normal wrap-anywhere" tone="warning">{availabilityLabels[state]()}</Status> : null;
+  }
 
   const limitProblems = settings ? callLimitProblems(settings.callLimits) : new Set<CallLimitKey | "timeZone">();
   return <>
@@ -199,8 +294,16 @@ export function ModelSettings() {
     <Reveal className="-mt-7">{error ? <p role="alert" className="mt-7 rounded-lg bg-destructive/5 p-3 text-sm text-destructive shadow-hairline">{localizeMessage(error)}</p> : null}</Reveal>{warnings.map(warning => <p role="alert" key={warning} className="break-words rounded-lg bg-warning/5 p-3 text-sm text-warning shadow-hairline">{warning}</p>)}
     {settings && <>
       <section id="model-library" className="models-section page-section flex flex-col gap-4" aria-label={t("models.libraryLabel")}><div className="flex items-baseline gap-2"><h2 className="text-base font-semibold tracking-title">{t("models.libraryTitle")}</h2><span className="text-xs text-muted-foreground">{settings.library.length}</span></div>
-        {settings.library.length ? <ul className="item-list models-library-list" style={{ "--cols": "minmax(0, 1fr) 5.5rem 3.5rem", "--cols-narrow": "minmax(0, 1fr) 3.5rem" } as React.CSSProperties}>{settings.library.map(item => <li key={`${item.providerId}:${item.modelId}`} {...removalKey(`model:${modelRefKey(item)}`)} className="item-row data-row catalog-library-row min-w-0"><div className="flex min-w-0 flex-col gap-0.5"><h3 className="break-all text-sm font-medium tracking-label">{item.name}</h3><p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground"><span className="break-all font-mono">{item.modelId}</span><span>· {providerName(item.providerId)}</span></p><p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">{[...item.modes.map(mode => modeNames()[mode]), ...(item.supportsImageInput ? [t("models.badge.imageInput")] : []), ...(item.modes.includes("image") ? [tf("models.badge.imageEndpoint", { status: item.endpointImageInput === null ? t("models.badge.endpointUnverified") : item.endpointImageInput ? t("models.badge.endpointCompatible") : t("models.badge.endpointIncompatible") })] : []), ...(item.supportsTools ? [t("models.badge.tools")] : [])].join(" · ")}{item.providerSearch && <Status tone="warning">{t("models.badge.providerSearch")}</Status>}</p><ImageModelNotice model={item} /></div>{/* A model that can be used says nothing; only one that cannot says why. */}
-          {(availability[modelRefKey(item)]?.state ?? "ready") === "ready" ? <span className="col-optional col-end" /> : <Status className="col-optional col-end" tone="warning">{availabilityLabel(availability[modelRefKey(item)]?.state)}</Status>}
+        {settings.library.length ? <ul className="item-list models-library-list" style={{ "--cols": "minmax(0, 1fr) 3.5rem" } as React.CSSProperties}>{settings.library.map(item => <li key={modelRefKey(item)} {...removalKey(`model:${modelRefKey(item)}`)} className="item-row data-row catalog-library-row min-w-0">
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <h3 className="break-all text-sm font-medium tracking-label">{item.name}</h3>
+            <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+              {needsModelId(item) && <span className="break-all font-mono">{item.modelId} ·</span>}
+              <span className="wrap-anywhere">{providersById.get(item.providerId)?.displayName ?? item.providerId}</span>
+              {availabilityLabel(item)}
+            </p>
+            <LibraryCapabilities item={item} />
+          </div>
           <DropdownMenu modal={false}>
             <DropdownMenuTrigger asChild><Button size="icon-sm" variant="ghost" className="item-row-action col-end" disabled={busy || pendingModels.has(modelRefKey(item))} aria-busy={pendingModels.has(modelRefKey(item)) || undefined} aria-label={tf("ui.assistants.moreActionsFor", { v0: item.name })}><MoreHorizontal aria-hidden="true" /></Button></DropdownMenuTrigger>
             <DropdownMenuContent align="end">
@@ -208,32 +311,34 @@ export function ModelSettings() {
             </DropdownMenuContent>
           </DropdownMenu></li>)}</ul> : <p className="empty-state models-library-empty">{t("models.libraryEmpty")}</p>}
       </section>
-      <section id="model-catalog" className="models-section page-section flex flex-col gap-5" aria-label={t("models.catalogLabel")}><div className="flex flex-wrap items-center justify-between gap-3"><h2 className="text-base font-semibold tracking-title">{t("models.catalogTitle")}</h2><RefreshButton iconOnly disabled={busy} onClick={() => void run(async () => { if (activeProvider) await loadCatalog(activeProvider, catalogMode, true); toast(t("models.notice.catalogRefreshed")); })} label={t("models.refreshCatalog")} /></div>
-        <label className="flex flex-wrap items-center gap-3 text-sm text-muted-foreground">{t("ui.models.modelServices")}<SelectField aria-label={t("models.providerTabsLabel")} value={activeProvider ?? ""} onValueChange={value => { setQuery(""); setCatalogProvider(value); }}>
-            {providers.map(provider => <SelectOption key={provider.providerId} value={provider.providerId}>{provider.displayName}</SelectOption>)}
-          </SelectField>
-        </label>
-        <Tabs value={catalogMode} onValueChange={value => { setQuery(""); setCatalogMode(value as LibraryMode); }} className="flex flex-col gap-5">
-        <TabsList aria-label={t("models.modeTabsLabel")}>{libraryModes.map(mode => <TabsTrigger key={mode} value={mode}>{modeNames()[mode]}</TabsTrigger>)}</TabsList>
-        {libraryModes.map(mode => <TabsContent key={mode} value={mode} className="flex flex-col gap-4">{mode === catalogMode ? <>
-        {/* A provider with no key cannot return a catalog, and saying so beats
-            an empty list that looks like the provider offers nothing. */}
-        {activeProvider && !providers.find(provider => provider.providerId === activeProvider)?.configured && <p className="text-sm text-warning">{tf("models.providerKeyMissing", { provider: providerName(activeProvider) })}</p>}
-        <ToolbarSearch aria-label={t("models.searchLabel")} placeholder={t("models.searchPlaceholder")} value={query} onChange={event => setQuery(event.target.value)} />
-        {/* Without a key the line above already says why the catalog cannot be read; saying it again only grew the
-            section once the read came back, moving what is below. Cached rows still say they are cached. */}
-        {activeCatalog?.error && (activeCatalog.stale || providers.find(provider => provider.providerId === activeProvider)?.configured) && <p role="status" className="text-sm text-warning">{activeCatalog.stale ? t("models.notice.catalogStale") : t("models.notice.catalogUnavailable")} {activeCatalog.error}</p>}
-        {/* A partial parse is a note, not a failure: the rows that did validate
-            are listed below. */}
-        {/* A plain note, not a live region: `role="status"` here would collide
-            with the page's save confirmation, and nothing about a skipped row
-            is announced — it is already visible in the list below. */}
-        {/* Rows the parser had to skip leave the rest usable; that is said on demand, not as a headline. */}
-        <p className="flex items-center gap-1.5 text-xs text-muted-foreground">{`${activeCatalog?.models.length ?? 0} ${t("models.catalog.countUnit")}${activeCatalog?.fetchedAt ? ` ${t("models.divider")} ${t("models.catalog.updatedAt")} ${formatDateTime(activeCatalog.fetchedAt)}` : ""}${activeCatalog?.stale ? ` ${t("models.divider")} ${t("models.catalog.cachedData")}` : ""}`}
-          {!activeCatalog?.error && (activeCatalog?.skipped ?? 0) > 0 && <span role="img" className="inline-flex" aria-label={tf("models.notice.catalogSkipped", { count: activeCatalog!.skipped })} title={tf("models.notice.catalogSkipped", { count: activeCatalog!.skipped })}><Info aria-hidden="true" className="size-3.5" /></span>}</p>
-        <CatalogResults key={`${activeProvider}:${catalogMode}`} models={filteredModels} added={added} busy={busy} pending={pendingModels} loading={Boolean(activeProvider) && !activeCatalog} onAdd={item => void changeLibrary(modelRefKey(item), () => addFromCatalog(item))} />
-        </> : null}</TabsContent>)}
-        </Tabs>
+      <section id="model-catalog" className="models-section page-section flex flex-col gap-5" aria-label={t("models.catalogLabel")}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-base font-semibold tracking-title">{t("models.catalogTitle")}</h2>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <div className="w-60 max-w-full"><ProviderPicker providers={providers} value={activeProvider ?? ""} onValueChange={setCatalogProvider} label={t("models.providerTabsLabel")} disabled={busy} /></div>
+            <RefreshButton iconOnly disabled={busy || !canBrowse || !activeCatalog} onClick={() => void run(async () => {
+              const result = await loadCatalog(activeProvider, catalogMode, true);
+              if (result?.source === "live") toast(t("models.notice.catalogRefreshed"));
+            })} label={t("models.refreshCatalog")} />
+          </div>
+        </div>
+        {selected && <Tabs value={catalogMode} onValueChange={value => setFilter({ provider: activeProvider, mode: value as LibraryMode, query: "" })} className="flex flex-col gap-5">
+          <TabsList aria-label={t("models.modeTabsLabel")}>{modes.map(mode => <TabsTrigger key={mode} value={mode}>{modeNames()[mode]}</TabsTrigger>)}</TabsList>
+          {modes.map(mode => <TabsContent key={mode} value={mode} className="flex flex-col gap-4">{mode === catalogMode ? <>
+            {!selected.configured && <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-muted-foreground">
+              <p>{canBrowse ? tf("models.providerKeyMissing", { provider: selected.displayName })
+                : tf("models.catalogKeyMissing", { provider: selected.displayName, mode: modeNames()[mode] })}</p>
+              {desktop && <Button size="sm" variant="outline" onClick={() => openProvider("services", activeProvider)}>{t("ui.settings.apiKeys")}</Button>}
+            </div>}
+            {canBrowse && <>
+              <ToolbarSearch aria-label={t("models.searchLabel")} placeholder={t("models.searchPlaceholder")} value={query} onChange={event => setFilter({ provider: activeProvider, mode: catalogMode, query: event.target.value })} />
+              {activeCatalog?.error && <p role="status" className="text-sm text-warning">{activeCatalog.stale ? t("models.notice.catalogStale") : t("models.notice.catalogUnavailable")} {activeCatalog.error}</p>}
+              <p className="flex items-center gap-1.5 text-xs text-muted-foreground">{`${activeCatalog?.models.length ?? 0} ${t("models.catalog.countUnit")}${activeCatalog?.fetchedAt ? ` ${t("models.divider")} ${t("models.catalog.updatedAt")} ${formatDateTime(activeCatalog.fetchedAt)}` : ""}${activeCatalog?.stale ? ` ${t("models.divider")} ${t("models.catalog.cachedData")}` : ""}`}
+                {!activeCatalog?.error && (activeCatalog?.skipped ?? 0) > 0 && <span role="img" className="inline-flex" aria-label={tf("models.notice.catalogSkipped", { count: activeCatalog!.skipped })} title={tf("models.notice.catalogSkipped", { count: activeCatalog!.skipped })}><Info aria-hidden="true" className="size-3.5" /></span>}</p>
+              {(!activeCatalog?.error || activeCatalog.models.length > 0) && <CatalogResults key={`${activeProvider}:${catalogMode}`} models={filteredModels} added={added} busy={busy} pending={pendingModels} loading={Boolean(activeProvider) && !activeCatalog} onAdd={item => void changeLibrary(modelRefKey(item), () => addFromCatalog(item))} />}
+            </>}
+          </> : null}</TabsContent>)}
+        </Tabs>}
       </section>
       <section id="model-preferences" className="models-section page-section flex flex-col gap-5" aria-label={t("models.preferencesLabel")}>
         <div className="flex flex-col gap-2"><h2 className="text-base font-semibold tracking-title">{t("ui.models.defaultsCallSettings")}</h2><p className="text-sm text-muted-foreground">{t("ui.models.chooseDefaultAndFallbackModelsFor")}</p></div>
@@ -245,34 +350,22 @@ export function ModelSettings() {
               <SelectContent>{modelModes.map(mode => <SelectItem key={mode} value={mode}>{modeNames()[mode]}</SelectItem>)}</SelectContent>
             </Select>
           </div>
-          {modelModes.map(mode => { const models = settings.library.filter(item => item.modes.includes(mode)); return <div role="group" aria-label={modeNames()[mode]} key={mode} className="setting-row">
+          {modelModes.map(mode => <div role="group" aria-label={modeNames()[mode]} key={mode} className="setting-row">
             <span className="setting-row-label">{modeNames()[mode]}<span className="setting-row-hint">{t("models.defaultModelLabel")} / {t("models.fallbackModelLabel")}</span></span>
-            <div className="flex flex-wrap justify-end gap-2">{(["model", "fallback"] as const).map(field => <Select key={field} disabled={busy} onValueChange={value => changeMode(mode, field, fromSelectValue(value))} value={toSelectValue(settings[mode][field])}>
-              <SelectTrigger aria-label={`${modeNames()[mode]}${field === "model" ? t("models.defaultModelShort") : t("models.fallbackModelShort")}`} className="w-44"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value={UNSET}>{field === "fallback" ? t("models.disableFallback") : t("models.notSet")}</SelectItem>
-                {settings[mode][field] && !models.some(item => modelRefKey(item) === modelRefKey(settings[mode][field]!)) && <SelectItem value={modelRefKey(settings[mode][field]!)}>{tf("models.removedPrefix", { value: settings[mode][field]!.modelId })}</SelectItem>}
-                {models.map(model => <SelectItem key={modelRefKey(model)} value={modelRefKey(model)} disabled={mode === "image" && !!imageModelUnavailable(model.imageConstraints, model.endpointImageInput)}>{model.name}</SelectItem>)}
-              </SelectContent>
-            </Select>)}</div>
-          </div>; })}
+            <div className="flex w-full max-w-[31.5rem] flex-wrap gap-2">
+              {(["model", "fallback"] as const).map(field => <ModelSettingSelect key={field} paired choices={choices[mode]}
+                label={modeNames()[mode] + t(field === "model" ? "models.defaultModelShort" : "models.fallbackModelShort")}
+                empty={t(field === "fallback" ? "models.disableFallback" : "models.notSet")} value={settings[mode][field]}
+                disabled={busy} onChange={value => changeMode(mode, field, value)} />)}
+            </div>
+          </div>)}
           <div className="setting-row"><span className="setting-row-label">{t("models.auxiliaryModelLabel")}<span className="setting-row-hint">{t("models.auxiliaryModelHint")}</span></span>
-            <Select disabled={busy} onValueChange={value => setSettings({ ...settings, auxiliary: fromSelectValue(value) })} value={toSelectValue(settings.auxiliary ?? null)}>
-              <SelectTrigger aria-label={t("models.auxiliaryModelLabel")} className="w-44"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value={UNSET}>{t("models.auxiliaryFollowsChat")}</SelectItem>
-                {settings.library.filter(item => item.modes.includes("chat")).map(item => <SelectItem key={modelRefKey(item)} value={modelRefKey(item)}>{item.name}</SelectItem>)}
-              </SelectContent>
-            </Select>
+            <ModelSettingSelect label={t("models.auxiliaryModelLabel")} empty={t("models.auxiliaryFollowsChat")} choices={choices.chat}
+              disabled={busy} value={settings.auxiliary ?? null} onChange={auxiliary => setSettings({ ...settings, auxiliary })} />
           </div>
           <div className="setting-row"><span className="setting-row-label">{t("models.embeddingModelLabel")}<span className="setting-row-hint">{t("models.embeddingModelHint")}</span></span>
-            <Select disabled={busy} onValueChange={value => setSettings({ ...settings, embedding: fromSelectValue(value) })} value={toSelectValue(settings.embedding)}>
-              <SelectTrigger aria-label={t("models.embeddingModelLabel")} className="w-44"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value={UNSET}>{t("models.disableEmbedding")}</SelectItem>
-                {settings.library.filter(item => item.modes.includes("embedding")).map(item => <SelectItem key={modelRefKey(item)} value={modelRefKey(item)}>{item.name}</SelectItem>)}
-              </SelectContent>
-            </Select>
+            <ModelSettingSelect label={t("models.embeddingModelLabel")} empty={t("models.disableEmbedding")} choices={choices.embedding}
+              disabled={busy} value={settings.embedding} onChange={embedding => setSettings({ ...settings, embedding })} />
           </div>
           <div className="setting-row"><label className="flex min-w-0 flex-[1_1_12rem] items-center gap-3">
               <input checked={settings.thinking.enabled} disabled={busy} onChange={event => setSettings({ ...settings, thinking: { ...settings.thinking, enabled: event.target.checked } })} type="checkbox" />

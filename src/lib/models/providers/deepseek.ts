@@ -1,5 +1,6 @@
+import { modelProviders } from "../../../../electron/model-providers";
+import { fetchCatalogJson } from "./catalog-http";
 import { z } from "zod";
-import { BodyReadError, readLimitedJson } from "@/lib/models/catalog-read";
 import { catalogModalities, supportsCatalogOutput } from "@/lib/models/catalog-outputs";
 import { createDeepSeekChatModel, deepSeekBaseURL, type DeepSeekThinking } from "@/lib/models/providers/deepseek-chat";
 import { CatalogFetchError, type CatalogGenerator, type CatalogModel, type LanguageModelV3, type ModelProvider } from "@/lib/models/providers/types";
@@ -7,10 +8,8 @@ import type { LibraryMode } from "@/lib/models/preferences-schema";
 
 export { DEEPSEEK_BASE_URL } from "@/lib/models/providers/deepseek-chat";
 
-const catalogMaxBodyBytes = 2 * 1024 * 1024;
-
 function deepSeekKey() {
-  return process.env.DEEPSEEK_API_KEY?.trim() ?? "";
+  return process.env[modelProviders.deepseek.apiKeyEnv]?.trim() ?? "";
 }
 
 // DeepSeek model ids are plain slugs (`deepseek-v4-pro`). The set is discovered
@@ -104,7 +103,8 @@ function normalizeRow(value: unknown): CatalogModel | CatalogGenerator | null {
     supportsTools: DEEPSEEK_CAPABILITY_RULES.tools.supported,
     // Native Responses search is documented for this exact model. Other models
     // use the independent Search API through the application tool.
-    providerSearch: row.id === "deepseek-v4-pro",
+    supportsWebSearch: true,
+    providerSearch: false,
     contextLength: row.context_window ?? null,
     maxOutputTokens: row.max_output_tokens ?? null,
     // The endpoint carries no price. Cost stays unknown until the user enters
@@ -116,30 +116,8 @@ function normalizeRow(value: unknown): CatalogModel | CatalogGenerator | null {
 // The endpoint is a single list of chat models; there is no per-mode URL to
 // point a non-chat request at, and asking for one would be a made-up request.
 async function fetchDeepSeekCatalog(_mode: LibraryMode, signal: AbortSignal) {
-  let response: Response;
-  try {
-    response = await fetch(`${deepSeekBaseURL()}/models`, {
-      method: "GET", cache: "no-store", redirect: "error", signal,
-      headers: { Accept: "application/json", ...(deepSeekKey() ? { Authorization: `Bearer ${deepSeekKey()}` } : {}) },
-    });
-  } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") throw new CatalogFetchError("timeout");
-    throw new CatalogFetchError("network");
-  }
-  if (response.status === 401 || response.status === 403) { await response.body?.cancel(); throw new CatalogFetchError("unauthorized", String(response.status)); }
-  if (!response.ok) { await response.body?.cancel(); throw new CatalogFetchError("http", String(response.status)); }
-
-  let decoded: unknown;
-  try { decoded = await readLimitedJson(response, catalogMaxBodyBytes); }
-  catch (error) {
-    if (error instanceof BodyReadError) throw new CatalogFetchError(error.failure);
-    // The body failing to arrive is this machine's connection, not a catalog
-    // DeepSeek returned in a shape it did not intend. Reported separately from
-    // a malformed one, because only one of the two is worth retrying.
-    if (error instanceof Error && error.name === "AbortError") throw new CatalogFetchError("timeout");
-    throw new CatalogFetchError("network");
-  }
-
+  const key = deepSeekKey();
+  const decoded = await fetchCatalogJson(deepSeekBaseURL() + "/models", key ? { Authorization: "Bearer " + key } : {}, signal);
   const envelope = catalogEnvelope.safeParse(decoded);
   if (!envelope.success) throw new CatalogFetchError("invalidShape");
   const models: CatalogModel[] = [];
@@ -158,13 +136,14 @@ async function fetchDeepSeekCatalog(_mode: LibraryMode, signal: AbortSignal) {
   return { models: models.filter(model => !generators.has(model.modelId)), invalidRows, generators: [...generators.values()] };
 }
 
-export const deepseekProvider: ModelProvider = {
+export const deepseekProvider: ModelProvider & { id: "deepseek" } = {
   id: "deepseek",
-  displayName: "DeepSeek",
+  displayName: modelProviders.deepseek.displayName,
   isTrustedModelId: (value) => deepSeekModelId.safeParse(value).success,
   // Only chat. Declaring it is what makes the image and embedding
   // selectors stay empty instead of offering something that cannot be called.
-  offeredModes: ["chat"],
+  protocol: modelProviders.deepseek.protocol,
+  offeredModes: modelProviders.deepseek.modes,
   isConfigured: () => Boolean(deepSeekKey()),
   // The workspace preference is expressed in this provider's own vocabulary:
   // a toggle, an effort, and the rule that a disabled toggle and an effort are

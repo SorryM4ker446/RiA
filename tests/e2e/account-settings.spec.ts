@@ -333,7 +333,7 @@ test("adding and removing models changes only the model's own row and button: th
     const library = document.querySelector("#model-library")!;
     new MutationObserver(() => { if (!library.querySelector("li") && !library.querySelector(".models-library-empty")) seen.emptied = true; }).observe(library, { childList: true, subtree: true });
     new MutationObserver(records => { for (const record of records) if ((record.target as HTMLElement).hasAttribute("disabled")) seen.dimmed++; })
-      .observe(document.body, { subtree: true, attributes: true, attributeFilter: ["disabled"] });
+      .observe(library.parentElement!, { subtree: true, attributes: true, attributeFilter: ["disabled"] });
     (window as unknown as { __seen: typeof seen }).__seen = seen;
   });
   const seen = () => page.evaluate(() => (window as unknown as { __seen: { emptied: boolean; dimmed: number } }).__seen);
@@ -344,6 +344,8 @@ test("adding and removing models changes only the model's own row and button: th
   await expect(catalogRow("anthropic/claude-opus-4.6").getByRole("button", { name: "添加", exact: true })).toBeDisabled();
   await expect(catalogRow("google/gemini-3-flash-preview").getByRole("button", { name: "添加", exact: true })).toBeEnabled();
   await expect(page.getByLabel("新会话默认模式", { exact: true })).toBeEnabled();
+  const close = settingsDialog(page).getByRole("button", { name: "关闭设置", exact: true });
+  await expect(close).toBeDisabled();
   await expect(library.getByText("“我的模型”为空", { exact: false })).toBeVisible();
   // The click can scroll its own target into view. Measure from the position the response must preserve.
   const addingScrollTop = await scrollCatalog();
@@ -351,7 +353,8 @@ test("adding and removing models changes only the model's own row and button: th
   await expect(catalogRow("anthropic/claude-opus-4.6").getByRole("button", { name: "已添加", exact: true })).toBeVisible();
   await expect(library.locator("li")).toHaveCount(1);
   await expect(count).toHaveText("1");
-  expect((await seen()).dimmed, "only the button that was pressed was disabled").toBe(1);
+  await expect(close).toBeEnabled();
+  expect((await seen()).dimmed, "only the pressed button in the model panel was disabled").toBe(1);
   expect(await scroller.evaluate(node => node.scrollTop)).toBe(addingScrollTop);
 
   // A second one, then a failing one: the list stays as it was shown, and the button can be pressed again.

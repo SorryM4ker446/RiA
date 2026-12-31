@@ -82,6 +82,8 @@ test("the folded sidebar slides over the page and back, and its button keeps key
 });
 
 test("reduced motion keeps navigation and model tabs usable without animations", async ({ page }) => {
+  const catalogs: string[] = [];
+  page.on("request", request => { if (new URL(request.url()).pathname === "/api/models/catalog") catalogs.push(request.url()); });
   await page.setViewportSize({ width: 390, height: 780 });
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto("/");
@@ -97,6 +99,8 @@ test("reduced motion keeps navigation and model tabs usable without animations",
   await expect(page.getByRole("tab", { name: "嵌入", exact: true })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByRole("tabpanel", { name: "嵌入", exact: true })).toHaveCount(1);
   await expect(page.getByRole("tabpanel", { name: "嵌入", exact: true })).toHaveCSS("animation-name", "none");
+  await expect(page.getByRole("tabpanel", { name: "嵌入", exact: true })).toContainText("请先配置 OpenRouter 的 API 密钥，再查看嵌入模型。");
+  expect(catalogs).toEqual([]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 

@@ -1,3 +1,4 @@
+import type { GatewayProtocol } from "../../../../electron/model-providers";
 import type { EmbeddingModel, ImageModel, LanguageModel } from "ai";
 import type { SharedV3ProviderOptions } from "@ai-sdk/provider";
 import type { ImageConstraints, LibraryMode, ProviderId, ReasoningCapability } from "@/lib/models/preferences-schema";
@@ -9,6 +10,12 @@ import type { CatalogPriceInfo } from "@/lib/models/catalog-prices";
 export type LanguageModelV3 = Extract<LanguageModel, { specificationVersion: "v3" }>;
 export type ImageModelV3 = Extract<ImageModel, { specificationVersion: "v3" }>;
 export type EmbeddingModelV3 = Extract<EmbeddingModel, { specificationVersion: "v3" }>;
+
+export class EmbeddingResponseError extends Error {
+  constructor(readonly measurement: Pick<Awaited<ReturnType<EmbeddingModelV3["doEmbed"]>>, "usage" | "providerMetadata">) {
+    super("Invalid embedding batch");
+  }
+}
 
 type ImageMeasurement = Pick<Awaited<ReturnType<ImageModelV3["doGenerate"]>>, "usage" | "providerMetadata">;
 
@@ -44,11 +51,15 @@ export type CatalogModel = {
    * and claiming otherwise would surface the gap as a failed request.
    */
   supportsImageInput: boolean;
+  supportsToolImageInput?: boolean;
+  supportsWebSearch?: boolean;
   /** What the provider's own catalog claims, kept for comparison. */
   providerSupportsImageInput?: boolean;
   endpointImageInput: boolean | null;
   imageConstraints?: ImageConstraints;
   supportsTools: boolean;
+  /** A partial catalog can omit the parameter list. It cannot revoke a saved capability. */
+  toolsUnspecified?: boolean;
   /** For a chat row: what the model outputs, as the catalog said. Rows cached before this was kept have none. */
   outputs?: string[];
   /** The provider runs its own web search for this model, at extra cost. */
@@ -86,37 +97,24 @@ export class CatalogFetchError extends Error {
 }
 
 /**
- * The one seam a provider has to satisfy.
- *
- * Everything above this file identifies a model by `{ providerId, modelId }` and
- * never reads a provider's own conventions: the library, the defaults, the
- * leases and the usage log all key on that pair. Everything below it is a
- * single provider's protocol. Adding a provider means writing one adapter and
- * adding its id to `providerIds`; no call path changes.
- *
- * Authorization is deliberately not part of this interface. The lease that
- * checks library membership is applied in `ai/client.ts` around whichever
- * provider model comes back, so a new adapter cannot forget it.
- *
- * Not a plugin platform: providers are registered from static code at import
- * time, and an unregistered id cannot be stored in the library at all.
+ * Adapter for catalog discovery and model construction. The client wraps
+ * each attempt with library membership and accounting checks. Replay,
+ * billing and provider-hosted search have separate protocol contracts.
  */
 export type ModelProvider = {
+  protocol: GatewayProtocol;
+  revision?: string;
+  manualModels?: (mode: LibraryMode) => CatalogModel[];
   id: ProviderId;
   displayName: string;
   /** Shape a catalog row id must have before it can be trusted for this provider. */
-  // No call path reads this at runtime: each adapter applies its own id schema
-  // where it reads its catalog, so the member is the one place the per-provider
-  // id shape is stated and asserted. Taking it off the interface would mean
-  // deleting the schemas and the provider tests that hold them to the rows the
-  // provider actually returns.
   isTrustedModelId: (value: unknown) => boolean;
   /**
    * The library modes this provider can serve at all. A provider with no image
    * endpoint declares that here, so the page and the selectors never offer a
    * mode that would fail at call time.
    */
-  offeredModes: LibraryMode[];
+  offeredModes: readonly LibraryMode[];
   /** Whether this instance holds the credentials the provider needs. */
   isConfigured: () => boolean;
   /**

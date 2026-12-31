@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { t } from "@/lib/locale";
+import { isGatewayId, providerIds, type ProviderId } from "../../../electron/model-providers";
+export { providerIds, type ProviderId } from "../../../electron/model-providers";
 
 export const modelModes = ["chat", "image"] as const;
 export const libraryModes = [...modelModes, "embedding"] as const;
@@ -13,19 +15,11 @@ export function activeModelMode(mode: typeof previousModelModes[number]): Genera
   return mode === "video" ? "chat" : mode;
 }
 
-/**
- * The ids a stored model reference may name. A provider id is added here in the
- * same change that registers its adapter, and `providers.test` fails the build
- * if the two ever disagree — otherwise a library row could name a provider the
- * application has no protocol for.
- */
-export const providerIds = ["openrouter", "deepseek"] as const;
-export type ProviderId = typeof providerIds[number];
-export const providerIdSchema = z.enum(providerIds);
+export const providerIdSchema = z.string().refine((value): value is ProviderId => isGatewayId(value) || providerIds.some(id => id === value));
 
 // An existing bare id can use all 200 characters before migration adds the provider.
 export const preferenceModelKey = z.string().min(1).refine(key => key.length <= 200
-  || providerIds.some(provider => key.startsWith(provider + ":") && key.length <= provider.length + 1 + 200));
+  || (isProviderQualifiedRateKey(key) && key.length <= key.indexOf(":") + 1 + 200));
 export const modelIdSchema = z.string().min(1).max(200);
 const PRICE_MAX = 1_000_000;
 const price = z.number().min(0).max(PRICE_MAX).nullable();
@@ -66,7 +60,11 @@ const modePreference = z.strictObject({ model: modelRefSchema.nullable(), fallba
 
 export const reasoningEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 /** What a model's catalog says about reasoning: whether it can be turned off, and the efforts it offers. */
-export const reasoningCapabilitySchema = z.strictObject({ mandatory: z.boolean(), efforts: z.array(z.enum(reasoningEfforts)).max(reasoningEfforts.length).optional() });
+export const reasoningCapabilitySchema = z.strictObject({
+  mandatory: z.boolean(),
+  adaptive: z.boolean().optional(),
+  efforts: z.array(z.enum(reasoningEfforts)).max(reasoningEfforts.length).optional(),
+});
 export type ReasoningCapability = z.infer<typeof reasoningCapabilitySchema>;
 
 // Older libraries have no declaration. An endpoint still has to confirm
@@ -84,7 +82,18 @@ export const modelLibraryItemSchema = z.strictObject({
   name: z.string().min(1).max(240),
   description: z.string().max(2000),
   modes: z.array(z.enum(libraryModes)).min(1).max(libraryModes.length),
+  /** Derived from the current desktop configuration. Never persisted as a capability. */
+  unavailableModes: z.array(z.enum(libraryModes)).max(libraryModes.length).optional(),
+  /** Selection identity exists before the first response establishes a width. */
+  embeddingSpace: z.strictObject({
+    dimensions: z.number().int().positive().max(16_384).optional(),
+    revision: z.uuid(),
+    review: z.literal(true).optional(),
+  }).refine(space => !space.review || space.dimensions !== undefined).optional(),
   supportsImageInput: z.boolean(),
+  supportsToolImageInput: z.boolean().optional(),
+  /** Optional search invoked by RiA, separate from a model that searches on its own. */
+  supportsWebSearch: z.boolean().optional(),
   endpointImageInput: z.boolean().nullable().default(null),
   imageConstraints: imageConstraintsSchema.optional(),
   supportsTools: z.boolean(),
@@ -104,6 +113,11 @@ export const modelLibraryItemSchema = z.strictObject({
   lastSeenAt: z.iso.datetime(),
 });
 export type ModelLibraryItem = z.infer<typeof modelLibraryItemSchema>;
+
+/** Older built-in adapters can carry images in both user and tool messages. */
+export function acceptsToolImages(model?: Pick<ModelLibraryItem, "supportsImageInput" | "supportsToolImageInput"> | null) {
+  return model?.supportsToolImageInput ?? model?.supportsImageInput === true;
+}
 
 /** This computer's time zone, or UTC when the runtime cannot tell. */
 export function systemTimeZone(): string {
@@ -290,7 +304,7 @@ const ref = (modelId: string | null | undefined): ModelRef | null =>
  */
 function isProviderQualifiedRateKey(key: string) {
   const separator = key.indexOf(":");
-  return separator > 0 && (providerIds as readonly string[]).includes(key.slice(0, separator));
+  return separator > 0 && providerIdSchema.safeParse(key.slice(0, separator)).success;
 }
 
 const qualifyRateKey = (key: string) => (isProviderQualifiedRateKey(key) ? key : `openrouter:${key}`);
@@ -384,7 +398,12 @@ export function upgradeStoredModelPreferences(
   });
 }
 
+/** Historical uses remain in the library even after the connection withdraws an endpoint. */
+export function isModelModeAvailable(item: ModelLibraryItem, mode: LibraryMode) {
+  return item.modes.includes(mode) && !item.unavailableModes?.includes(mode);
+}
+
 export function libraryModel(preferences: ModelPreferences, mode: LibraryMode, reference: ModelRef | null | undefined) {
   if (!reference) return undefined;
-  return preferences.library.find(item => item.providerId === reference.providerId && item.modelId === reference.modelId && item.modes.includes(mode));
+  return preferences.library.find(item => item.providerId === reference.providerId && item.modelId === reference.modelId && isModelModeAvailable(item, mode));
 }

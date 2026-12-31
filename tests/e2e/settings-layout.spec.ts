@@ -4,6 +4,7 @@ import { startStandaloneServer } from "../helpers/standalone-server";
 import { openWorkspace } from "../helpers/workspace-entry";
 import { browserApi, browserData } from "../helpers/browser-api";
 import { configureOfflineModels } from "../helpers/model-fixture";
+import type { GatewayView } from "../../electron/model-providers";
 
 const test = base.extend<{ app: Awaited<ReturnType<typeof startStandaloneServer>> }>({
   app: async ({}, runTest) => {
@@ -12,9 +13,9 @@ const test = base.extend<{ app: Awaited<ReturnType<typeof startStandaloneServer>
   },
 });
 
-async function desktopBridge(page: Page) {
-  await page.addInitScript(() => {
-    const settings = { hasOpenrouterApiKey: true, hasDeepseekApiKey: false, encryptionAvailable: true, outboundProxyUrl: "", openrouterSiteName: "RiA", openrouterHttpReferer: "", closeBehaviour: "quit", globalHotkey: "Control+Shift+Space", windowBounds: null };
+async function desktopBridge(page: Page, gateways: GatewayView[] = []) {
+  await page.addInitScript(gateways => {
+    const settings = { gateways, hasOpenrouterApiKey: !gateways.length, hasDeepseekApiKey: false, encryptionAvailable: true, outboundProxyUrl: "", openrouterSiteName: "RiA", openrouterHttpReferer: "", closeBehaviour: "quit", globalHotkey: "Control+Shift+Space", windowBounds: null };
     Object.defineProperty(window, "riaDesktop", { value: {
       getSettings: async () => settings,
       getRuntimeInfo: async () => ({ appVersion: "0.1.2", packaged: false, dataDirectory: "fixture/data", mediaDirectory: "fixture/media", logFile: "fixture/log" }),
@@ -23,7 +24,7 @@ async function desktopBridge(page: Page) {
         return { settings, restarting: true };
       },
     } });
-  });
+  }, gateways);
 }
 
 test("default model readiness follows saved workspace preferences and leads to the models section", async ({ page, app }) => {
@@ -50,6 +51,616 @@ test("default model readiness follows saved workspace preferences and leads to t
   await page.reload();
   await expect(steps.nth(2)).toHaveAttribute("data-complete", "true");
   expect(await page.evaluate(() => sessionStorage.getItem("desktop-settings-input"))).toBeNull();
+});
+
+test("provider search supports keyboard selection and preserves drafts across the catalog and key settings", async ({ page, app }) => {
+  await desktopBridge(page);
+  await openWorkspace(page, app.origin);
+  await page.goto(`${app.origin}/chat?settings=services`);
+  const picker = page.getByRole("button", { name: "服务商", exact: true });
+  const search = page.getByRole("combobox", { name: "搜索服务商" });
+  await expect(picker).toContainText("OpenRouter");
+  await picker.press("ArrowDown");
+  await expect(search).toBeFocused();
+  await search.fill("none-here");
+  await expect(page.getByText("没有匹配的服务商")).toBeVisible();
+  await expect(page.getByRole("option")).toHaveCount(0);
+  await search.press("Enter");
+  await expect(search).toBeFocused();
+  await search.fill("OPEN");
+  await expect(page.getByRole("option", { selected: true })).toContainText("OpenRouter");
+  const current = await search.getAttribute("aria-activedescendant");
+  await search.press("ArrowDown");
+  await expect(search).not.toHaveAttribute("aria-activedescendant", current!);
+  await search.fill("openai");
+  await expect(page.getByRole("option", { name: /OpenAI/ })).toBeVisible();
+  await search.press("Enter");
+  const key = page.getByLabel("OpenAI API Key", { exact: true });
+  await expect(key).toBeEnabled();
+  await expect(page.locator("#service-keys input[type=password]")).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "查看模型", exact: true })).toHaveCount(0);
+  await key.fill("offline-openai-draft");
+  await picker.click();
+  await expect(search).toHaveValue("");
+  await search.press("Escape");
+  await expect(picker).toBeFocused();
+  await picker.click();
+  await page.getByRole("option", { name: /OpenRouter/ }).click();
+  await page.getByLabel("OpenRouter API Key", { exact: true }).fill("offline-router-draft");
+  // A long list must stay inside its own scroll area. Keep real catalog
+  // responses and add only unconfigured display rows to the provider list.
+  await page.route("**/api/models", async route => {
+    const response = await route.fetch();
+    const body = await response.json();
+    const extras = Array.from({ length: 60 }, (_, index) => ({
+      providerId: "offline-" + index, displayName: "Fixture " + index + " " + "x".repeat(80), configured: false,
+    }));
+    await route.fulfill({ response, json: { ...body, providers: [...extras, ...body.providers] } });
+  });
+  await page.getByRole("button", { name: "查看模型", exact: true }).click();
+  await expect(page.getByRole("tab", { name: "模型", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(picker).toContainText("OpenRouter");
+  await picker.click();
+  const list = page.getByRole("listbox", { name: "服务商", exact: true });
+  await expect(list.getByRole("option", { name: /OpenRouter/ })).toBeInViewport();
+  await expect(list.getByRole("option", { name: /Fixture/ })).toHaveCount(60);
+  expect(await list.evaluate(node => node.scrollHeight > node.clientHeight && node.scrollWidth <= node.clientWidth)).toBe(true);
+  await search.press("ArrowUp");
+  await expect.poll(() => list.evaluate(node => node.scrollTop)).toBeGreaterThan(0);
+  const active = await search.getAttribute("aria-activedescendant");
+  await expect(list.locator(`[id="${active}"]`)).toBeInViewport();
+  await search.fill("openai");
+  await page.getByRole("option", { name: /OpenAI/ }).click();
+  await page.getByRole("button", { name: "API 密钥", exact: true }).click();
+  await expect(key).toHaveValue("offline-openai-draft");
+  await page.getByRole("button", { name: "OpenRouter · 待保存" }).click();
+  await expect(page.getByLabel("OpenRouter API Key", { exact: true })).toHaveValue("offline-router-draft");
+  expect(await page.evaluate(() => sessionStorage.getItem("desktop-settings-input"))).toBeNull();
+});
+
+const savedGateway: GatewayView = {
+  id: "gateway-90000000-0000-4000-a000-000000000001", revision: "current-revision", name: "Team",
+  baseURL: "https://team.example/v1", protocol: "responses", hasKey: true, modelId: "same-model",
+  modelChecks: [{ modelId: "same-model", checks: { basic: true, stream: true, tools: true, result: true, image: null } }],
+};
+
+test("custom connection drafts separate directory access from explicit model checks and save alongside provider edits", async ({ page, app }) => {
+  await desktopBridge(page);
+  await openWorkspace(page, app.origin);
+  const checks = { basic: true, stream: true, tools: false, result: null, image: true };
+  const calls: string[] = [];
+  await page.route("**/api/models/gateway", route => {
+    const request = route.request();
+    expect(request.method()).toBe("POST");
+    expect(new URL(request.url()).search).toBe("");
+    const { action, draft } = request.postDataJSON();
+    calls.push(action);
+    expect(draft).not.toHaveProperty("modelChecks");
+    expect(draft).toMatchObject({ name: "Team", baseURL: "https://team.example/v1", protocol: "responses" });
+    if (draft.apiKey === "offline-initial") return route.fulfill({ status: 401, json: { error: { message: "catalog-denied" } } });
+    expect(draft.apiKey).toBe("offline-corrected");
+    if (action === "catalog") return route.fulfill({ json: { models: ["choose-one", "same-model"] } });
+    expect(draft.modelId).toBe("same-model");
+    return route.fulfill({ json: { checks } });
+  });
+  await page.goto(app.origin + "/chat?settings=services");
+  const picker = page.getByRole("button", { name: "服务商", exact: true });
+  await page.getByLabel("OpenRouter API Key", { exact: true }).fill("offline-router");
+  await picker.click();
+  await page.getByRole("button", { name: "添加连接" }).click();
+  const name = page.getByLabel("连接名称", { exact: true });
+  const url = page.getByLabel("Base URL", { exact: true });
+  const key = page.getByLabel("API Key", { exact: true });
+  const model = page.getByLabel("模型 ID", { exact: true });
+  const fetchModels = page.getByRole("button", { name: "获取模型", exact: true });
+  const testModel = page.getByRole("button", { name: "测试模型能力", exact: true });
+  const save = page.getByRole("button", { name: "保存并重启本地服务", exact: true });
+  await name.fill("OpenAI");
+  await expect(name).toHaveAttribute("aria-invalid", "true");
+  await name.fill("Team");
+  await url.fill("https://team.example/v1/responses");
+  await expect(url).toHaveAttribute("aria-invalid", "true");
+  await expect(save).toBeDisabled();
+  await url.fill("https://team.example/v1/");
+  await expect(page.getByText("https://team.example/v1/responses", { exact: true })).toBeVisible();
+  await key.fill("offline-initial");
+  await expect(testModel).toBeDisabled();
+  await fetchModels.click();
+  await expect(page.getByText("catalog-denied")).toBeVisible();
+  await model.fill("manual-fallback");
+  await expect(testModel).toBeEnabled();
+  await expect(save).toBeEnabled();
+  await key.fill("offline-corrected");
+  await expect(page.getByText("catalog-denied")).toHaveCount(0);
+  await fetchModels.click();
+  await page.getByRole("combobox", { name: "从目录选择模型" }).click();
+  await page.getByRole("option", { name: "same-model", exact: true }).click();
+  await expect(model).toHaveValue("same-model");
+  const status = page.getByRole("status").filter({ hasText: "结果回传" });
+  await expect(status).toContainText(/模型目录\s*通过/);
+  await expect(status).toContainText(/基础对话\s*未验证/);
+  await testModel.click();
+  const dialog = page.getByRole("alertdialog", { name: "测试模型能力？" });
+  await expect(dialog).toContainText("可能产生费用");
+  await expect(dialog).toContainText("team.example");
+  await dialog.getByRole("button", { name: "取消", exact: true }).click();
+  expect(calls).toEqual(["catalog", "catalog"]);
+  await testModel.click();
+  await dialog.getByRole("button", { name: "开始测试" }).click();
+  await expect(status).toContainText(/基础对话\s*通过/);
+  await expect(status).toContainText(/工具调用\s*未通过/);
+  await expect(status).toContainText(/结果回传\s*未验证/);
+  await page.getByText("图像与嵌入模型（可选）", { exact: true }).click();
+  await page.getByLabel("图像模型 ID", { exact: true }).fill("image-model");
+  await page.getByLabel("嵌入模型 ID", { exact: true }).fill("embedding-model");
+  await picker.click();
+  await page.getByRole("option", { name: /OpenRouter/ }).click();
+  await expect(page.getByLabel("OpenRouter API Key", { exact: true })).toHaveValue("offline-router");
+  await page.getByRole("button", { name: /Team.*待保存/ }).click();
+  await expect(key).toHaveValue("offline-corrected");
+  await expect(status).toContainText(/工具调用\s*未通过/);
+  await page.getByRole("button", { name: "放弃更改", exact: true }).click();
+  await page.getByRole("alertdialog", { name: "放弃连接更改？" }).getByRole("button", { name: "取消" }).click();
+  await expect(model).toHaveValue("same-model");
+  await save.click();
+  await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem("desktop-settings-input") ?? "null"))).toMatchObject({
+    openrouterApiKey: "offline-router",
+    gatewayChange: { action: "save", draft: {
+      name: "Team", baseURL: "https://team.example/v1", protocol: "responses", apiKey: "offline-corrected",
+      modelId: "same-model", imageModelId: "image-model", embeddingModelId: "embedding-model", modelChecks: [{ modelId: "same-model", checks }],
+    } },
+  });
+  expect(calls).toEqual(["catalog", "catalog", "test"]);
+});
+
+test("typing a test model and pressing Enter never saves pending keys or restarts the service", async ({ page, app }) => {
+  await desktopBridge(page);
+  await openWorkspace(page, app.origin);
+  await page.goto(app.origin + "/chat?settings=services");
+  await page.getByRole("button", { name: "服务商", exact: true }).click();
+  await page.getByRole("option", { name: /OpenAI/ }).click();
+  await page.getByLabel("OpenAI API Key", { exact: true }).fill("offline-openai");
+  await page.getByText("分项测试", { exact: true }).click();
+  await page.evaluate(() => document.addEventListener("submit", () => sessionStorage.setItem("implicit-submit", "1"), true));
+  for (const name of ["模型 ID", "图像模型 ID", "嵌入模型 ID"]) {
+    const field = page.getByLabel(name, { exact: true });
+    await field.fill("test-id");
+    await field.press("Enter");
+    await expect(field).toHaveValue("test-id");
+  }
+  expect(await page.evaluate(() => sessionStorage.getItem("implicit-submit"))).toBeNull();
+  expect(await page.evaluate(() => sessionStorage.getItem("desktop-settings-input"))).toBeNull();
+  await page.getByRole("button", { name: "保存并重启本地服务", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem("desktop-settings-input") ?? "{}").openaiApiKey))
+    .toBe("offline-openai");
+});
+
+test("official catalog choices stay scoped to each test and never start a paid probe on selection", async ({ page, app }) => {
+  await desktopBridge(page);
+  await openWorkspace(page, app.origin);
+  const calls: string[] = [];
+  await page.route("**/api/models/gateway", route => {
+    calls.push(route.request().postDataJSON().action);
+    return route.fulfill({ json: {
+      models: ["gpt-6-luna", "gpt-5.4"], imageModels: ["gpt-image-1"], embeddingModels: ["text-embedding-3-large"],
+    } });
+  });
+  await page.goto(app.origin + "/chat?settings=services");
+  await page.getByRole("button", { name: "服务商", exact: true }).click();
+  await page.getByRole("option", { name: /OpenAI/ }).click();
+  const key = page.getByLabel("OpenAI API Key", { exact: true });
+  await key.fill("offline-openai");
+  await page.getByText("分项测试", { exact: true }).click();
+  await page.getByRole("button", { name: "获取模型", exact: true }).click();
+  await expect(page.getByText("匹配到 4 个模型")).toBeVisible();
+  const fields = [
+    ["模型 ID", "gpt-6-luna", "gpt-image-1"],
+    ["图像模型 ID", "gpt-image-1", "text-embedding-3-large"],
+    ["嵌入模型 ID", "text-embedding-3-large", "gpt-6-luna"],
+  ];
+  for (const [label, id, other] of fields) {
+    await page.getByRole("combobox", { name: label + " · 从目录选择模型", exact: true }).click();
+    await expect(page.getByRole("option", { name: other, exact: true })).toHaveCount(0);
+    await page.getByRole("option", { name: id, exact: true }).click();
+  }
+  for (const [label, id] of fields) await expect(page.getByLabel(label, { exact: true })).toHaveValue(id);
+  await key.fill("offline-replacement");
+  await expect(page.getByRole("combobox", { name: /从目录选择模型/ })).toHaveCount(0);
+  expect(calls).toEqual(["catalog"]);
+});
+
+test("stopping a repeated direct test never presents its previous success as a new result", async ({ page, app }) => {
+  await desktopBridge(page);
+  await openWorkspace(page, app.origin);
+  const attempts = new Map<string, number>();
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/models/gateway", async route => {
+    const action = route.request().postDataJSON().action;
+    const count = (attempts.get(action) ?? 0) + 1;
+    attempts.set(action, count);
+    if (count > 1) await delayed;
+    return route.fulfill({ json: action === "catalog" ? { models: ["gpt-5.4"] } : {
+      checks: { basic: true, stream: true, tools: true, result: true, image: true, toolImage: true },
+    } });
+  });
+  await page.goto(app.origin + "/chat?settings=services");
+  await page.getByRole("button", { name: "服务商", exact: true }).click();
+  await page.getByRole("option", { name: /OpenAI/ }).click();
+  await page.getByLabel("OpenAI API Key", { exact: true }).fill("offline-openai");
+  await page.getByText("分项测试", { exact: true }).click();
+  await page.getByLabel("模型 ID", { exact: true }).fill("gpt-5.4");
+  try {
+    for (const name of ["获取模型", "测试模型能力"]) {
+      const button = page.getByRole("button", { name, exact: true });
+      const check = async () => {
+        const sent = page.waitForRequest("**/api/models/gateway");
+        await button.click();
+        if (name === "测试模型能力") await page.getByRole("button", { name: "开始测试" }).click();
+        await sent;
+      };
+      await check();
+      await expect(button.locator("..")).toContainText(name === "获取模型" ? "匹配到 1 个模型" : "通过");
+      await check();
+      await page.getByRole("button", { name: "停止检查", exact: true }).click();
+      await expect(button.locator("..")).toContainText("检查未完成");
+    }
+  } finally { release(); }
+  await expect(page.getByText("检查未完成", { exact: true })).toHaveCount(2);
+});
+
+test("unsubmitted checks for the saved account survive a temporary key or protocol change without crossing accounts", async ({ page, app }) => {
+  await desktopBridge(page, [{ ...savedGateway, imageModelId: "image-1", imageEditing: true }]);
+  await openWorkspace(page, app.origin);
+  await page.goto(app.origin + "/chat?settings=services");
+  const key = page.getByLabel("API Key", { exact: true });
+  const checks = page.getByRole("status").filter({ hasText: "结果回传" });
+  const protocol = page.getByRole("combobox", { name: "协议" });
+  await key.fill("other-account");
+  await expect(checks).toContainText(/工具调用\s*未验证/);
+  await key.clear();
+  await expect(checks).toContainText(/工具调用\s*通过/);
+  await page.getByRole("button", { name: "清除本模型验证记录", exact: true }).click();
+  await key.fill("other-account");
+  await key.clear();
+  await expect(checks).toContainText(/工具调用\s*未验证/);
+  await protocol.click();
+  await page.getByRole("option", { name: /Chat Completions/ }).click();
+  await protocol.click();
+  await page.getByRole("option", { name: /Responses/ }).click();
+  await expect(checks).toContainText(/工具调用\s*未验证/);
+  await page.getByRole("button", { name: "保存并重启本地服务", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem("desktop-settings-input") ?? "{}").gatewayChange?.draft))
+    .toEqual({ id: savedGateway.id, revision: savedGateway.revision, protocol: savedGateway.protocol, name: savedGateway.name,
+      baseURL: savedGateway.baseURL, modelId: savedGateway.modelId, imageModelId: "image-1", imageEditing: true });
+});
+
+test("incomplete chat probes keep previous results and an explicit edit rejection withdraws only edit support", async ({ page, app }) => {
+  await desktopBridge(page, [{ ...savedGateway, imageModelId: "image-1", imageEditing: true }]);
+  await openWorkspace(page, app.origin);
+  await page.route("**/api/models/gateway", route => {
+    const { action } = route.request().postDataJSON();
+    return route.fulfill({ json: action === "test" ? { error: "service-busy" } : { passed: false } });
+  });
+  await page.goto(app.origin + "/chat?settings=services");
+  const start = page.getByRole("alertdialog").getByRole("button", { name: "开始测试" });
+  await page.getByRole("button", { name: "测试模型能力", exact: true }).click();
+  await start.click();
+  await expect(page.getByText("service-busy")).toBeVisible();
+  await expect(page.getByText(/已保留上次验证结果/)).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "结果回传" })).toContainText(/工具调用\s*通过/);
+  await page.getByText("图像与嵌入模型（可选）", { exact: true }).click();
+  await page.getByText("分项测试", { exact: true }).click();
+  const edit = page.getByRole("button", { name: "编辑示例图", exact: true });
+  await expect(edit.locator("..")).toContainText("通过");
+  await page.getByRole("button", { name: "清除编辑验证记录", exact: true }).click();
+  await expect(edit.locator("..")).toContainText("未验证");
+  const image = page.getByLabel("图像模型 ID", { exact: true });
+  await image.fill("image-2");
+  await image.fill("image-1");
+  await expect(edit.locator("..")).toContainText("未验证");
+  await edit.click();
+  await start.click();
+  await expect(edit.locator("..")).toContainText("未通过");
+  await image.fill("image-2");
+  await expect(edit.locator("..")).toContainText("未验证");
+  await image.fill("image-1");
+  await expect(edit.locator("..")).toContainText("未通过");
+  await page.getByRole("button", { name: "保存并重启本地服务", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem("desktop-settings-input") ?? "{}").gatewayChange?.draft))
+    .toMatchObject({ imageModelId: "image-1", imageEditing: false, modelChecks: savedGateway.modelChecks });
+});
+
+test("mode checks preserve other models, do not overlap a save and keep the last confirmed edit capability on service failure", async ({ page, app }, info) => {
+  await desktopBridge(page, [{ ...savedGateway, imageModelId: "image-1", imageEditing: true, embeddingModelId: "embed-1" }]);
+  await openWorkspace(page, app.origin);
+  let finish!: () => void;
+  const release = new Promise<void>(resolve => { finish = resolve; });
+  const sent: string[] = [];
+  await page.route("**/api/models/gateway", async route => {
+    const { draft, action } = route.request().postDataJSON();
+    expect(draft).not.toHaveProperty("modelChecks");
+    expect(draft).not.toHaveProperty("apiKey");
+    expect(draft).not.toHaveProperty("modelId");
+    sent.push(action);
+    if (action === "edit") {
+      expect(draft).toHaveProperty("imageModelId", "image-1");
+      expect(draft).not.toHaveProperty("embeddingModelId");
+      await release;
+      return route.fulfill({ json: { error: "temporary-busy" } });
+    }
+    expect(draft).toHaveProperty("embeddingModelId", "embed-1");
+    expect(draft).not.toHaveProperty("imageModelId");
+    return route.fulfill({ json: { passed: true } });
+  });
+  await page.goto(app.origin + "/chat?settings=services");
+  const model = page.getByLabel("模型 ID", { exact: true });
+  const image = page.getByLabel("图像模型 ID", { exact: true });
+  const embedding = page.getByLabel("嵌入模型 ID", { exact: true });
+  const test = page.getByRole("button", { name: "测试模型能力", exact: true });
+  const save = page.getByRole("button", { name: "保存并重启本地服务", exact: true });
+  const start = page.getByRole("alertdialog").getByRole("button", { name: "开始测试" });
+  await model.fill("new-model");
+  await page.getByText("图像与嵌入模型（可选）", { exact: true }).click();
+  await page.getByText("分项测试", { exact: true }).click();
+  const embed = page.getByRole("button", { name: "生成嵌入", exact: true });
+  await embed.click();
+  await start.click();
+  await expect(embed.locator("..")).toContainText("通过");
+  await image.fill("image-2");
+  await expect(embed.locator("..")).toContainText("通过");
+  await image.fill("image-1");
+  await page.getByRole("button", { name: "编辑示例图", exact: true }).click();
+  await expect(page.getByRole("alertdialog")).toContainText("image-1");
+  await start.click();
+  try {
+    await expect.poll(() => sent).toEqual(["embedding", "edit"]);
+    for (const control of [model, image, embedding, test, save]) await expect(control).toBeDisabled();
+    await expect(page.getByRole("button", { name: "停止检查" })).toBeEnabled();
+    // Settings links can align an item near the end of a tall section.
+    // Only the section may scroll, even while the disclosure changes size.
+    await save.evaluate(button => button.scrollIntoView({ block: "start", behavior: "instant" }));
+    await expect(page.locator(".settings-window-close")).toBeInViewport();
+    await expect(page.locator(".settings-window-title")).toBeInViewport();
+    const disclosure = page.getByText("分项测试", { exact: true });
+    await disclosure.click();
+    await expect(page.locator("summary").filter({ has: disclosure })).toContainText("编辑示例图 · 检查中");
+    await expect(page.getByRole("button", { name: "停止检查" })).toBeHidden();
+    await disclosure.click();
+    await expect(page.getByRole("button", { name: "停止检查" })).toBeInViewport();
+    await expect(page.locator(".settings-window-close")).toBeInViewport();
+    await page.screenshot({ path: info.outputPath("gateway-modes.png") });
+  } finally { finish(); }
+  await expect(page.getByText("temporary-busy", { exact: true })).toBeVisible();
+  await expect(page.getByText(/已保留上次验证结果/)).toBeVisible();
+  await expect(save).toBeEnabled();
+  await save.click();
+  await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem("desktop-settings-input") ?? "{}").gatewayChange?.draft))
+    .toMatchObject({ modelId: "new-model", imageModelId: "image-1", imageEditing: true, modelChecks: savedGateway.modelChecks });
+});
+
+test("large gateway catalogs support keyboard search and bounded pages without changing the model on dismissal", async ({ page, app }) => {
+  await desktopBridge(page, [savedGateway]);
+  await openWorkspace(page, app.origin);
+  const models = Array.from({ length: 2048 }, (_, index) => "offline-" + index);
+  models.push("Vision-First", "Vision-Second");
+  await page.route("**/api/models/gateway", route => route.fulfill({ json: { models } }));
+  await page.goto(app.origin + "/chat?settings=services");
+  await page.getByRole("button", { name: "获取模型", exact: true }).click();
+  const picker = page.getByRole("combobox", { name: "从目录选择模型", exact: true });
+  const input = page.getByLabel("模型 ID", { exact: true });
+  const search = page.getByRole("combobox", { name: "搜索模型目录" });
+  const options = page.getByRole("listbox", { name: "从目录选择模型" }).getByRole("option");
+  await picker.press("ArrowDown");
+  await expect(search).toBeFocused();
+  const visible = await options.count();
+  expect(visible).toBeGreaterThan(0);
+  expect(visible).toBeLessThan(models.length);
+  await page.getByRole("button", { name: "下一页", exact: true }).click();
+  await expect(options.filter({ hasText: /^offline-0$/ })).toHaveCount(0);
+  await expect(options.filter({ hasText: new RegExp("^offline-" + visible + "$") })).toBeVisible();
+  await search.fill("absent-model");
+  await expect(page.getByText("没有匹配的模型", { exact: true })).toBeVisible();
+  await search.press("Enter");
+  await search.press("Escape");
+  await expect(input).toHaveValue("same-model");
+  await picker.click();
+  await expect(search).toHaveValue("");
+  await search.fill("VISION");
+  await expect(options).toHaveCount(2);
+  await search.press("ArrowDown");
+  await search.press("Enter");
+  await expect(input).toHaveValue("Vision-Second");
+  await picker.click();
+  await expect(page.getByRole("option", { selected: true })).toHaveText("Vision-Second");
+  await search.press("Escape");
+  expect(await page.evaluate(() => sessionStorage.getItem("desktop-settings-input"))).toBeNull();
+});
+
+test("switching connections cancels a paid check and late results cannot overwrite a newer draft", async ({ page, app }) => {
+  const gateways = Array.from({ length: 40 }, (_, index): GatewayView => ({
+    ...savedGateway, id: "gateway-80000000-0000-4000-a000-" + String(index).padStart(12, "0") as GatewayView["id"],
+    baseURL: "https://edge-" + index + ".example/v1", name: "Gateway " + index + " " + "x".repeat(60),
+  }));
+  await desktopBridge(page, [savedGateway, ...gateways]);
+  await page.addInitScript(() => {
+    // Deliberately deliver the body after cancellation, as if it had already
+    // reached the renderer while the next provider was being opened.
+    const fetchOriginal = window.fetch.bind(window);
+    window.fetch = (url, options) => {
+      if (url !== "/api/models/gateway") return fetchOriginal(url, options);
+      const { draft } = JSON.parse(String(options?.body));
+      if (draft.modelId !== "old-check") return Promise.resolve(Response.json({
+        checks: { basic: true, stream: true, tools: true, result: true, image: true },
+      }));
+      return new Promise<Response>(resolve => {
+        options!.signal!.addEventListener("abort", () => sessionStorage.setItem("aborted-check", "1"), { once: true });
+        window.addEventListener("finish-old-check", () => resolve(Response.json({
+          checks: { basic: false, stream: false, tools: false, result: false, image: false },
+        })), { once: true });
+      });
+    };
+  });
+  await openWorkspace(page, app.origin);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(app.origin + "/chat?settings=services");
+  const picker = page.getByRole("button", { name: "服务商", exact: true });
+  const search = page.getByRole("combobox", { name: "搜索服务商" });
+  await expect(picker).toContainText("Team");
+  const model = page.getByLabel("模型 ID", { exact: true });
+  const testModel = page.getByRole("button", { name: "测试模型能力", exact: true });
+  const start = page.getByRole("button", { name: "开始测试", exact: true });
+  await model.fill("old-check");
+  await testModel.click();
+  await start.click();
+  await expect(page.getByRole("button", { name: "停止检查" })).toBeVisible();
+  await picker.click();
+  const list = page.getByRole("listbox", { name: "服务商" });
+  await expect(list.getByRole("option", { name: /Gateway/ })).toHaveCount(gateways.length);
+  expect(await list.evaluate(node => node.scrollHeight > node.clientHeight && node.scrollWidth <= node.clientWidth)).toBe(true);
+  await search.fill("edge-39.example");
+  await search.press("Enter");
+  await expect(picker).toContainText("Gateway 39");
+  await expect(model).toBeDisabled();
+  expect(await page.evaluate(() => sessionStorage.getItem("aborted-check"))).toBe("1");
+  expect(await page.locator("#service-keys").evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+  await page.getByRole("button", { name: /Team.*待保存/ }).click();
+  await expect(model).toHaveValue("old-check");
+  await model.fill("new-check");
+  await testModel.click();
+  await start.click();
+  const status = page.getByRole("status").filter({ hasText: "结果回传" });
+  await expect(status).toContainText(/基础对话\s*通过/);
+  await page.evaluate(() => window.dispatchEvent(new Event("finish-old-check")));
+  await expect(model).toHaveValue("new-check");
+  await expect(status).toContainText(/基础对话\s*通过/);
+  await model.fill("same-model");
+  await expect(status).toContainText(/图片输入\s*未验证/);
+  await expect(status).toContainText(/工具调用\s*通过/);
+  await model.fill("new-check");
+  await expect(status).toContainText(/图片输入\s*通过/);
+  await model.fill("manual-chat");
+  await expect(status).toContainText(/基础对话\s*未验证/);
+  await page.getByRole("button", { name: "保存并重启本地服务", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem("desktop-settings-input") ?? "{}").gatewayChange)).toEqual({
+    action: "save", draft: {
+      id: savedGateway.id, revision: savedGateway.revision, name: savedGateway.name, protocol: "responses",
+      baseURL: savedGateway.baseURL, modelId: "manual-chat",
+      modelChecks: [...savedGateway.modelChecks!, { modelId: "new-check", checks: { basic: true, stream: true, tools: true, result: true, image: true } }],
+    },
+  });
+});
+
+test("changing the destination requires a fresh key and deletion identifies only affected models and defaults", async ({ page, app }) => {
+  await desktopBridge(page, [savedGateway]);
+  await openWorkspace(page, app.origin);
+  await page.route("**/api/models", async route => {
+    const response = await route.fetch();
+    const body = await response.json();
+    const ref = { providerId: savedGateway.id, modelId: "same-model" };
+    body.data.library = [
+      { ...ref, name: "Team chat", modes: ["chat"] },
+      { ...ref, providerId: "openai", name: "Other account", modes: ["chat"] },
+    ];
+    body.data.chat.model = ref;
+    await route.fulfill({ response, json: body });
+  });
+  await page.goto(app.origin + "/chat?settings=services");
+  const key = page.getByLabel("API Key", { exact: true });
+  const catalog = page.getByRole("button", { name: "获取模型", exact: true });
+  const save = { name: "保存并重启本地服务", exact: true };
+  await expect(key).toHaveValue("");
+  await expect(catalog).toBeEnabled();
+  await key.fill("offline-old");
+  const viewModels = page.getByRole("button", { name: "查看模型", exact: true });
+  await expect(viewModels).toBeEnabled();
+  await page.getByLabel("Base URL", { exact: true }).fill("https://new.example/v1");
+  await expect(viewModels).toBeDisabled();
+  await expect(key).toHaveValue("");
+  await expect(catalog).toBeDisabled();
+  await expect(page.getByRole("button", save)).toBeDisabled();
+  await key.fill("offline-new");
+  await page.getByRole("combobox", { name: "协议" }).click();
+  await page.getByRole("option", { name: /Messages/ }).click();
+  await expect(page.getByText("https://new.example/v1/messages", { exact: true })).toBeVisible();
+  await expect(page.getByText("图像与嵌入模型（可选）", { exact: true })).toHaveCount(0);
+  await expect(key).toHaveValue("");
+  await expect(catalog).toBeDisabled();
+  await key.fill("offline-messages");
+  await page.getByRole("button", save).click();
+  const replacement = page.getByRole("alertdialog", { name: "替换连接？" });
+  await expect(replacement).toContainText("Team chat");
+  await expect(replacement).toContainText("默认模型");
+  await replacement.getByRole("button", { name: "取消" }).click();
+  await expect(key).toHaveValue("offline-messages");
+  await page.getByRole("checkbox", { name: "删除此连接" }).check();
+  await page.getByRole("button", save).click();
+  const deletion = page.getByRole("alertdialog", { name: "删除连接？" });
+  await expect(deletion).toContainText("Team chat · same-model");
+  await expect(deletion).toContainText("默认模型");
+  await expect(deletion).not.toContainText("Other account");
+  // Keep the retiring layer on screen. A quick second click must neither
+  // confirm the old action nor reach the unsaved settings behind it.
+  const exit = await page.addStyleTag({ content: `
+    .alert-dialog-content[data-state="closed"], .alert-dialog-overlay[data-state="closed"] {
+      animation-play-state: paused !important;
+    }` });
+  await deletion.getByRole("button", { name: "取消" }).click();
+  const closing = page.locator('.alert-dialog-content[data-state="closed"]');
+  await expect(closing).toBeVisible();
+  await expect(page.locator(".settings-window")).toHaveCSS("pointer-events", "auto");
+  const action = await closing.locator('[data-variant="destructive"]').boundingBox();
+  expect(action).not.toBeNull();
+  await page.mouse.click(action!.x + action!.width / 2, action!.y + action!.height / 2);
+  await expect(page.locator('.alert-dialog-content[data-state="open"]')).toHaveCount(0);
+  await exit.evaluate(style => style.parentNode?.removeChild(style));
+  await expect(page.locator(".alert-dialog-content")).toHaveCount(0);
+  await expect(page.getByRole("checkbox", { name: "删除此连接" })).toBeChecked();
+  expect(await page.evaluate(() => sessionStorage.getItem("desktop-settings-input"))).toBeNull();
+  await page.getByRole("button", save).click();
+  await deletion.getByRole("button", save).click();
+  await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem("desktop-settings-input") ?? "{}").gatewayChange)).toEqual({
+    action: "delete", id: savedGateway.id, revision: savedGateway.revision,
+  });
+});
+
+for (const entry of [
+  { id: "openai", provider: "OpenAI", modes: ["聊天", "图片生成", "嵌入"], modelId: "gpt-5.4" },
+  { id: "anthropic", provider: "Anthropic", modes: ["聊天"], modelId: "claude-sonnet-4-6" },
+]) test(`${entry.provider} offers its supported modes and recovers from a failed catalog load`, async ({ page, app }) => {
+  await desktopBridge(page);
+  await openWorkspace(page, app.origin);
+  await page.route("**/api/models", async route => {
+    const response = await route.fetch();
+    const body = await response.json();
+    for (const provider of body.providers) provider.configured = provider.providerId === entry.id;
+    await route.fulfill({ response, json: body });
+  });
+  const requests: string[] = [];
+  await page.route("**/api/models/catalog**", route => {
+    const req = route.request();
+    requests.push(req.method());
+    if (req.method() === "GET") {
+      expect(new URL(req.url()).searchParams.get("providerId")).toBe(entry.id);
+      return route.fulfill({ status: 503, json: { error: { message: "catalog-unreachable" } } });
+    }
+    expect(req.postDataJSON()).toEqual({ providerId: entry.id, mode: "chat" });
+    const model = { providerId: entry.id, modelId: entry.modelId, name: entry.modelId, description: "", modes: ["chat"],
+      supportsTools: true, supportsImageInput: true, contextLength: 1050000, pricing: {} };
+    return route.fulfill({ json: { catalogs: { [entry.id]: { chat: { source: "live", models: [model], skipped: 0 } } } } });
+  });
+  await page.goto(app.origin + "/chat?settings=models");
+  const catalog = page.locator("#model-catalog");
+  await expect(catalog.getByRole("button", { name: "服务商" })).toContainText(entry.provider);
+  await expect(catalog.getByRole("tab")).toHaveCount(entry.modes.length);
+  for (const mode of entry.modes) await expect(catalog.getByRole("tab", { name: mode, exact: true })).toBeVisible();
+  await expect(catalog.getByText(/目录暂不可用/)).toBeVisible();
+  await catalog.getByRole("button", { name: "刷新当前目录" }).click();
+  const row = catalog.getByRole("listitem").filter({ hasText: entry.modelId });
+  await expect(row).toBeVisible();
+  expect((await row.innerText()).split(entry.modelId)).toHaveLength(2);
+  await expect(catalog.getByText(/目录暂不可用/)).toHaveCount(0);
+  expect(requests).toEqual(["GET", "POST"]);
 });
 
 test("compact settings preserve unsaved fields across tabs and keep connection options reachable", async ({ page, app }, info) => {
@@ -88,7 +699,16 @@ test("compact settings preserve unsaved fields across tabs and keep connection o
   await page.getByRole("checkbox", { name: "删除已保存的 OpenRouter 密钥", exact: true }).check();
   await expect(key).toBeDisabled();
   await page.getByRole("button", { name: "保存并重启本地服务", exact: true }).click();
-  expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem("desktop-settings-input")!))).toMatchObject({ clearOpenrouterApiKey: true, outboundProxyUrl: "http://127.0.0.1:7897", webFakeIpDoh: true, openrouterSiteName: "RiA", deepseekApiKey: "" });
+  const deletion = page.getByRole("alertdialog", { name: "删除已保存的密钥？" });
+  await expect(deletion).toContainText("OpenRouter");
+  await deletion.getByRole("button", { name: "取消", exact: true }).click();
+  await expect(deletion).toHaveCount(0);
+  expect(await page.evaluate(() => sessionStorage.getItem("desktop-settings-input"))).toBeNull();
+  await expect(key).toBeDisabled();
+  await page.getByRole("button", { name: "保存并重启本地服务", exact: true }).click();
+  await deletion.getByRole("button", { name: "保存并重启本地服务", exact: true }).click();
+  await expect(deletion).toHaveCount(0);
+  expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem("desktop-settings-input")!))).toMatchObject({ clearOpenrouterApiKey: true, openrouterApiKey: "", outboundProxyUrl: "http://127.0.0.1:7897", webFakeIpDoh: true, openrouterSiteName: "RiA", deepseekApiKey: "" });
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 960 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
