@@ -15,7 +15,7 @@ import { contextCalibration } from "@/lib/models/context-calibration";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
-import { createModelTools } from "@/tools/execution";
+import { createModelTools, fallbackToolBudget } from "@/tools/execution";
 import { DELIVERABLE_INSTRUCTIONS, TOOL_ORDER_INSTRUCTIONS } from "@/lib/prompts";
 import { TERMINAL_FOLDER_TOOLS } from "@/tools/terminal-companions";
 import { taskHandoff } from "./task-handoff";
@@ -93,6 +93,7 @@ export async function runTaskAgent(params: TaskRequest & TaskLifetime & {
   const messages: ModelMessage[] = [...(params.history ?? []), { role: "user", content: params.task }];
   let currentMessages = messages;
   const modelTools = await createModelTools({ onStepRecordFailure: () => { missingReceipt = true; },
+    fallbackBudget: fallbackToolBudget(params.modelRef, preferences),
     budget, signal: params.signal, modelRef: params.modelRef, chatId: params.chatId, runId: params.runId, toolIds: params.toolIds, usesMemory: false,
     documentCollections: params.documentCollections, unattended: params.unattended ?? false, scheduled, localFileImages, activeModel: () => target.ref,
     reviewHistory: params.reviewHistory, reviewUserText: params.userText, restartHistory: params.restartHistory,
@@ -157,6 +158,7 @@ export async function runTaskAgent(params: TaskRequest & TaskLifetime & {
     };
     const agentModel: ReturnType<typeof getChatModel> = withModelCallSource("agent", () => getChatModel(params.modelRef, {
       reasoning: preferences.thinking, scheduled, beforeSubmit: checkExecution,
+      onRetry: modelTools.requireRepeatApproval,
       onSwitch: async ref => {
         await checkExecution();
         await target.retarget(ref, context);
@@ -176,7 +178,10 @@ export async function runTaskAgent(params: TaskRequest & TaskLifetime & {
             if (!handoff || (failure !== error && !needsSmallerHandoff(failure))) throw failure;
             return refitPrompt(error);
           }
-        }, prompt => agentModel.doGenerate({ ...call, prompt }));
+        }, prompt => {
+          modelTools.requireRepeatApproval();
+          return agentModel.doGenerate({ ...call, prompt });
+        });
       },
     } });
     const result = await withModelCallSource("agent", () => generateText({

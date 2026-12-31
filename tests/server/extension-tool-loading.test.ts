@@ -54,6 +54,36 @@ test("a few extension tools are all sent in full, with no search tool", async ()
   assert.equal(activeToolIds(tools, []), null);
 });
 
+test("only a distinct configured backup with tool support constrains discovery", async () => {
+  const { fallbackToolBudget } = await import("@/tools/execution");
+  const { getModelPreferences } = await import("@/lib/models/preferences");
+  const { modelRefKey } = await import("@/lib/models/preferences-schema");
+  const { contextBudget } = await import("@/lib/models/context-budget");
+  const preferences = await getModelPreferences();
+  const primary = contextBudget({ contextLength: 128_000 });
+  const ref = { providerId: "openrouter", modelId: "fixture/smaller" } as const;
+  const source = preferences.library.find(item => modelRefKey(item) === modelRefKey(CHAT_MODEL_REF))!;
+  const backup = { ...source, ...ref, supportsTools: true, contextLength: 64_000 };
+  preferences.library.push(backup);
+  preferences.contextLimits[modelRefKey(ref)] = { contextLength: 32_000, maxOutputTokens: null };
+  const budget = () => fallbackToolBudget(CHAT_MODEL_REF, preferences);
+  assert.equal(budget(), undefined);
+  preferences.chat.fallback = ref;
+  assert.equal(fallbackToolBudget(ref, preferences), undefined);
+  assert.equal(budget()?.contextWindow, 32_000);
+  const big = await connection("Shared", many(7));
+  const active = async () => activeToolIds(await createChatToolSet({ budget: primary, fallbackBudget: budget() }), []);
+  assert.ok(!(await active())!.includes(big.toolId("tool_0")));
+  backup.supportsTools = false;
+  assert.equal(budget(), undefined);
+  assert.equal(await active(), null);
+  backup.supportsTools = true;
+  const key = process.env.OPENROUTER_API_KEY!;
+  delete process.env.OPENROUTER_API_KEY;
+  try { assert.equal(budget(), undefined); }
+  finally { process.env.OPENROUTER_API_KEY = key; }
+});
+
 test("past the size, extension tools are listed by name and a line each, and the ones set to always load are sent in full", async () => {
   const big = await connection("Workspace", [...many(20), { name: "status", description: long("Report the workspace status"), alwaysLoad: true }]);
   const tools = await createChatToolSet();
@@ -145,8 +175,11 @@ test("searching loads the matching tools, by words or by exact name, and only th
   const big = await connection("Workspace", many(20));
   const tools = await createChatToolSet();
   const find = (input: unknown) => tools[FIND_TOOLS_ID].execute!(input, { toolCallId: "find", messages: [] });
-  const byWords = await find({ query: "calendar events" }) as { loaded: string[]; tools: Array<{ name: string }> };
+  const byWords = await find({ query: "calendar events" }) as { loaded: string[]; tools: Array<{ name: string; description: string }> };
   assert.deepEqual(byWords.loaded, [big.toolId("tool_7")]);
+  assert.equal(byWords.tools[0].description, "Create calendar events for a team.");
+  const details = await find({ query: "Detailed" }) as { loaded: string[] };
+  assert.ok(details.loaded.length > 0, "search still indexes text beyond the summary");
   const byName = await find({ names: [big.toolId("tool_3"), "nothing-like-this"] }) as { loaded: string[]; notFound?: string[] };
   assert.deepEqual(byName.loaded, [big.toolId("tool_3")]);
   assert.deepEqual(byName.notFound, ["nothing-like-this"]);
@@ -158,11 +191,12 @@ test("searching loads the matching tools, by words or by exact name, and only th
 
 test("in a conversation, the model sees the list first and the loaded tool in full from its next step", async t => {
   const big = await connection("Workspace", many(20));
-  const calls: Array<{ tools: string[] }> = [];
+  const calls: Array<{ tools: string[]; loadedDescription?: string }> = [];
   const steps = [{ tool: { name: FIND_TOOLS_ID, input: { names: [big.toolId("tool_7")] } } }, { text: "Ready to create the event." }];
-  t.mock.method(languageModel, "doStream", async (options: { tools?: Array<{ name: string }> }) => {
+  t.mock.method(languageModel, "doStream", async (options: { tools?: Array<{ name: string; description?: string }> }) => {
     const step = steps[calls.length] ?? { text: "Done." };
-    calls.push({ tools: (options.tools ?? []).map(tool => tool.name) });
+    calls.push({ tools: (options.tools ?? []).map(tool => tool.name),
+      loadedDescription: options.tools?.find(tool => tool.name === big.toolId("tool_7"))?.description });
     return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] });
       if ("tool" in step && step.tool) controller.enqueue({ type: "tool-call", toolCallId: `call-${calls.length}`, toolName: step.tool.name, input: JSON.stringify(step.tool.input) });
@@ -180,6 +214,7 @@ test("in a conversation, the model sees the list first and the loaded tool in fu
   assert.ok(calls[0].tools.includes(FIND_TOOLS_ID));
   assert.ok(!calls[0].tools.some(name => externalToolIdPattern.test(name)), "no extension tool is sent in full at first");
   assert.ok(calls[1].tools.includes(big.toolId("tool_7")), "the loaded tool is sent from the next step");
+  assert.ok(calls[1].loadedDescription?.includes(long("Create calendar events for a team")));
   assert.equal(calls[1].tools.filter(name => externalToolIdPattern.test(name)).length, 1);
 });
 

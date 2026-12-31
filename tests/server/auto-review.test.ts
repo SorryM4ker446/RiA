@@ -284,7 +284,9 @@ test("a changed middle instruction, history revision or summary invalidates an a
   assert.equal(calls.mock.callCount(), 6);
 });
 
-for (const mode of ["follow-up", "regenerate", "resume", "superseded approval"] as const) test(`auto review and chat use the saved user instructions on ${mode}`, async t => {
+for (const mode of ["follow-up", "regenerate", "resume", "resume after denial despite a new allow", "superseded approval"] as const) test(`auto review and chat use the saved user instructions on ${mode}`, async t => {
+  const allowRepeat = mode === "resume after denial despite a new allow";
+  const resume = mode === "resume" || allowRepeat;
   const route = await import("@/app/api/chat/route");
   const { saveChatMessage } = await import("@/lib/chat/store");
   const { decodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
@@ -300,6 +302,7 @@ for (const mode of ["follow-up", "regenerate", "resume", "superseded approval"] 
   t.mock.method(languageModel, "doGenerate", async options => {
     const prompt = JSON.stringify(options.prompt);
     if (prompt.includes("userMessages")) reviews.push(prompt);
+    if (allowRepeat && reviews.length === 2) return reply(verdicts({ decision: "allow", reason: "Reviewed again" }));
     return reply(verdicts({ decision: "ask", reason: "Need explicit permission" }));
   });
   t.mock.method(languageModel, "doStream", async options => {
@@ -328,7 +331,7 @@ for (const mode of ["follow-up", "regenerate", "resume", "superseded approval"] 
   } else {
     await db.chat.update({ where: { id: chatId }, data: { historyRevision: 1, summaryRevision: 0, summary: "Abandoned summary" } });
     await send([...stale, user("now", "Current request")]);
-    if (mode === "resume" || mode === "superseded approval") {
+    if (resume || mode === "superseded approval") {
       const row = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant", content: { contains: "pending-1" } } });
       const tool = decodePersistedAssistantToolMessage(row.content)!.tools[0];
       if (mode === "superseded approval") {
@@ -336,13 +339,16 @@ for (const mode of ["follow-up", "regenerate", "resume", "superseded approval"] 
       }
       await send([...stale, user("now", "Outdated request"), { role: "assistant", id: row.clientMessageId ?? row.id,
         parts: [{ type: "tool-runTerminalCommand", toolCallId: tool.toolCallId, state: "approval-responded",
-          input: tool.input, approval: { id: tool.approval!.id, approved: false } }] }], {}, mode === "resume" ? 200 : 409);
+          input: tool.input, approval: { id: tool.approval!.id, approved: false } }] }], {}, resume ? 200 : 409);
+      if (allowRepeat) {
+        assert.equal(await db.agentStep.count({ where: { run: { chatId }, toolName: "runTerminalCommand" } }), 0);
+      }
       if (mode === "superseded approval") {
         assert.equal((await db.message.findUniqueOrThrow({ where: { id: row.id } })).content, row.content);
       }
     }
   }
-  assert.equal(reviews.length, mode === "resume" ? 2 : 1);
+  assert.equal(reviews.length, resume ? 2 : 1);
   assert.equal(prompts.length, reviews.length);
   for (const prompt of [...prompts, ...reviews]) {
     assert.match(prompt, /Ask me before running tests/);

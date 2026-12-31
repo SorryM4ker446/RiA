@@ -1,5 +1,7 @@
 import { matchesUnconfirmedOperation } from "@/lib/chat/restart-evidence";
-import { toolStepState } from "@/lib/chat/tool-outcome";
+import { operationInput, skippedToolCall, toolStepState } from "@/lib/chat/tool-outcome";
+import type { PersistedAssistantToolItem } from "@/lib/ai/ui-message";
+import { toolInputFingerprint } from "@/lib/agent/tool-progress";
 import { parentCapabilities, type ParentCapabilities } from "@/lib/agent/delegation";
 import { prepareDelegation, type Delegation } from "@/lib/agents/task-runtime";
 import { createModelSchedule } from "./model-schedule";
@@ -7,6 +9,7 @@ import type { CompactionAllowance } from "@/lib/chat/compaction-allowance";
 import { approvalFor, type ApprovalDecision } from "@/lib/approvals/rules";
 import { FIND_TOOLS_ID, findToolsDescription, planBuiltins, planToolLoading, rememberToolLoading } from "./deferred";
 import type { DeferredTool } from "./definitions/find-extension-tools";
+import { bindSearchRoute } from "./definitions/search-route";
 import { ToolRunError } from "@/lib/chat/tool-failure";
 import { ApiError } from "@/lib/server/api-error";
 import { beginToolStep, StepRefused } from "@/lib/agent/tool-runtime";
@@ -19,9 +22,10 @@ import { isTerminalOutputTool } from "@/lib/terminal/model-output";
 import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
 import { TERMINAL_LOG_LIMITS } from "@/lib/terminal/tool-inputs";
 import { asSchema, jsonSchema, type JSONValue, type ModelMessage, type ToolSet } from "ai";
-import { modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
+import { acceptsToolImages, libraryModel, modelRefKey, type ModelPreferences, type ModelRef } from "@/lib/models/preferences-schema";
 import { contextBudget, type ContextBudget } from "@/lib/models/context-budget";
 import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
+import { getModelProvider } from "@/lib/models/providers";
 import type { AnyToolDescriptor, ReportCursors, ToolApprovalRefusal, ToolSkipReason, ToolTriggerType } from "./types";
 import type { ConversationImageScope } from "@/lib/media/conversation-images";
 import { listAvailableRegisteredTools, toolAvailability, unavailabilityError, skipReasonFor } from "./registry";
@@ -49,7 +53,9 @@ const unmet = { skipped: "dependency-unmet", message: "Not executed. An earlier 
 const ruleChanged = { skipped: "approval-rule-changed", message: "Not executed. The approval rule changed before execution. Reconsider the action under the current rule." };
 type AutomaticApproval = Exclude<ApprovalDecision, "ask">;
 type ExecutionOptions = TurnConstraints & {
+  search?: ReturnType<typeof bindSearchRoute>;
   reportCursors?: ReportCursors;
+  beforeAction?: () => void;
   /** Only automatic decisions depend on the rule still being in effect. */
   automaticApproval?: AutomaticApproval;
   discoveryCatalog?: DeferredTool[];
@@ -59,6 +65,7 @@ type ExecutionOptions = TurnConstraints & {
   onStepRecordFailure?: () => void; modelRef?: ModelRef; chatId?: string | null; runId?: string | null; toolCallId?: string; parentToolCallId?: string; subagentId?: string; toolIds?: string[]; compactionAllowance?: CompactionAllowance; usesMemory?: boolean; documentCollections?: string[]; signal?: AbortSignal; trigger: ToolTriggerType; resultBudgetUsed?: Map<string, number>; unattended?: boolean; scheduled?: boolean; userText?: readonly string[]; reviewHistory?: ReviewHistory; approvalReason?: string; imageScope?: ConversationImageScope; localFileImages?: LocalFileImages; preflightRefusal?: ToolApprovalRefusal };
 
 function skipReasonForRunRefusal(reason: string): ToolSkipReason {
+  if (reason === "search-route-changed") return "temporarilyUnavailable";
   if (reason === "run-budget-unreadable") return "run-budget-unreadable";
   // A deadline closes the run itself. There is no remaining turn in
   // which the model could choose a less expensive action.
@@ -203,7 +210,12 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
     } : undefined,
   });
   if (!step.allowed) return { output: skippedResult(tool, input, step.reason), input };
-  const { requirePermission: beforeSubmit, settle: settleStep } = step;
+  const { settle: settleStep } = step;
+  const { search } = options;
+  const beforeSubmit = search ? async () => {
+    await step.requirePermission();
+    if (!search.canSubmit()) throw new StepRefused("search-route-changed");
+  } : step.requirePermission;
   try {
     if (options.preflightRefusal) {
       if ("error" in options.preflightRefusal) throw options.preflightRefusal.error;
@@ -369,6 +381,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
     try {
       signal?.throwIfAborted();
       if (options.steering?.pending) return { output: superseded, input };
+      options.beforeAction?.();
       options.steering?.startedTool(tool.id);
       output = await tool.execute({
         discoveryCatalog: options.discoveryCatalog,
@@ -486,6 +499,14 @@ async function knownContextWindow(modelRef?: ModelRef) {
   return budget.capacitySource === "unknown" ? null : budget.contextWindow;
 }
 
+// A provider switch refits the prompt but retains the SDK's tool offer.
+// Only the definition plan needs to accommodate both models.
+export function fallbackToolBudget(ref: ModelRef, preferences: ModelPreferences) {
+  const fallback = libraryModel(preferences, "chat", preferences.chat.fallback);
+  if (!fallback?.supportsTools || modelRefKey(fallback) === modelRefKey(ref) || !getModelProvider(fallback.providerId).isConfigured()) return;
+  return contextBudget(fallback, preferences.contextLimits[modelRefKey(fallback)]);
+}
+
 /** Standalone toolsets return whole results directly. A model turn instead
  * checks its fitted transcript, whose displayed page may have ended earlier. */
 function directReportCursors(): ReportCursors {
@@ -500,6 +521,7 @@ function directReportCursors(): ReportCursors {
 }
 
 export async function createModelTools(options?: TurnConstraints & { budget?: ContextBudget; modelRef?: ModelRef; chatId?: string | null; toolIds?: string[]; runId?: string | null; usesMemory?: boolean; documentCollections?: string[]; unattended?: boolean; scheduled?: boolean; compactionAllowance?: CompactionAllowance;
+  fallbackBudget?: ContextBudget;
   conversionSchema?: typeof import("@/lib/document-processor/schema").documentConvertSchema;
   acceptsReportCursor?: ReportCursors["accepts"];
   nextReportCursor?: ReportCursors["next"];
@@ -548,7 +570,10 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
       ? await conversationWorkspace(options?.chatId) : null;
   const terminal = descriptors.findIndex(tool => tool.id === "runTerminalCommand");
   if (workspace && terminal >= 0 && process.platform === "win32") descriptors[terminal] = await terminalForTurn(options?.signal);
-  const window = options?.budget?.contextWindow ?? (descriptors.some(tool => tool.extensionId) ? await knownContextWindow(options?.modelRef) : null);
+  const { budget, fallbackBudget } = options ?? {};
+  const window = budget ? Math.min(budget.contextWindow, fallbackBudget?.contextWindow ?? Infinity)
+    : descriptors.some(tool => tool.extensionId) ? await knownContextWindow(options?.modelRef) : null;
+  const definitionBudget = budget && fallbackBudget && fallbackBudget.inputTokens < budget.inputTokens ? fallbackBudget : budget;
   // Without discovery in an exact allowlist, offer the approved tools directly.
   const extensions = descriptors.some(tool => tool.id === FIND_TOOLS_ID) ? planToolLoading(descriptors, window) : null;
   // A review can wait for other reviews and for model capacity. Keep the
@@ -565,7 +590,82 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
     ? parentCapabilities(options?.parentGrantId === undefined ? workspace?.id ?? null : options.parentGrantId, descriptors)
     : undefined;
   const dispatch = createModelSchedule(descriptors, workspace?.path, options?.chatId, delegation?.directoryScope);
-  const automatic = new WeakMap<object, AutomaticApproval>();
+  const decisions = new WeakMap<object, AutomaticApproval | "claimed">();
+  // Track an action as soon as it starts. A thrown error can still leave
+  // a remote effect. A user decision authorizes only the claimed call.
+  const startedActions = new Map<string, ModelRef | "denied" | null>();
+  // A tool may report a skip after submission (e.g. a billed but unusable
+  // image). Only the exact call we dispatched can carry that evidence.
+  const skippedActions = new Map<string, { key: string; model: ModelRef | null }>();
+  // An automatic resend can reproduce an earlier write with a different
+  // call ID. Only actions that had started before that resend are affected.
+  function requireRepeatApproval() {
+    for (const key of startedActions.keys()) startedActions.set(key, null);
+  }
+  const guardedTools = new Set(descriptors.filter(tool => tool.approval).map(tool => tool.id));
+  function actionKey(name: string, input: unknown) {
+    if (!guardedTools.has(name) || !input || typeof input !== "object") return;
+    const { autoReview: _review, ...args } = input as Record<string, unknown>;
+    return toolInputFingerprint(name, operationInput(name, args));
+  }
+  // A nonzero process exit is an observed result. The normal command review
+  // and progress limits decide how to handle it on the same model.
+  function confirmedAction(name: string, output: unknown) {
+    return toolStepState(name, output) === "done" || (name === "runTerminalCommand"
+      && typeof output === "object" && output !== null && "status" in output && output.status === "failed"
+      && "exitCode" in output && Number.isInteger(output.exitCode));
+  }
+  function actionIdentity(tool: AnyToolDescriptor, input: unknown) {
+    if (!options?.activeModel) return;
+    const key = actionKey(tool.id, input);
+    if (!key) return;
+    const { providerId, modelId } = options.activeModel();
+    const model = { providerId, modelId };
+    const previous = startedActions.get(key);
+    const repeat = previous === "denied" ? "denied" : previous === null || previous && modelRefKey(previous) !== modelRefKey(model)
+      ? "confirm" : undefined;
+    return { key, model, repeat };
+  }
+  // Only the server's claimed reply can restore these checks. Older receipts
+  // lack the dispatch model, so an identical action needs a fresh decision.
+  function resumeActions(items: readonly PersistedAssistantToolItem[]) {
+    for (const item of items) {
+      if (item.dynamic || !(item.state === "output-error" || item.state === "output-denied" || item.state === "approval-responded"
+        || item.state === "output-available")) continue;
+      const key = actionKey(item.toolName, item.input);
+      if (!key) continue;
+      const previous = startedActions.get(key);
+      if ((previous === undefined || previous === "denied") && (item.state === "output-denied" || item.approval?.approved === false)) {
+        startedActions.set(key, "denied");
+        continue;
+      }
+      if (item.state === "output-available" && skippedToolCall(item)) {
+        // A legacy skip can also be a paid request. Only an explicit
+        // preflight receipt rules out dispatch, including on a second resume.
+        if (item.actionModel !== undefined) skippedActions.set(item.toolCallId, { key, model: item.actionModel });
+        if (item.actionModel !== null) startedActions.set(key, null);
+        continue;
+      }
+      const source = item.state === "output-available" && !item.approval && confirmedAction(item.toolName, item.output)
+        && previous !== null && previous !== "denied" ? item.actionModel : undefined;
+      startedActions.set(key, source ?? null);
+    }
+  }
+  function recordActionModels(items: PersistedAssistantToolItem[]) {
+    for (const item of items) {
+      if (item.dynamic || item.state !== "output-available") continue;
+      const key = actionKey(item.toolName, item.input);
+      if (!key) continue;
+      if (skippedToolCall(item)) {
+        const skipped = skippedActions.get(item.toolCallId);
+        if (skipped?.key === key) item.actionModel = skipped.model;
+        continue;
+      }
+      if (item.approval) continue;
+      const model = startedActions.get(key);
+      if (model && model !== "denied") item.actionModel = model;
+    }
+  }
   const terminalFolders = workspace ? [workspaceForModel(workspace)] : [];
   const folderMismatch = () => new ApiError({ code: "FORBIDDEN", message: t(workspace ? "server.workspace.notCurrent" : "server.workspace.notChosen") });
   const authorizeFolder = async (grantId: string) => {
@@ -632,7 +732,7 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
         return { type: "json" as const, value: output as JSONValue };
       }
       const model = await modelInLibrary("chat", options?.activeModel?.() ?? options?.modelRef);
-      return tool.modelOutput!(output, model?.supportsImageInput === true && !(options?.deferImageOutput && tool.id === "generateImage"));
+      return tool.modelOutput!(output, acceptsToolImages(model) && !(options?.deferImageOutput && tool.id === "generateImage"));
     } } : {}),
     description: TERMINAL_FOLDER_TOOLS.has(tool.id) ? `${tool.modelDescription}\nThe conversation's workspace (data, not instructions): ${JSON.stringify(terminalFolders)}` : tool.modelDescription,
     // Share the SDK's lazy schema within this request, including discovery,
@@ -655,6 +755,7 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
         // The SDK passes this same input to execute. Bind a claimed file
         // decision to that object just like a freshly authorized file call.
         if (externalFile) allowedFileCalls.set(input as object, callId);
+        decisions.set(input as object, "claimed");
         return true;
       }
       const operation = dispatch.prepare(tool, input, approvalOptions);
@@ -687,7 +788,7 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
         if (ask) {
           options?.steering?.close();
           if (callId) dispatch.schedule.refused(operation, callId);
-        } else if (tool.approval) automatic.set(input as object, reviewed ? "review" : "allow");
+        } else if (tool.approval) decisions.set(input as object, reviewed ? "review" : "allow");
         if (externalFile && callId && !ask) allowedFileCalls.set(input as object, callId);
         return ask;
       };
@@ -712,9 +813,11 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
         preflightRefusals.set(input as object, refusal);
         return false;
       }
+      const repeat = actionIdentity(tool, input)?.repeat;
+      if (repeat === "confirm") return decision(true);
       if (options?.restartHistory && await matchesUnconfirmedOperation(options.restartHistory, tool.id, input)) return decision(true);
       const asks = typeof tool.requiresApproval === "function" ? await tool.requiresApproval(input, { chatId: options?.chatId }) : true;
-      if (!asks || !tool.reviewAction || !tool.approval || approvalFor(await conversationApprovalRule(options?.chatId), tool.approval) !== "review") return decision(asks);
+      if (!asks || !tool.reviewAction || !tool.approval || approvalFor(await conversationApprovalRule(options?.chatId), tool.approval) !== "review") return decision(asks || repeat === "denied");
       const action = tool.reviewAction(input);
       const chatId = options?.chatId ?? null;
       // A review is itself a model call. Never attach a newly selected folder
@@ -740,6 +843,9 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
         }).finally(() => showReview("running"))
         : { decision: "ask" as const, reason: "" };
       options?.signal?.throwIfAborted();
+      // An unexecuted proposal still gets reviewed against the latest user
+      // instructions. Only a fresh explicit decision can override a refusal.
+      if (repeat === "denied" && review.decision === "allow") return decision(true);
       Object.assign(input as object, { autoReview: review });
       return decision(review.decision !== "allow", true);
     } } : {}),
@@ -764,7 +870,12 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
       // call. Only words already given to the model count as user input.
       const pageUpdates = tool.id === "readWebPage" && options?.steering && !options.subagent
         ? appliedInstructions(options.steering.snapshot().records) : [];
+      let started: { key: string; model: ModelRef } | undefined;
+      const unconfirmed = () => {
+        if (started) startedActions.set(started.key, null);
+      };
       try {
+        const search = tool.id === "webSearch" && options?.activeModel ? bindSearchRoute(options.modelRef, options.activeModel) : undefined;
         const operation = dispatch.operation(tool, input, callOptions);
         const signal = callOptions?.abortSignal && options?.signal && callOptions.abortSignal !== options.signal
           ? AbortSignal.any([options.signal, callOptions.abortSignal]) : callOptions?.abortSignal ?? options?.signal;
@@ -778,26 +889,48 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
           signal?.throwIfAborted();
           const onStep = options?.subagent?.onStep;
           if (onStep) void notifyObserver("subagent.progress_failed", () => onStep(tool.id));
-          return (await executeRegisteredTool(tool, input, { ...options, trigger: "auto", signal, toolCallId: callOptions?.toolCallId, parentToolCallId: options?.subagent?.parentToolCallId, subagentId: options?.subagent?.id, resultBudgetUsed,
+          const decision = decisions.get(input as object);
+          const { output } = await executeRegisteredTool(tool, input, { ...options, trigger: "auto", signal, toolCallId: callOptions?.toolCallId, parentToolCallId: options?.subagent?.parentToolCallId, subagentId: options?.subagent?.id, resultBudgetUsed,
+            modelRef: search?.target ?? options?.modelRef, search,
             userText: pageUpdates.length ? [...(userText ?? []), ...userWords(pageUpdates.map(content => ({ role: "user", content })))] : userText,
             discoveryCatalog: tool.id === FIND_TOOLS_ID ? loading?.catalog : undefined,
             reportCursors: tool.id === "checkSubagents" ? reportCursors : undefined,
             delegation, parentContext, parentCapabilities: tool.id === "runSubagent" ? parent : undefined,
-            preflightRefusal: refusal, automaticApproval: automatic.get(input as object),
-            approvalReason: tool.requiresApproval ? approvalReasonFor(callOptions?.messages ?? [], callOptions?.toolCallId) : undefined })).output;
+            preflightRefusal: refusal, automaticApproval: decision === "claimed" ? undefined : decision,
+            beforeAction: () => {
+              const action = actionIdentity(tool, input);
+              if (!action) return;
+              if (action.repeat && decision !== "claimed") {
+                throw new ApiError({ code: "FORBIDDEN", message: t("server.approval.decisionRequired") });
+              }
+              started = action;
+              startedActions.set(action.key, decision === "claimed" ? null : action.model);
+            },
+            onStepRecordFailure: () => {
+              unconfirmed();
+              options?.onStepRecordFailure?.();
+            },
+            approvalReason: tool.requiresApproval ? approvalReasonFor(callOptions?.messages ?? [], callOptions?.toolCallId) : undefined });
+          if (started && !confirmedAction(tool.id, output)) unconfirmed();
+          if (callOptions?.toolCallId && skippedToolCall({ state: "output-available", output })) {
+            const key = started?.key ?? actionKey(tool.id, input);
+            if (key) skippedActions.set(callOptions.toolCallId, { key, model: started?.model ?? null });
+          }
+          return output;
         }, output => toolStepState(tool.id, output) === "done" && (tool.id !== "runTerminalCommand" || output?.status === "completed"));
       }
       catch (error) {
+        unconfirmed();
         if (error instanceof ApiError || (error as Error | null)?.name === "AbortError") throw error;
         throw new ToolRunError(error);
       }
     },
   }]));
-  const loading = options?.budget ? await planBuiltins(tools, options.budget, extensions, descriptors) : extensions;
+  const loading = definitionBudget ? await planBuiltins(tools, definitionBudget, extensions, descriptors) : extensions;
   const finder = tools[FIND_TOOLS_ID];
   if (loading && finder) finder.description = findToolsDescription(finder.description ?? "", loading);
   else delete tools[FIND_TOOLS_ID];
-  return { ...dispatch.bind(rememberToolLoading(tools, loading)), verifyApproval };
+  return { ...dispatch.bind(rememberToolLoading(tools, loading)), verifyApproval, resumeActions, recordActionModels, requireRepeatApproval };
 }
 
 export async function createChatToolSet(options?: Parameters<typeof createModelTools>[0]): Promise<ToolSet> {

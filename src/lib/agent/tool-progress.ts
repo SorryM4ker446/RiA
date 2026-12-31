@@ -14,6 +14,11 @@ function canonical(_key: string, value: unknown) {
   return Object.fromEntries(Object.keys(value).sort().map(key => [key, (value as Record<string, unknown>)[key]]));
 }
 
+/** A new provider can reorder JSON keys without changing the operation. */
+export function toolInputFingerprint(name: string, input: unknown) {
+  return createHash("sha256").update(JSON.stringify([name, input], canonical)).digest("hex");
+}
+
 function fingerprint(step: ToolStep, project: Projection) {
   if (!step.toolCalls.length) return;
   const outputs = new Map<string, { failed: boolean; value: unknown }>();

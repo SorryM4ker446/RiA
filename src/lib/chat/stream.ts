@@ -5,12 +5,12 @@ import { currentTurn } from "@/lib/agent/turn-context";
 import { withModelCallSource, type CallSource } from "@/lib/models/call-context";
 import { getChatModel } from "@/lib/ai/client";
 import { getModelProvider } from "@/lib/models/providers";
-import { getLatestUserMessage, getTextFromUIMessage, interruptedApprovalError } from "@/lib/ai/ui-message";
+import { getLatestUserMessage, getTextFromUIMessage, interruptedApprovalError, partsInCallOrder } from "@/lib/ai/ui-message";
 import { readMessageNotice } from "@/lib/chat/invocation-schema";
 import { selectedConversionSchema } from "./invocation";
 import { t } from "@/lib/locale";
 import { ApiError, apiErrorPayload, normalizeApiError } from "@/lib/server/api-error";
-import { createModelTools } from "@/tools/execution";
+import { createModelTools, fallbackToolBudget } from "@/tools/execution";
 import type { ModelMessage } from "ai";
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
 import { createUIMessageStream, createUIMessageStreamResponse, generateId, smoothStream, streamText, wrapLanguageModel, type TextStreamPart, type ToolSet, type UIMessage, type UIMessageChunk, type UIMessageStreamWriter } from "ai";
@@ -31,7 +31,7 @@ import { conversationCollections } from "@/lib/conversations/document-scope";
 import { createStepContext, withoutToolRecords, type PartialHistory } from "./step-context";
 import { restartStepInput, type RestartEvidence } from "./restart-evidence";
 import { localImageReferences } from "@/lib/project-files/image-reference";
-import { createThinkingClock, thinkingRecordSchema } from "./thinking";
+import { createThinkingClock, displayReasoningMetadata, thinkingRecordSchema } from "./thinking";
 import { completedToolName } from "./tool-outcome";
 import { summarizeWithInternalAgent, type CompactionAllowance } from "./task-summary";
 import { commitTurnFold, keepRestoredContext } from "./summary";
@@ -64,11 +64,14 @@ function hasEncryptedReasoning(metadata: unknown) {
 const awaitsDecision = (message: UIMessage) => message.parts.some(part => part.type.startsWith("tool-") && "state" in part && part.state === "approval-requested");
 
 /** The SDK streams the parsed call before needsApproval binds its references and adds the verdict. */
-function showReviewedCalls() {
+function showReviewedCalls(callOrder: string[]) {
   type Part = TextStreamPart<ToolSet>;
   const pending = new Map<string, Extract<Part, { type: "tool-call" }>>();
   return new TransformStream<Part, Part>({
     transform(part, controller) {
+      // Capture the validated sequence before a review or execution can
+      // delay one of the calls. Previews remain independent and live.
+      if (part.type === "tool-call") callOrder.push(part.toolCallId);
       if (part.type === "tool-call" && (part.toolName === "generateImage" || part.toolName === "organizeExternalProjectFile")) {
         pending.set(part.toolCallId, part);
         return;
@@ -113,7 +116,8 @@ const streamError = (error: unknown) => JSON.stringify(apiErrorPayload(normalize
  */
 export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages"> & ({ modelMessages: ModelMessage[]; settleContext?: undefined } | { modelMessages?: undefined; settleContext: () => Promise<Pick<ChatAnswer, "modelMessages" | "partialHistory" | "historyGap">> })): Promise<TurnExecution> {
   let settled: TurnResult | undefined;
-  const onSettled = (result: TurnResult) => { settled = result; };
+  let reordered: string[] | undefined;
+  const onSettled = (result: TurnResult, order?: string[]) => { settled = result; reordered = order; };
   // A fold may be what opens the response, or happen between tool steps
   // or on a provider retry. All use the same transient channel for this turn.
   let announce: (() => void) | undefined;
@@ -163,7 +167,16 @@ export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages
       },
       onError: streamError,
     });
-    return { result, response: createUIMessageStreamResponse({ stream,
+    // The server keeps native items for later tool steps. UI history needs
+    // the display parts only, including while a reply is still streaming.
+    const display = stream.pipeThrough(new TransformStream<UIMessageChunk, UIMessageChunk>({
+      transform(part, controller) {
+        if (!("providerMetadata" in part)) return controller.enqueue(part);
+        const providerMetadata = part.type.startsWith("reasoning-") ? displayReasoningMetadata(part.providerMetadata) : undefined;
+        controller.enqueue({ ...part, providerMetadata });
+      },
+    }));
+    return { result, response: createUIMessageStreamResponse({ stream: display,
       headers: {
         "x-chat-id": params.conversation.chat.id,
         "x-model-id": params.input.modelRef.modelId,
@@ -203,6 +216,7 @@ export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages
           writer.write(item.value);
         }
       }
+      if (reordered) writer.write({ type: "message-metadata", messageMetadata: { toolCallOrder: reordered } });
       publishApprovals(!failure && settled?.outcome === "waiting_approval");
       // Like finish, the SDK's error ends the client reader immediately.
       // Only publish it after persistence has settled the partial answer.
@@ -265,7 +279,8 @@ function endsWhenStopped(signal: AbortSignal) {
   };
 }
 
-async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnResult) => void; organize: (work: () => Promise<string>) => Promise<string> }) {
+async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnResult, order?: string[]) => void; organize: (work: () => Promise<string>) => Promise<string> }) {
+  const callOrder: string[] = [];
   const { input, conversation, toolsEnabled, signal } = params;
   const turn = currentTurn();
   let fittedInstructions = 0;
@@ -351,6 +366,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     });
   }
   const modelTools = toolsEnabled ? await createModelTools({ onStepRecordFailure: () => { unverified = true; },
+    fallbackBudget: fallbackToolBudget(modelRef, preferences),
     conversionSchema: selectedConversionSchema(turnMessage),
     captureParentContext: captureBatch, beforeReview: runtime.requirePermission,
     acceptsReportCursor: (id, search, offset): boolean => stepContext.acceptsReportCursor(id, search, offset),
@@ -470,6 +486,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       return interruptedText;
     },
     beforeSubmit: runtime.requirePermission,
+    onRetry: modelTools?.requireRepeatApproval,
     // Whichever model answers takes the request as it stands — same tools, same
     // messages — and the rest of it is planned for that model's own window: the
     // step it takes over is fitted again, and later steps compact against it.
@@ -498,7 +515,10 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     async wrapStream({ doStream, params: call }) {
       const response = await runtime.recover(doStream,
         async error => toPrompt(await stepContext.recoverFromOverflow(error)),
-        prompt => observed.doStream({ ...call, prompt }));
+        prompt => {
+          modelTools?.requireRepeatApproval();
+          return observed.doStream({ ...call, prompt });
+        });
       // A rejected request never applies an update. Once admitted, preserve
       // its instructions for recovery before the SDK can dispatch a tool.
       try {
@@ -554,7 +574,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
         throw refusal;
       }
       signal.throwIfAborted();
-      const { runIds: previous, ...evidence } = await claimChatApproval(chat.id, input);
+      const { runIds: previous, ...evidence } = await claimChatApproval(chat.id, input, modelTools?.resumeActions);
       progressBoundary = evidence.progressBoundary;
       unverified ||= !!evidence.missingEvidence;
       blocked ||= !!evidence.heldActions;
@@ -690,7 +710,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     // as steady typing rather than jumps; faster than a model writes, so it
     // does not hold the answer back.
     experimental_transform: [
-      showReviewedCalls,
+      () => showReviewedCalls(callOrder),
       smoothStream({ delayInMs: 6, chunking: new Intl.Segmenter(undefined, { granularity: "word" }) }),
       endsWhenStopped(signal),
     ],
@@ -773,6 +793,9 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     onFinish: async ({ responseMessage, isAborted, finishReason }) => {
       steering?.close();
       turn?.beginSettlement?.();
+      const parts = partsInCallOrder(responseMessage.parts, callOrder);
+      const reordered = parts !== responseMessage.parts;
+      if (reordered) responseMessage = { ...responseMessage, parts };
       const aborted = isAborted || signal.aborted;
       // The transcript also includes text emitted before the final tool call.
       const waiting = awaitsDecision(responseMessage);
@@ -785,6 +808,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
         text: finalText, received: heldReports, operations: reportDeliveryOperations(toolItems, responseMessage.parts, records()),
         blocked, unverified: unverified || !!skippedTool || conflictingAnswer });
       if (result.completion && offeredTools.size) result.completion.offeredTools = [...offeredTools];
+      if (result.outcome === "waiting_approval") modelTools?.recordActionModels(toolItems);
       const success = result.outcome === "succeeded";
       const failed = result.outcome === "failed";
       try {
@@ -802,7 +826,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
         await closeRun("failed", "persistence-error").catch(() => console.error("chat.run.close_failed"));
         throw error;
       }
-      params.onSettled(result);
+      params.onSettled(result, reordered ? callOrder : undefined);
       await recordContextCalibration(target.ref, stepContext.observedRatio()).catch(() => console.error("chat.calibration.record.failed"));
       await foldWrites;
       if (success && (body.mode ?? "chat") === "chat") {

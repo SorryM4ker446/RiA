@@ -1354,7 +1354,7 @@ test("an approval keeps the current plan live and only the terminal reply expose
   await page.evaluate(parts => (window as unknown as StreamWindow).approvalStream.emit(0, [
     { type: "start", messageId: "planned" },
     { type: "tool-input-available", toolCallId: "plan", toolName: "updatePlan", input: { items: [{ content: "Create task", status: "in_progress" }] } },
-    { type: "tool-output-available", toolCallId: "plan", output: {} },
+    { type: "tool-output-available", toolCallId: "plan", output: { completed: 0, total: 1, current: "Create task" } },
     ...parts,
     { type: "tool-input-available", toolCallId: "task", toolName: "createTask", input: { title: "Check notes" } },
     { type: "tool-approval-request", toolCallId: "task", approvalId: "decision" },
@@ -1365,6 +1365,7 @@ test("an approval keeps the current plan live and only the terminal reply expose
   const approve = card.getByRole("button", { name: "批准", exact: true });
   await expect(approve).toBeEnabled();
   await expect(row.locator(".task-plan")).toBeVisible();
+  await expect(row.locator(".task-plan")).toContainText("Create task");
   const strip = page.locator(".plan-strip");
   await expect(strip).toBeVisible();
   await expect(row.locator('.answer-sources, .edited-files, [aria-label="删除消息"], [aria-label="重新生成"]')).toHaveCount(0);

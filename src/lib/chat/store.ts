@@ -441,6 +441,7 @@ export async function claimToolApproval(chatId: string, message: UIMessage, hist
   // Resume from the same saved snapshot whose approval we just claimed.
   return {
     runIds: [...new Set([...(persisted.runIds ?? []), ...(persisted.runId ? [persisted.runId] : [])])],
+    priorTools: persisted.tools,
     ...(previous?.missingEvidence ? { missingEvidence: previous.missingEvidence } : {}),
     ...(previous?.heldActions ? { heldActions: previous.heldActions } : {}),
     ...(previous?.offeredTools ? { offeredTools: previous.offeredTools } : {}),
