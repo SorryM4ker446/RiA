@@ -9,7 +9,8 @@ export type LocalToolBatch = "none" | "complete" | "incomplete";
  * SDK treats empty input as {} and validates complete inputs per tool. */
 export function inspectToolBatch(batch: LocalToolBatch, part: Part | LanguageModelV3Content): LocalToolBatch {
   if (batch === "incomplete" || part.type !== "tool-call" || part.providerExecuted) return batch;
-  if (!part.toolName.trim() || (part.input.trim() && !isParsableJson(part.input))) return "incomplete";
+  if (!part.toolCallId?.trim() || !part.toolName?.trim() || typeof part.input !== "string"
+    || (part.input.trim() && !isParsableJson(part.input))) return "incomplete";
   return "complete";
 }
 

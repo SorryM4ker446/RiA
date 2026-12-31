@@ -1,4 +1,5 @@
 import { isContextOverflow } from "@/lib/models/context-overflow";
+import { indexedToolCalls } from "./tool-stream";
 import { z } from "zod";
 import { APICallError, InvalidResponseDataError, type LanguageModelV3, type LanguageModelV3CallOptions, type LanguageModelV3Content, type LanguageModelV3FinishReason, type LanguageModelV3GenerateResult, type LanguageModelV3Prompt, type LanguageModelV3StreamPart, type LanguageModelV3ToolResultOutput, type LanguageModelV3Usage } from "@ai-sdk/provider";
 import { createEventSourceResponseHandler, postJsonToApi, type ParseResult } from "@ai-sdk/provider-utils";
@@ -46,8 +47,6 @@ export function deepSeekBaseURL() {
   if (!override) return DEEPSEEK_BASE_URL;
   return override.replace(/\/+$/, "");
 }
-
-const toolId = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
 
 const completionChunk = z.object({
   id: z.string().nullish(),
@@ -283,14 +282,12 @@ function toTools(options: LanguageModelV3CallOptions, thinking: DeepSeekThinking
     });
   if (tools.length === 0) return undefined;
 
-  // Thinking mode rejects `required` and named choices. Downgrading to `auto`
-  // is the documented-compatible behaviour and keeps the turn going instead of
-  // failing a request the user did not shape.
+  // Thinking mode rejects forced choices. A summary can still keep the
+  // definitions for prefix caching and explicitly forbid new calls.
   const choice = options.toolChoice;
-  const supported = !thinking.enabled && choice && choice.type !== "auto" ? choice : undefined;
-  if (supported?.type === "none") return { tools, tool_choice: "none" as const };
-  if (supported?.type === "required") return { tools, tool_choice: "required" as const };
-  if (supported?.type === "tool") return { tools, tool_choice: { type: "function" as const, function: { name: supported.toolName } } };
+  if (choice?.type === "none") return { tools, tool_choice: "none" as const };
+  if (!thinking.enabled && choice?.type === "required") return { tools, tool_choice: "required" as const };
+  if (!thinking.enabled && choice?.type === "tool") return { tools, tool_choice: { type: "function" as const, function: { name: choice.toolName } } };
   return { tools, tool_choice: "auto" as const };
 }
 
@@ -425,7 +422,6 @@ function createJsonResponseHandler() {
 
 type CompletionEvent = ParseResult<z.infer<typeof completionChunk>>;
 type Output = TransformStreamDefaultController<LanguageModelV3StreamPart>;
-type PendingCall = { id: string; wireId?: string; name: string; input: string[]; started: boolean };
 
 function streamResponse(source: ReadableStream<CompletionEvent>, tools: LanguageModelV3CallOptions["tools"], includeRawChunks = false): ReadableStream<LanguageModelV3StreamPart> {
   let responseId: string | undefined;
@@ -434,18 +430,7 @@ function streamResponse(source: ReadableStream<CompletionEvent>, tools: Language
   let reasoningOpen = false;
   let usage: LanguageModelV3Usage | undefined;
   let finishReason: LanguageModelV3FinishReason | null = null;
-  const toolCalls = new Map<number, PendingCall>();
-  const toolIds = new Set<string>();
-  // The SDK fixes a UI part's tool type at input-start. Even an exact name
-  // can be a prefix of another offered tool, and arguments can arrive first.
-  const names = (tools ?? []).filter(tool => tool.type === "function").map(tool => tool.name).sort();
-  const completeNames = new Set(names.filter((name, i) => !names[i + 1]?.startsWith(name)));
-
-  function startPreview(call: PendingCall, controller: Output) {
-    controller.enqueue({ type: "tool-input-start", id: call.id, toolName: call.name });
-    call.started = true;
-    for (const delta of call.input) controller.enqueue({ type: "tool-input-delta", id: call.id, delta });
-  }
+  const toolCalls = indexedToolCalls(tools);
 
   function emit(parsed: z.infer<typeof completionChunk>, controller: Output) {
     const id = responseId ? undefined : parsed.id ?? undefined;
@@ -462,7 +447,7 @@ function streamResponse(source: ReadableStream<CompletionEvent>, tools: Language
     if (finishReason) {
       // Usage trailers are harmless. Conflicting endings or further output
       // cannot complete a call which already ended with an error.
-      if ((choice.finish_reason && choice.finish_reason !== finishReason.raw)
+      if (choice.finish_reason
         || delta?.content || delta?.reasoning_content || delta?.tool_calls?.length) {
         finishReason = { unified: "error", raw: "invalid-stream-trailer" };
       }
@@ -478,34 +463,7 @@ function streamResponse(source: ReadableStream<CompletionEvent>, tools: Language
       if (!textOpen) { controller.enqueue({ type: "text-start", id: "text-0" }); textOpen = true; }
       controller.enqueue({ type: "text-delta", id: "text-0", delta: delta.content });
     }
-    for (const call of delta?.tool_calls ?? []) {
-      let pending = toolCalls.get(call.index);
-      if (!pending) {
-        // Only this adapter still has the provider index. Assign distinct
-        // ids here so interleaved argument deltas cannot mix in the preview.
-        let id = call.id && toolId.safeParse(call.id).success ? call.id : `call-${call.index}`;
-        while (toolIds.has(id)) id = `call_${crypto.randomUUID()}`;
-        toolIds.add(id);
-        pending = { id, name: "", input: [], started: false };
-        toolCalls.set(call.index, pending);
-      }
-      if (call.id && pending.wireId && pending.wireId !== call.id) {
-        finishReason = { unified: "error", raw: "invalid-tool-id" };
-        return;
-      }
-      if (call.id) pending.wireId = call.id;
-      if (pending.started && call.function?.name) {
-        // This would change a published preview into a different, unoffered tool.
-        finishReason = { unified: "error", raw: "invalid-tool-name" };
-        return;
-      }
-      if (call.function?.name) pending.name += call.function.name;
-      if (call.function?.arguments) {
-        pending.input.push(call.function.arguments);
-        if (pending.started) controller.enqueue({ type: "tool-input-delta", id: pending.id, delta: call.function.arguments });
-      }
-      if (!pending.started && completeNames.has(pending.name)) startPreview(pending, controller);
-    }
+    if (delta?.tool_calls) toolCalls.add(delta.tool_calls, controller);
   }
 
   // A single pipe owns the SSE reader and propagates cancellation and parse
@@ -520,29 +478,12 @@ function streamResponse(source: ReadableStream<CompletionEvent>, tools: Language
       emit(event.value, controller);
     },
     flush(controller) {
-      for (const call of toolCalls.values()) if (!call.started && call.name.trim()) startPreview(call, controller);
-      const started = [...toolCalls.values()].filter(call => call.started).map(call => call.id);
-      closeOpen(controller, { textOpen, reasoningOpen, toolCallIds: started });
-      // An unnamed action cannot be dispatched. Preserve other terminal
-      // reasons, including length, for the owner of the continuation policy.
-      if (started.length !== toolCalls.size && finishReason?.unified === "tool-calls") {
-        finishReason = { unified: "error", raw: finishReason.raw };
-      }
-      const ended = finishReason ?? { unified: "error" as const, raw: "stream-ended-without-finish" };
-      if (ended.unified === "tool-calls") {
-        for (const [, call] of [...toolCalls].sort(([a], [b]) => a - b)) {
-          controller.enqueue({ type: "tool-call", toolCallId: call.id, toolName: call.name, input: call.input.join("") || "{}" });
-        }
-      }
+      if (textOpen) controller.enqueue({ type: "text-end", id: "text-0" });
+      if (reasoningOpen) controller.enqueue({ type: "reasoning-end", id: "reasoning-0" });
+      const ended = toolCalls.finish(controller, finishReason ?? { unified: "error", raw: "stream-ended-without-finish" });
       controller.enqueue({ type: "finish", finishReason: ended, usage: usage ?? toUsage(null) });
     },
   }));
-}
-
-function closeOpen(controller: Output, state: { textOpen: boolean; reasoningOpen: boolean; toolCallIds: string[] }) {
-  if (state.textOpen) controller.enqueue({ type: "text-end", id: "text-0" });
-  if (state.reasoningOpen) controller.enqueue({ type: "reasoning-end", id: "reasoning-0" });
-  for (const id of state.toolCallIds) controller.enqueue({ type: "tool-input-end", id });
 }
 
 export { createDeepSeekChatModel };
