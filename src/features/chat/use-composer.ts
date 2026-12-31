@@ -52,6 +52,7 @@ export function useComposer(options: Options) {
   const toast = useToast();
   const queueInsteadOfSend = modelMode === "chat" && (options.answeringHere || options.answeringThere || options.queueForApproval);
   const canQueue = (draft: ComposerDraft) => session.getSnapshot().startingSend !== "replan" && !session.getSnapshot().sendingUpdate
+    && draft.imageEdit !== null && !draft.imageEdit?.mask
     && !session.isUnconfirmedUpdate(draft) && Boolean(activeChatId) && isConversationReady && queueInsteadOfSend && !choice.tool && !choice.skills.length
     && !session.uploading && (draft.text.trim().length > 0 || draft.attachments.length > 0) && session.getSnapshot().queue.length < MAX_QUEUED;
 
@@ -70,20 +71,21 @@ export function useComposer(options: Options) {
   // changed or removed, and the queue says why instead of seeming stuck.
   const nextQueued = queue[0];
   const review = options.queueNeedsReview && nextQueued?.queuedMode !== "chat";
-  const queueHeldBy: { key: MessageKey; values?: Record<string, string>; review?: boolean } | null = !nextQueued || modelMode !== "chat" ? null
+  const queueHeldBy: { key: MessageKey; values?: Record<string, string>; review?: boolean; confirmable?: boolean } | null = !nextQueued || modelMode !== "chat" ? null
     : nextQueued.steeringId ? { key: "chat.queue.unconfirmed" }
-    : nextQueued.held === "failed" ? { key: "chat.queue.heldFailed" }
+    : nextQueued.held === "failed" || nextQueued.imageEdit === null || nextQueued.imageEdit?.mask ? { key: "chat.queue.heldFailed" }
     : !selectedModel ? { key: "chat.queue.heldNoModel", review }
     : nextQueued.attachments.some((part: UploadableFilePart) => part.mediaType.startsWith("image/")) && !selectedModelInfo?.supportsImageInput
-      ? { key: "chat.queue.heldNoImages", values: { modelId: selectedModel.modelId }, review }
-      : review ? { key: "chat.queue.reviewAfterModeChange" } : null;
+      ? { key: selectedModelInfo ? "chat.queue.heldNoImages" : "chatState.imageInputUnverified", values: { modelId: selectedModel.modelId }, review }
+    : !selectedModelInfo ? { key: "chat.queue.reviewUnverifiedModel", values: { modelId: selectedModel.modelId }, confirmable: true }
+    : review ? { key: "chat.queue.reviewAfterModeChange", confirmable: true } : null;
   const queueHeld = queueHeldBy !== null;
   const canSendNext = Boolean(activeChatId && nextQueued && !nextQueued.held && !options.sendingQueuedId && !options.queueForApproval && !options.queueSelectionPending &&
     !isPending && !options.isDocumentScopeSaving && !options.answeringThere && !options.awaitingApprovalThere &&
     isConversationReady && options.isHistoryReady && modelMode === "chat");
   // A single-model or template-bound conversation may have no other model
   // to select. Confirm just the displayed head, via the ordinary queue send.
-  const confirmQueued = canSendNext && queueHeldBy?.key === "chat.queue.reviewAfterModeChange"
+  const confirmQueued = canSendNext && queueHeldBy?.confirmable
     ? () => void options.onSubmit({ queued: nextQueued }) : undefined;
   // The next queued message goes once the conversation is free. It leaves the
   // queue only once it is actually on its way (sending takes it out).

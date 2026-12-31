@@ -3,7 +3,8 @@ import { useLocale } from "@/lib/locale/client";
 import { skillText } from "@/lib/plugins/display";
 import { toolText } from "@/tools/display";
 import { t, tf } from "@/lib/locale";
-import { modelRefKey } from "@/lib/models/preferences-schema";
+import { isModelModeAvailable, modelRefKey } from "@/lib/models/preferences-schema";
+import { isModelSelectable, modelChoiceLabels } from "@/features/models/model-label";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -16,7 +17,7 @@ import {
 import { useOpenSettings } from "@/features/settings/settings-context";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { CHAT_ATTACHMENT_TYPES, DOCUMENT_ATTACHMENT_TYPES, IMAGE_MEDIA_TYPES, imageModelUnavailable } from "@/lib/media/limits";
+import { CHAT_ATTACHMENT_TYPES, DOCUMENT_ATTACHMENT_TYPES, IMAGE_MEDIA_TYPES } from "@/lib/media/limits";
 import { cn } from "@/lib/utils/cn";
 import { useToast } from "@/components/ui/toast";
 import { isTextDraft } from "./conversation-session";
@@ -37,8 +38,9 @@ import { ModelMode } from "@/features/chat/page-utils";
 import type { ModelLibraryItem } from "@/lib/models/preferences-schema";
 import { ContextUsage } from "@/features/chat/context-usage";
 import { ApprovalRulePicker } from "@/features/chat/approval-rule-picker";
+import { ImageOptionsPicker } from "@/features/chat/image-options-picker";
 import { COMPACT_CONTEXT_TOOL } from "@/lib/chat/compact-context";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentPropsWithRef, type ReactNode, type UIEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentPropsWithRef, type ReactNode, type UIEvent } from "react";
 import { pendingQuestion } from "./question-card";
 import { TASK_DEFAULT_MODEL } from "@/features/chat/types";
 
@@ -55,6 +57,8 @@ const noSubscription = () => () => {};
 function useRememberedModelLabel(mode: ModelMode, loading: boolean) {
   return useSyncExternalStore(noSubscription, () => { if (!loading) return ""; try { return window.localStorage.getItem(modelLabelKey(mode)) ?? ""; } catch { return ""; } }, () => "");
 }
+
+const EMPTY_LIBRARY: ModelLibraryItem[] = [];
 
 type Props = Pick<
   ChatState,
@@ -103,6 +107,10 @@ type Props = Pick<
   | "onComposerDrop"
   | "removeAttachmentAt"
   | "attachmentNames"
+  | "imageOptions"
+  | "setImageOptions"
+  | "maskIndex"
+  | "maskBlocked"
   | "activeChat"
   | "selectedModel"
   | "selectedModelInfo"
@@ -130,15 +138,20 @@ export function Composer(props: Props) {
   const { activeChat, activeChatId, modelMode, selectedModelInfo, choice, removeTool, setToolFormat, attachments,
     queuedMessages, queueHeldBy, editQueued, removeQueued, toolCatalogError, removeAttachmentAt, isUploadingAttachments,
     messages, setInput, onAttachmentInputChange, fileInputRef, attachmentNames, selectedModel, defaultChatModel,
-    onModeSelect, onModelSelect, modelLibrary, isModelMenuOpen, setIsModelMenuOpen, setApprovalRule, isApprovalSaving,
+    onModeSelect, onModelSelect, isModelMenuOpen, setIsModelMenuOpen, setApprovalRule, isApprovalSaving,
     isLoadingChats, isLoadingPreferences, isConversationReady, isPending, setToolDocument, freedByCompaction } = props;
   useLocale();
   const isDocumentTool = modelMode === "chat" && DOCUMENT_TOOLS.has(choice.tool?.id ?? "");
+  const hasReference = attachments.some(file => file.mediaType.startsWith("image/"));
+  const imageModeLabel = t(hasReference ? "chat.toolbar.modeReference" : "chat.toolbar.modeImage");
   const isConvertTool = modelMode === "chat" && choice.tool?.id === "convertDocument";
   const allowedToolIds = activeChat?.assistantConfig?.tools;
   // A task's conversation that names no model follows the default chat model.
   const followsDefault = modelMode === "chat" && Boolean(activeChat?.task) && !activeChat?.task?.model;
-  const defaultModelName = (defaultChatModel && modelLibrary.find(model => modelRefKey(model) === modelRefKey(defaultChatModel))?.name) ?? defaultChatModel?.modelId ?? t("chat.toolbar.modelNone");
+  const modelLibrary = props.modelLibrary ?? EMPTY_LIBRARY;
+  const choiceLabel = useMemo(() => modelChoiceLabels(modelLibrary, modelMode), [modelLibrary, modelMode]);
+  const defaultItem = defaultChatModel && modelLibrary.find(model => modelRefKey(model) === modelRefKey(defaultChatModel));
+  const defaultModelName = defaultItem ? choiceLabel(defaultItem) : defaultChatModel?.modelId ?? t("chat.toolbar.modelNone");
   const modelCanCallTools = selectedModelInfo?.supportsTools !== false;
   const openSettings = useOpenSettings();
   // A tool the model would have to call goes with a model that cannot, as it does with a template that does not allow it.
@@ -160,8 +173,10 @@ export function Composer(props: Props) {
     if (result && !result.canceled && draftOwner.current === activeChatId) setInput(current => `${current}${current ? "\n" : ""}${result.path}`);
   }
   const rememberedModelLabel = useRememberedModelLabel(modelMode, isLoadingPreferences);
+  const selectedItem = selectedModel && modelLibrary.find(model => modelRefKey(model) === modelRefKey(selectedModel) && model.modes.includes(modelMode));
   const modelLabel = !selectedModel ? t("chat.toolbar.modelNone")
-    : modelLibrary.find(model => modelRefKey(model) === modelRefKey(selectedModel) && model.modes.includes(modelMode))?.name ?? tf("chat.toolbar.modelUnavailable", { modelId: selectedModel.modelId });
+    : selectedItem ? choiceLabel(selectedItem)
+    : props.modelLibrary ? tf("chat.toolbar.modelUnavailable", { modelId: selectedModel.modelId }) : selectedModel.modelId;
   const taskDefaultLabel = tf("chat.toolbar.taskDefaultModel", { name: defaultModelName });
   const modelHintLabel = followsDefault ? taskDefaultLabel
     : isLoadingPreferences ? rememberedModelLabel : selectedModel ? modelLabel : "";
@@ -187,6 +202,10 @@ export function Composer(props: Props) {
       <QueuedMessages steering={props.canStop && isConversationReady ? props.steering : undefined}
         sendingQueuedId={props.sendingQueuedId} sendingUpdate={props.sendingUpdate} steerQueued={props.steerQueued}
         queuedMessages={queuedMessages} queueHeldBy={queueHeldBy} confirmQueued={props.confirmQueued} editQueued={editQueued} removeQueued={removeQueued} />
+      {props.maskBlocked && <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-warning">
+        <span className="min-w-0 flex-1 basis-48">{t("chat.imageOptions.maskBlocked")}</span>
+        <Button size="sm" variant="outline" onClick={() => props.setImageOptions({})}>{t("chat.imageOptions.unmark")}</Button>
+      </div>}
       {modelMode === "chat" && toolCatalogError ? (
         <p className="text-[11px] text-warning">
           {tf("chat.composer.toolCatalogError", { detail: toolCatalogError })}
@@ -197,7 +216,8 @@ export function Composer(props: Props) {
       ) : null}
     </>}
     attachmentRow={<Reveal className="composer-attachments-reveal">{attachments.length || isUploadingAttachments
-      ? <ComposerAttachments attachments={attachments} removeAttachmentAt={removeAttachmentAt} isUploadingAttachments={isUploadingAttachments} /> : null}</Reveal>}>
+      ? <ComposerAttachments attachments={attachments} imageOptions={props.imageOptions} maskIndex={props.maskIndex}
+        removeAttachmentAt={removeAttachmentAt} isUploadingAttachments={isUploadingAttachments} /> : null}</Reveal>}>
     <TooltipProvider delayDuration={300} disableHoverableContent><div className="composer-controls flex min-w-0 flex-1 flex-wrap items-center">
       <Tooltip><TooltipTrigger asChild>
         <Button type="button" variant="ghost" size="icon-sm" className="size-7 shrink-0 text-muted-foreground"
@@ -229,19 +249,21 @@ export function Composer(props: Props) {
         value={modelMode}
       >
         <Tooltip><TooltipTrigger asChild><SelectTrigger
-          aria-label={t("chat.toolbar.modeChat")}
+          aria-label={modelMode === "image" ? imageModeLabel : t("chat.toolbar.modeChat")}
           variant="ghost"
           size="sm"
           className="composer-control w-auto"
         >
           <SelectValue />
-        </SelectTrigger></TooltipTrigger><TooltipContent side="top">{t("chat.composer.modeHint")}</TooltipContent></Tooltip>
+        </SelectTrigger></TooltipTrigger><TooltipContent side="top">
+          {t(hasReference ? "chat.composer.referenceModeHint" : "chat.composer.modeHint")}
+        </TooltipContent></Tooltip>
         <SelectContent>
           <SelectItem value="chat">
             {t("chat.toolbar.modeChat")}
           </SelectItem>
           <SelectItem value="image">
-            {t("chat.toolbar.modeImage")}
+            {imageModeLabel}
           </SelectItem>
         </SelectContent>
       </Select>}
@@ -270,19 +292,12 @@ export function Composer(props: Props) {
           : t("chat.toolbar.modelSelectLabel")}</TooltipContent></Tooltip>
         <SelectContent>
           {activeChat?.task && modelMode === "chat" ? <>
-            <SelectItem value={TASK_DEFAULT_MODEL}>{taskDefaultLabel}</SelectItem>
+            <SelectItem value={TASK_DEFAULT_MODEL} disabled={!!defaultItem && !isModelModeAvailable(defaultItem, "chat")}>{taskDefaultLabel}</SelectItem>
             <SelectSeparator />
           </> : null}
-          {!followsDefault && selectedModel &&
-          !modelLibrary.some(
-            (model) =>
-              modelRefKey(model) === modelRefKey(selectedModel) &&
-              model.modes.includes(modelMode),
-          ) ? (
-            <SelectItem value={modelRefKey(selectedModel)}>
-              {tf("chat.toolbar.modelUnavailable", {
-                modelId: selectedModel.modelId,
-              })}
+          {!followsDefault && selectedModel && !selectedItem ? (
+            <SelectItem value={modelRefKey(selectedModel)} disabled>
+              {modelLabel}
             </SelectItem>
           ) : null}
           {modelLibrary
@@ -293,15 +308,18 @@ export function Composer(props: Props) {
               <SelectItem
                 key={modelRefKey(model)}
                 value={modelRefKey(model)}
-                disabled={modelMode === "image" && !!imageModelUnavailable(model.imageConstraints, model.endpointImageInput)}
+                disabled={!isModelSelectable(model, modelMode)}
               >
-                {model.name}
+                {choiceLabel(model)}
               </SelectItem>
             ))}
           <SelectSeparator />
           <SelectItem value={ADD_MODEL}>{t("chat.modelHint.addMenuItem")}</SelectItem>
         </SelectContent>
       </Select>}
+      {props.imageOptions && <ImageOptionsPicker key={JSON.stringify([props.session.id, selectedModel?.modelId])}
+        options={props.imageOptions} attachments={attachments} onChange={props.setImageOptions}
+        disabled={isPending || isLoadingPreferences || !isConversationReady || isUploadingAttachments} />}
       {isDocumentTool ? (
         <DocumentToolBar
           document={choice.document}
@@ -353,7 +371,7 @@ function DraftForm({
   loadToolCatalog, assistants, applyAssistant, canApplyAssistant, setInput, insertWorkspaceReference,
   handleTextareaKeyDown, onTextareaPaste, textareaRef, activeChatId, activeChat, selectedModelInfo,
   isDraggingFiles, onComposerDragOver, onComposerDragLeave, onComposerDrop, canQueue, queueMessage,
-  attachingImageKey, placeholder, isDocumentTool, before, attachmentRow, children,
+  attachingImageKey, placeholder, isDocumentTool, before, attachmentRow, children, maskBlocked,
 }: Props & { placeholder: string; isDocumentTool: boolean; before: ReactNode; attachmentRow: ReactNode; children: ReactNode }) {
   const readDraft = () => session.getSnapshot().draft;
   const draft = useSyncExternalStore(session.subscribe, readDraft, readDraft);
@@ -548,7 +566,7 @@ function DraftForm({
               size="icon"
               className="rounded-full"
               // A picture being added from the conversation joins this message; sending waits for it.
-              disabled={isPending || !!sendingQueuedId || unconfirmed || !isConversationReady || isDocumentScopeSaving || !canSend || Boolean(attachingImageKey)}
+              disabled={isPending || !!sendingQueuedId || unconfirmed || !isConversationReady || isDocumentScopeSaving || !canSend || maskBlocked || Boolean(attachingImageKey)}
               type="submit"
             >
               <ArrowUp aria-hidden="true" strokeWidth={2.25} />

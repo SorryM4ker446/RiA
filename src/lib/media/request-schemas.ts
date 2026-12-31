@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { IMAGE_MEDIA_TYPES, MEDIA_LIMITS } from "./limits";
-import { imageAspectRatioSchema } from "./generation-recipe";
+import { imageAspectRatioSchema, openAIImageFields } from "./generation-recipe";
 import { modelRefSchema } from "@/lib/models/preferences-schema";
 
 export const imageReference = z.strictObject({
@@ -13,5 +13,6 @@ export const imageRequestSchema = z.strictObject({
   prompt: z.string().trim().max(4000).default(""),
   model: modelRefSchema.optional(),
   inputImages: z.array(imageReference).max(MEDIA_LIMITS.referenceCount).default([]),
+  ...openAIImageFields,
   aspectRatio: imageAspectRatioSchema.optional(),
-}).refine((body) => Boolean(body.prompt || body.inputImages.length), "prompt or inputImages is required");
+}).refine(body => body.maskIndex === undefined || body.maskIndex < body.inputImages.length, "mask requires a source image").refine((body) => Boolean(body.prompt || body.inputImages.length), "prompt or inputImages is required");

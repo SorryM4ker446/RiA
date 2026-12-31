@@ -5,6 +5,7 @@ import { CircleAlert, Cpu, MessageCircleQuestionMark, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Reveal } from "@/components/ui/reveal";
 import { useOpenSettings } from "@/features/settings/settings-context";
+import type { ModelHint } from "./preferences";
 import { cn } from "@/lib/utils/cn";
 
 /** A send stopped in the composer before anything was requested. */
@@ -12,8 +13,8 @@ export type InputNotice = { key: MessageKey; values?: Record<string, string> };
 
 /**
  * What stands between the user and sending, said once, above the composer.
- * The model comes first: add one when this mode has none, or choose one after a
- * send was tried without. Otherwise, why the last send stayed in the composer.
+ * The model comes first, including a saved destination that is no longer
+ * available. Otherwise, explain why the last send stayed in the composer.
  * Both are guidance rather than errors, because nothing was requested, and they
  * fold away once the cause is dealt with.
  *
@@ -21,7 +22,7 @@ export type InputNotice = { key: MessageKey; values?: Record<string, string> };
  * does not sit on top of it and closing the menu does not move the composer.
  */
 export function ComposerNotice({ modelHint, notice, imageQuestion = false, dimmed, onChooseModel, onDismiss, onSwitchToChat }: {
-  modelHint: "add" | "choose" | null;
+  modelHint: ModelHint | null;
   notice: InputNotice | null;
   /** The image mode holds text that reads as a question, which it would draw rather than answer. */
   imageQuestion?: boolean;
@@ -33,10 +34,10 @@ export function ComposerNotice({ modelHint, notice, imageQuestion = false, dimme
   useLocale();
   const openSettings = useOpenSettings();
   const content = modelHint ? <>
-    <span className="flex min-w-0 items-center gap-2 text-muted-foreground"><Cpu aria-hidden="true" className="size-4 shrink-0" />{t(modelHint === "add" ? "chat.modelHint.add" : "chat.modelHint.choose")}</span>
-    <Button size="sm" variant="ghost" className="shrink-0" onClick={() => modelHint === "add" ? openSettings("models") : onChooseModel()}>
-      {t(modelHint === "add" ? "chat.modelHint.addAction" : "chat.modelHint.chooseAction")}
-    </Button>
+    <span className="flex min-w-0 items-center gap-2 text-muted-foreground"><Cpu aria-hidden="true" className="size-4 shrink-0" /><span className="min-w-0 [overflow-wrap:anywhere]">{modelHint.text}</span></span>
+    {modelHint.action ? <Button size="sm" variant="ghost" className="shrink-0" onClick={() => modelHint.action === "add" ? openSettings("models") : onChooseModel()}>
+      {t(modelHint.action === "add" ? "chat.modelHint.addAction" : "chat.modelHint.chooseAction")}
+    </Button> : null}
   </> : notice ? <>
     <span className="flex min-w-0 items-center gap-2 text-muted-foreground"><CircleAlert aria-hidden="true" className="size-4 shrink-0" />{notice.values ? tf(notice.key, notice.values) : t(notice.key)}</span>
     <Button size="icon" variant="ghost" className="size-7 shrink-0" aria-label={t("chatPage.dismissError")} onClick={onDismiss}><X aria-hidden="true" className="size-4" /></Button>

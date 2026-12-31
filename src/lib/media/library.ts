@@ -9,6 +9,7 @@ import { getMediaAsset } from "@/lib/media/storage";
 import { mediaUrl } from "@/lib/media/message-codec";
 import { readGenerationRecipe, recipeModelRef } from "@/lib/media/generation-recipe";
 import { modelInLibrary } from "@/lib/models/preferences";
+import { providerNameOf } from "@/lib/models/provider-errors";
 import { imageConstraintError } from "./limits";
 
 const filters = z.strictObject({ type: z.enum(["all", "image", "video"]).default("all"), kind: z.enum(["all", "attachment", "generated-image", "generated-video"]).default("all"), usage: z.enum(["all", "referenced", "unused"]).default("all") });
@@ -54,10 +55,12 @@ export async function getMediaDetail(id: string) {
       const ids = [...new Set(recipe.inputImages.map(image => image.assetId))];
       if (await db.mediaAsset.count({ where: { id: { in: ids }, deletedAt: null } }) !== ids.length) regenerationUnavailable = t("lib.media.regenerateRefsGone");
       else if (ids.length > 0 && model.endpointImageInput !== true) regenerationUnavailable = t("lib.media.regenerateNoEndpoint");
-      else regenerationUnavailable = imageConstraintError(model.imageConstraints, recipe.inputImages.length);
+      else regenerationUnavailable = imageConstraintError(model.imageConstraints, recipe.inputImages.length - (recipe.maskIndex !== undefined ? 1 : 0));
     }
   }
+  const modelProvider = asset.modelProvider ?? (recipe ? recipeModelRef(recipe).providerId : null);
   return { id: asset.id, url: mediaUrl(id), mediaType: asset.mediaType, byteSize: asset.byteSize, kind: asset.kind, modelId: asset.modelId, description: asset.description, createdAt: asset.createdAt, generation: recipe,
+    modelProvider, modelProviderName: providerNameOf(modelProvider ?? undefined) ?? modelProvider,
     sourceChat: source, references: references.map(ref => ({ messageId: ref.message.id, chat: ref.message.chat })), usedByGenerations: consumers.map(ref => ref.assetId),
     messageReferenceCount: count._count.references, generationReferenceCount: count._count.usedByGenerations, regenerationUnavailable };
 }

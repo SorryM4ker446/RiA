@@ -63,9 +63,16 @@ export async function generateStoredImage(value: unknown, signal: AbortSignal, {
   if (assets.length + local.length > MEDIA_LIMITS.referenceCount || local.reduce((total, image) => total + image.bytes.byteLength, assets.reduce((total, asset) => total + asset.byteSize, 0)) > MEDIA_LIMITS.referenceBytes) {
     throw new ApiError({ code: "PAYLOAD_TOO_LARGE", message: t("server.localContent.imageBudget") });
   }
-  const { candidates, primaryKey, incompatibility } = await imageGenerationModels(assets.length + local.length, body.model, allowFallback, preferences);
+  const { quality, outputFormat, maskIndex } = body;
+  const specific = Boolean(quality || outputFormat || maskIndex !== undefined);
+  const { candidates, primaryKey, incompatibility } = await imageGenerationModels(
+    assets.length + local.length - (maskIndex !== undefined ? 1 : 0), body.model, allowFallback && !specific, preferences);
+  if (specific && candidates[0].providerId !== "openai") {
+    throw new ApiError({ code: "VALIDATION_ERROR", message: t("settings.gateway.unsupportedOptions") });
+  }
   let model = candidates[0];
   const bytes = [...await Promise.all(assets.map(readMediaAsset)), ...local.map(image => image.bytes)];
+  const mask = maskIndex === undefined ? undefined : bytes.splice(maskIndex, 1)[0];
   const access = attemptAccess(local.length ? async () => {
     for (const image of local) await image.verify();
     await beforeSubmit?.();
@@ -80,6 +87,7 @@ export async function generateStoredImage(value: unknown, signal: AbortSignal, {
     const started = Date.now();
     const admission = await beginModelAttempt({ mode: "image", ref: model, prompt: body.prompt, fallback: usedFallback, source: "media", background, signal: callSignal });
     const rates = admission.rate;
+    let measurement: ImageResponseError["measurement"] | undefined;
     try {
       const validateModel = (authorizedModel: Parameters<typeof incompatibility>[0]) => {
         const issue = incompatibility(authorizedModel);
@@ -88,37 +96,43 @@ export async function generateStoredImage(value: unknown, signal: AbortSignal, {
       callSignal.throwIfAborted();
       const generated = await generateImage({
         model: getImageModel(model, validateModel, access.beforeSubmit), n: 1, abortSignal: callSignal, maxRetries: 0,
-        prompt: bytes.length ? { images: bytes, ...(body.prompt ? { text: body.prompt } : {}) } : body.prompt,
+        prompt: bytes.length ? { images: bytes, mask, ...(body.prompt ? { text: body.prompt } : {}) } : body.prompt,
+        ...(specific ? { providerOptions: { openai: { ...(quality && { quality }), ...(outputFormat && { outputFormat }) } } } : {}),
         ...(body.aspectRatio ? { aspectRatio: body.aspectRatio } : {}),
       });
+      measurement = { usage: generated.usage, providerMetadata: generated.providerMetadata };
+      callSignal.throwIfAborted();
       // Once an image has arrived it may already be billed. A malformed
       // success must retain its measured cost and must not start a fallback.
       try {
         validateMediaBytes(generated.image.uint8Array, generated.image.mediaType, MEDIA_LIMITS.generatedImageBytes);
       } catch {
-        throw new ImageResponseError(200, { usage: generated.usage, providerMetadata: generated.providerMetadata });
+        throw new ImageResponseError(200, measurement, true);
       }
       output = generated.image;
       await recordModelAttempt({ attemptId: admission.id, source: "media", mode: "image", modelId: model.modelId, modelProvider: model.providerId, started, usage: generated.usage, metadata: generated.providerMetadata, fallback: usedFallback, rate: rates });
       break;
     } catch (error) {
-      const measurement = error instanceof ImageResponseError ? error.measurement : undefined;
+      if (error instanceof ImageResponseError) measurement = error.measurement;
       await recordModelAttempt({ attemptId: admission.id, source: "media", mode: "image", modelId: model.modelId, modelProvider: model.providerId,
-        started, error, fallback: usedFallback, usage: measurement?.usage, metadata: measurement?.providerMetadata });
+        started, error: callSignal.aborted ? callSignal.reason : error, fallback: usedFallback,
+        usage: measurement?.usage, metadata: measurement?.providerMetadata, rate: rates });
+      callSignal.throwIfAborted();
       if (!access.canFallback()) throw error;
       if (measurement && (usageCost("image", measurement.usage, measurement.providerMetadata).costUsd ?? 0) > 0) {
         throw new ApiError({ code: "UPSTREAM_FAILED", message: t("lib.media.chargedNoImage") });
       }
       if (error instanceof ImageResponseError && error.billingUncertain) {
-        if (error.statusCode && error.statusCode >= 400 && error.statusCode < 500) throw describeProviderFailure(error, providerNameOf(model.providerId));
         throw new ApiError({ code: "UPSTREAM_FAILED", message: t("lib.media.imageChargeUnknown") });
       }
       // A rejected key or a delisted model says so, and where to fix it, instead of "try again later".
       if (attempt + 1 === candidates.length || !canFallback(error, callSignal)) throw describeProviderFailure(error, providerNameOf(model.providerId));
     }
   }
+  callSignal.throwIfAborted();
   if (!output) throw new ApiError({ code: "UPSTREAM_FAILED", message: t("lib.media.noOutput") });
   const recipe: GenerationRecipe = {
+    ...(quality && { quality }), ...(outputFormat && { outputFormat }), ...(maskIndex !== undefined && { maskIndex }),
     version: 1, type: "image", modelId: model.modelId, modelProvider: model.providerId, prompt: body.prompt,
     inputImages: assets.map(asset => ({ assetId: asset.id, mediaType: asset.mediaType as GenerationRecipe["inputImages"][number]["mediaType"] })),
     ...(body.aspectRatio ? { aspectRatio: body.aspectRatio } : {}),

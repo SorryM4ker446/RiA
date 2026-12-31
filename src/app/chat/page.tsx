@@ -118,6 +118,9 @@ export default function ChatPage() {
                           {t(errorFix === "apiKeys" ? "chatPage.openApiKeys" : "chatPage.openModels")}
                         </Button>
                       ) : null}
+                      {chat.retryModels ? (
+                        <Button size="sm" type="button" disabled={chat.isLoadingPreferences} onClick={chat.retryModels}>{t("chatPrefs.reloadModels")}</Button>
+                      ) : null}
                       {chat.retryConversation ? (
                         <Button size="sm" type="button" onClick={chat.retryConversation}>{t("chatState.reloadConversation")}</Button>
                       ) : <Button size="sm" type="button" variant="outline" onClick={() => { setPageError(null); clearError(); clearPreferencesError(); }}>

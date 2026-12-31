@@ -1,5 +1,6 @@
 import { canSteerText, steeringRequest, type SteeringSnapshot } from "@/lib/chat/steering";
 import { workspaceFetch } from "@/lib/workspace-client";
+import { partsInCallOrder } from "@/lib/ai/ui-message";
 import { Chat } from "@ai-sdk/react";
 import { readTurn, type ReadConnection, type TurnTransport } from "./turn-reader";
 import { chatQueueKey, NEW_CONVERSATION_DRAFT } from "../../../electron/chat-draft-policy";
@@ -12,6 +13,7 @@ import { completedChatFinish } from "@/lib/chat/finish-reason";
 import { t } from "@/lib/locale";
 import { chatStorage, ComposerEdits, mutateChatStorage, type ChatStorage, type ChatStorageChange, type StoredVersion } from "./chat-storage";
 import { holdSubmissionLock, withSubmissionLock } from "./submission-lock";
+import { adjustImageEdit, imageEditSchema, type ImageEdit } from "./image-draft";
 import { workspaceReferenceText, workspaceReferencesSchema, type WorkspaceReference } from "@/lib/project-files/reference-schema";
 
 /*
@@ -42,7 +44,7 @@ export type QueuedMessage = ComposerDraft & {
   steeringTarget?: string; steeringId?: string;
 };
 /** What the message box holds. */
-export type ComposerDraft = { text: string; attachments: UploadableFilePart[]; workspaceReferences?: WorkspaceReference[] };
+export type ComposerDraft = { text: string; attachments: UploadableFilePart[]; workspaceReferences?: WorkspaceReference[]; imageEdit?: ImageEdit };
 /** As with a regular send, a deleted @ token no longer carries a reference. */
 export function isTextDraft(draft: ComposerDraft) {
   return !draft.attachments.length && !draft.workspaceReferences?.some(ref => draft.text.includes(workspaceReferenceText(ref.path)));
@@ -123,6 +125,7 @@ const QUEUE_STORAGE_KEY = "ria.chat.queue";
 const DAMAGED_QUEUE_KEY = "ria.chat.damaged-queue";
 const sameDraft = (a: ComposerDraft, b: ComposerDraft) => a.text === b.text
   && JSON.stringify(a.attachments) === JSON.stringify(b.attachments)
+  && JSON.stringify(a.imageEdit) === JSON.stringify(b.imageEdit)
   && JSON.stringify(a.workspaceReferences) === JSON.stringify(b.workspaceReferences);
 /** Enough to keep writing; the queue is not a place to park a backlog. */
 export const MAX_QUEUED = 10;
@@ -158,6 +161,7 @@ const submissionPrefix = (chatId: string) => `ria.chat.submission.${encodeURICom
 function validQueueEntry(item: QueuedMessage) {
   return typeof item?.id === "string" && typeof item.text === "string" && Array.isArray(item.attachments)
     && item.attachments.every(isUploadablePart)
+    && (item.imageEdit == null || imageEditSchema.safeParse(item.imageEdit).success)
     && (item.workspaceReferences === undefined || workspaceReferencesSchema.safeParse(item.workspaceReferences).success)
     && ((item.steeringTarget === undefined && item.steeringId === undefined) || (item.held === "failed" &&
       steeringRequest.safeParse({ target: item.steeringTarget, id: item.steeringId, text: item.text }).success))
@@ -572,6 +576,13 @@ export class ConversationSession {
       },
       onFinish: ({ messages, message, isAbort, isError, isDisconnect, finishReason }) => {
         let last = messages.at(-1);
+        if (last?.role === "assistant" && last.id === message.id) {
+          const { toolCallOrder, ...metadata } = (last.metadata ?? {}) as Record<string, unknown>;
+          if (toolCallOrder) {
+            last = { ...last, parts: partsInCallOrder(last.parts, toolCallOrder), metadata };
+            this.chat.messages = [...messages.slice(0, -1), last];
+          }
+        }
         // A receipt confirms the question only. A stream may close cleanly
         // before the reply, or halfway through it, without a finish reason.
         this.missingResult = !isAbort && !isError && finishReason === undefined;
@@ -689,7 +700,8 @@ export class ConversationSession {
   /** Recreate the receipt only from the exact stored draft. Keep it out of
    * the editable fields, so a later edit cannot inherit the old identity. */
   private restoredDraft(stored: ReturnType<typeof readChatDraft>): ComposerDraft {
-    const draft = stored ? { text: stored.text, attachments: stored.attachments, workspaceReferences: stored.workspaceReferences } : EMPTY_DRAFT;
+    const draft = stored ? { text: stored.text, attachments: stored.attachments, workspaceReferences: stored.workspaceReferences,
+      ...(stored.imageEdit !== undefined && { imageEdit: stored.imageEdit }) } : EMPTY_DRAFT;
     this.updateRequest = stored?.pendingUpdate ? { ...stored.pendingUpdate, draft } : undefined;
     return draft;
   }
@@ -772,6 +784,7 @@ export class ConversationSession {
   leaveComposer() {
     this.flushEdits();
     if (this.disposed) return false;
+    if (!this.hasDraft && !this.state.directOperation && this.state.draft.imageEdit) this.set({ draft: EMPTY_DRAFT });
     const retry = this.retryId && this.state.queue.find(item => item.id === this.retryId && item.held === "failed");
     if (retry && !matchesQueueVersion(retry, this.persistedQueue.get(retry))) {
       // A failed write may now succeed at the hand-off. Recheck the old
@@ -812,8 +825,15 @@ export class ConversationSession {
   setDraft(change: ComposerDraft | ((current: ComposerDraft) => ComposerDraft), options: { typed?: boolean; restoredId?: string; persist?: boolean; storedValue?: string | null } = {}) {
     if (this.disposed) return;
     const previous = this.state.draft;
-    const draft = typeof change === "function" ? change(previous) : change;
-    if (draft.text === previous.text && draft.attachments === previous.attachments && draft.workspaceReferences === previous.workspaceReferences) return;
+    let draft = typeof change === "function" ? change(previous) : change;
+    if (draft.imageEdit !== undefined && draft.imageEdit === previous.imageEdit && draft.attachments !== previous.attachments) {
+      draft = { ...draft, imageEdit: adjustImageEdit(draft.imageEdit, previous.attachments, draft.attachments) };
+    }
+    if (draft.text === previous.text && draft.attachments === previous.attachments && draft.workspaceReferences === previous.workspaceReferences) {
+      if (draft.imageEdit === previous.imageEdit) return;
+      // A selection in an otherwise empty composer is not a draft to store or transfer.
+      if (!this.hasDraft) { this.set({ draft }); return; }
+    }
     if (!this.state.sendingUpdate) this.updateRequest = undefined;
     if (options.typed !== false) this.typedHere = true;
     this.restoredId = options.restoredId;
@@ -973,7 +993,7 @@ export class ConversationSession {
       const otherDrafts = [existing, target.hasDraft ? target.state.draft : null].filter((item): item is ComposerDraft => item !== null && !sameDraft(item, draft));
       if (otherDrafts.length && ((!this.typedHere && !explicit) || !storage.atomic)) return false;
       replaced = otherDrafts.filter((item, index) => !otherDrafts.slice(0, index).some(other => sameDraft(other, item)))
-        .map(({ text, attachments, workspaceReferences }) => ({ id: crypto.randomUUID(), text, attachments, workspaceReferences, held: "failed" }));
+        .map(({ text, attachments, workspaceReferences, imageEdit }) => ({ id: crypto.randomUUID(), text, attachments, workspaceReferences, imageEdit, held: "failed" }));
     } catch { return false; }
     const stored = target.setQueue(queue => replaced.length ? [...replaced, ...queue] : queue, storage => {
       const current = draftSnapshot(storage, target.storageId);
@@ -1060,6 +1080,7 @@ export class ConversationSession {
   queueDraft() {
     if (this.uploading || this.isUnconfirmedUpdate(this.state.draft)) return false;
     const draft = this.state.draft;
+    if (draft.imageEdit === null || draft.imageEdit?.mask) return false;
     const release = this.draftRelease();
     const queued: QueuedMessage = { ...draft, id: crypto.randomUUID(), queuedMode: "chat", text: draft.text.trim(), attachments: [...draft.attachments] };
     if (release && !chatStorage().atomic) {
@@ -1107,8 +1128,8 @@ export class ConversationSession {
         this.set({ queue: this.state.queue.filter(entry => entry !== item) });
         return true;
       }
-      const { text, attachments, workspaceReferences } = item;
-      const draft = { text, attachments, workspaceReferences };
+      const { text, attachments, workspaceReferences, imageEdit } = item;
+      const draft = { text, attachments, workspaceReferences, ...(imageEdit !== undefined && { imageEdit }) };
       // localStorage cannot move two keys atomically. Disable automatic sending
       // before exposing an editable copy. Only the matching transfer may retire it.
       try {
@@ -1228,9 +1249,10 @@ export class ConversationSession {
               this.chat.messages = before.filter(item => item.id !== unresolved.id);
               before = this.chat.messages;
             }
-            const { text, attachments, workspaceReferences } = unresolved;
-            if (unresolved.recoverTo === "queue") this.recoverDraftToQueue(unresolved.id, { text, attachments, workspaceReferences });
-            else this.recoverDraft(unresolved.id, { text, attachments, workspaceReferences });
+            const { text, attachments, workspaceReferences, imageEdit } = unresolved;
+            const draft = { text, attachments, workspaceReferences, ...(imageEdit !== undefined && { imageEdit }) };
+            if (unresolved.recoverTo === "queue") this.recoverDraftToQueue(unresolved.id, draft);
+            else this.recoverDraft(unresolved.id, draft);
           } else this.setQueue(queue => queue.filter(item => item !== unresolved));
         });
         if (request !== this.historyRequest) return {};

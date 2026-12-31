@@ -2,8 +2,11 @@ import { test as base, expect, type Locator, type Page } from "@playwright/test"
 import { NO_CREDENTIAL_STATE, localHostOrigin, openWorkspace } from "../helpers/workspace-entry";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { browserApi, browserData } from "../helpers/browser-api";
+import { testPng } from "../helpers/model-provider";
 import { configureOfflineModels } from "../helpers/model-fixture";
 import { seedHistoricalVideo } from "../helpers/historical-video";
 import { chooseOption } from "../helpers/select";
@@ -20,14 +23,14 @@ async function register(page: Page, origin: string) {
 }
 /** Uploads `count` different pictures: the same bytes again would reuse the asset already there. */
 async function upload(page: Page, count = 1): Promise<Array<{ assetId: string; url: string; mediaType: string }>> {
-  return page.evaluate(async count => {
-    const bytes = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8XcAAAAASUVORK5CYII="), c => c.charCodeAt(0));
+  return page.evaluate(async ({ count, png }) => {
+    const bytes = Uint8Array.from(atob(png), c => c.charCodeAt(0));
     const form = new FormData();
     for (let i = 0; i < count; i++) form.append("files", new Blob([bytes, new TextEncoder().encode(`#${crypto.randomUUID()}`)], { type: "image/png" }), "library.png");
     const response = await fetch("/api/media/upload", { method: "POST", body: form });
     if (response.status !== 201) throw new Error("Fixture upload failed");
     return (await response.json()).data;
-  }, count);
+  }, { count, png: testPng.toString("base64") });
 }
 async function library(page: Page, origin: string) {
   await page.goto(`${origin}/media`);
@@ -55,6 +58,7 @@ test("media library shows real generation provenance and the full prompt, and do
   const id = first.body.asset.assetId;
   await page.getByRole("link", { name: "媒体资源库", exact: true }).click();
   const detail = await inspect(page, id);
+  await expect(detail.getByText("OpenRouter", { exact: true })).toBeVisible();
   await expect(detail).toContainText("离线月光图片"); await expect(detail).toContainText("媒体来源会话（生成来源）");
   await expect(detail).toContainText("数量：1 · 比例：16:9");
   await expect(detail).not.toContainText("其他选项：模型默认");
@@ -90,6 +94,54 @@ test("media library shows real generation provenance and the full prompt, and do
   await detail.getByRole("button", { name: "打开会话", exact: true }).click();
   await expect(page).toHaveURL(`${app.origin}/chat`);
   await expect(page.getByText("媒体来源会话", { exact: true }).first()).toBeVisible();
+});
+
+test("a historical OpenAI edit shows its saved options and links the source, mask and reference in order", async ({ page, app }) => {
+  await register(page, app.origin);
+  const files = await page.evaluate(async () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 16;
+    const context = canvas.getContext("2d")!;
+    const form = new FormData();
+    for (const color of ["red", "transparent", "blue", "green"]) {
+      const format = color === "green" ? "webp" : "png";
+      context.clearRect(0, 0, 16, 16);
+      context.fillStyle = color;
+      context.fillRect(0, 0, 16, 16);
+      const blob = await new Promise<Blob>(resolve => canvas.toBlob(file => resolve(file!), "image/" + format));
+      form.append("files", blob, color + "." + format);
+    }
+    const response = await fetch("/api/media/upload", { method: "POST", body: form });
+    if (response.status !== 201) throw new Error("Fixture upload failed");
+    return (await response.json()).data as { assetId: string; mediaType: string }[];
+  });
+  const [source, mask, reference, output] = files;
+  // Restore an edit on an installation without the original provider.
+  const recipe = { type: "image", version: 1, modelProvider: "openai", modelId: "gpt-image-1.5",
+    prompt: "Saved edit", quality: "high", outputFormat: "webp", maskIndex: 1,
+    inputImages: [source, mask, reference].map(({ assetId, mediaType }) => ({ assetId, mediaType })) };
+  await app.restart(() => {
+    const db = new DatabaseSync(join(app.root, "app.db"));
+    try {
+      db.prepare("UPDATE media_assets SET kind = 'generated-image', modelProvider = ?, modelId = ?, generation = ? WHERE id = ?")
+        .run(recipe.modelProvider, recipe.modelId, JSON.stringify(recipe), output.assetId);
+      const link = db.prepare("INSERT INTO media_generation_inputs (assetId, inputAssetId) VALUES (?, ?)");
+      for (const input of recipe.inputImages) link.run(output.assetId, input.assetId);
+    } finally { db.close(); }
+  });
+  await library(page, app.origin);
+  const detail = await inspect(page, output.assetId);
+  await expect(detail.getByText("OpenAI", { exact: true })).toBeVisible();
+  await expect(detail).toContainText(recipe.modelId);
+  await expect(detail).toContainText("画质：高 · 输出格式：WEBP");
+  await expect(detail).not.toContainText("其他选项：模型默认");
+  await expect(detail.getByRole("button", { name: "1 · 原图", exact: true })).toBeVisible();
+  await expect(detail.getByRole("button", { name: "3 · 参考图", exact: true })).toBeVisible();
+  await detail.getByRole("button", { name: "2 · 蒙版", exact: true }).click();
+  await expect(detail).toContainText(mask.assetId);
+  await expect(detail.getByRole("img")).toHaveAttribute("src", "/api/media/" + mask.assetId);
+  expect((await browserApi(page, "/api/media/" + output.assetId + "/regenerate", "POST", { confirm: true })).status).toBe(409);
+  expect(app.providerCalls).toEqual([]);
 });
 
 test("a delayed media restore keeps the chat selected after leaving the library", { tag: "@integration" }, async ({ page, app }) => {
@@ -168,7 +220,9 @@ test("media pagination and confirmed deletion preserve referenced inputs and upd
   await configureOfflineModels(page, { image: "google/gemini-3.1-flash-image-preview" });
   const inputs = [];
   for (let i = 0; i < 7; i++) inputs.push(...await upload(page, 4));
-  const generated = (await browserApi(page, "/api/image", "POST", { prompt: "保护参考图", inputImages: [{ url: inputs[0].url, mediaType: inputs[0].mediaType }] })).body.asset;
+  const created = await browserApi(page, "/api/image", "POST", { prompt: "保护参考图", inputImages: [{ url: inputs[0].url, mediaType: inputs[0].mediaType }] });
+  expect(created.status).toBe(200);
+  const generated = created.body.asset;
   await library(page, app.origin);
   await expect(page.getByRole("article")).toHaveCount(24);
   await page.getByRole("button", { name: "加载更多资源" }).click();

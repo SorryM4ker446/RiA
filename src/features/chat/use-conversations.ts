@@ -17,12 +17,11 @@ type Options = {
   activeChatId: string | null;
   setActiveChatId: Dispatch<SetStateAction<string | null>>;
   preferences: ChatScopedPreferences;
-  applyChatPreferences: (preferences: ChatScopedPreferences) => void;
   resetConversation: () => void;
   /** Stops this page reading the answer on screen; the service carries on with it. */
   setPageError: Dispatch<SetStateAction<string | null>>;
 };
-export function useConversations({ activeChatId, setActiveChatId, preferences, applyChatPreferences, resetConversation, setPageError }: Options) {
+export function useConversations({ activeChatId, setActiveChatId, preferences, resetConversation, setPageError }: Options) {
   const { modelMode, selectedChatModel, selectedImageModel } = preferences;
   // The list itself is the app's, shared with the sidebar; this page decides which conversation is open.
   const store = useConversationStore();
@@ -170,7 +169,6 @@ export function useConversations({ activeChatId, setActiveChatId, preferences, a
       const defaults = await loadAccountChatDefaults();
       const chat = await createConversation(undefined, undefined, defaults.preferences, workspaceGrantId);
       if (!creatingChatRef.current?.selected) return chat.id;
-      applyChatPreferences(defaults.preferences);
 
       startingFreshRef.current = false;
       setActiveChatId(chat.id);

@@ -311,7 +311,7 @@ export function mapStoredMessagesToUI(messages: StoredMessage[]): {
               ...(parsedAssistantToolMessage.steering ? { steering: parsedAssistantToolMessage.steering } : {}),
               ...(parsedAssistantToolMessage.skippedTool ? { skippedTool: parsedAssistantToolMessage.skippedTool } : {}),
               ...(parsedAssistantToolMessage.thinking ? { thinking: parsedAssistantToolMessage.thinking } : {}),
-              ...(parsedAssistantToolMessage.steps ? { steps: parsedAssistantToolMessage.steps.map(({ reasoningParts: _native, toolReasoning: _toolNative, ...display }) => display) } : {}),
+              ...(parsedAssistantToolMessage.steps ? { steps: parsedAssistantToolMessage.steps.map(({ reasoningParts: _native, toolReasoning: _toolNative, textPhases: _phases, ...display }) => display) } : {}),
             } }
           : {}),
         parts: parts.length > 0 || parsedAssistantToolMessage.steering?.length ? parts : [{ type: "text", text: t("chat.messages.toolCallFallback") }],

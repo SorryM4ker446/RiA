@@ -1,26 +1,46 @@
 import { storagePrefix } from "@/lib/workspace-client";
 import { ModelMode } from "@/features/chat/page-utils";
-import { t } from "@/lib/locale";
+import { t, tf } from "@/lib/locale";
 import { LEGACY_PANEL_VISIBILITY_STORAGE_KEY, PANEL_VISIBILITY_STORAGE_KEY, readRenamedStorageItem } from "@/lib/ui-preferences";
 import type { ChatScopedPreferences } from "@/features/chat/types";
 import { CHAT_PREFS_STORAGE_PREFIX } from "@/features/chat/types";
 import { settingsRequest } from "@/features/settings/api-client";
-import { activeModelMode, providerIds, type ModelLibraryItem, type ModelPreferences, type ModelRef } from "@/lib/models/preferences-schema";
+import { isModelSelectable, modelChoiceLabels } from "@/features/models/model-label";
+import { imageModelUnavailable } from "@/lib/media/limits";
+import { activeModelMode, isModelModeAvailable, modelRefKey, providerIdSchema, type ModelLibraryItem, type ModelPreferences, type ModelRef } from "@/lib/models/preferences-schema";
 
-export async function loadAccountChatDefaults() {
-  const { data, reviewInheritedQueue } = await settingsRequest<{ data: ModelPreferences; reviewInheritedQueue?: boolean }>("/api/models");
+export async function loadAccountChatDefaults(signal?: AbortSignal) {
+  const { data, reviewInheritedQueue } = await settingsRequest<{ data: ModelPreferences; reviewInheritedQueue?: boolean }>("/api/models", { signal });
   return {
     reviewInheritedQueue: reviewInheritedQueue === true,
     preferences: { modelMode: data.defaultMode, selectedChatModel: data.chat.model, selectedImageModel: data.image.model },
     library: data.library,
   };
 }
-export function staleChatModelWarning(preferences: Partial<ChatScopedPreferences> | null, library: ModelLibraryItem[]) {
-  const selections = [["chat", preferences?.selectedChatModel], ["image", preferences?.selectedImageModel]] as const;
-  if (selections.some(([mode, saved]) => saved && !library.some(item => item.providerId === saved.providerId && item.modelId === saved.modelId && item.modes.includes(mode)))) {
-    return t("chatPrefs.staleModelWarning");
+
+export type ModelHint = { action: "add" | "choose" | null; text: string };
+
+/** Only the active mode and the actual destination (including a template or
+ * task override) can block this draft. An unread library is not an empty one. */
+export function resolveComposerModel(
+  ref: ModelRef | null, mode: ModelMode, library: ModelLibraryItem[] | null,
+  { attempted, fixedByTemplate }: { attempted: boolean; fixedByTemplate: boolean },
+): { available?: ModelLibraryItem; hint?: ModelHint } {
+  if (!library) return {};
+  const item = ref && library.find(entry => modelRefKey(entry) === modelRefKey(ref));
+  if (item && isModelSelectable(item, mode)) return { available: item };
+  if (ref && mode === "chat" && fixedByTemplate) {
+    return { hint: { action: null, text: tf("chat.modelHint.templateUnavailable", { model: item?.name ?? ref.modelId }) } };
   }
-  return null;
+  const action = library.some(entry => isModelSelectable(entry, mode)) ? "choose" : "add";
+  if (!ref && !attempted && action === "choose") return {};
+  let text = t(action === "add" ? "chat.modelHint.add" : "chat.modelHint.choose");
+  if (ref && !attempted) {
+    if (!item?.modes.includes(mode)) text = t("chatPrefs.staleModelWarning");
+    else if (!isModelModeAvailable(item, mode)) text = modelChoiceLabels(library, mode)(item);
+    else if (mode === "image") text = imageModelUnavailable(item.imageConstraints, item.endpointImageInput) ?? text;
+  }
+  return { hint: { action, text } };
 }
 
 export function resolveChatPreferences(stored: Partial<ChatScopedPreferences> | null, defaults: ChatScopedPreferences): ChatScopedPreferences {
@@ -58,7 +78,7 @@ export function parseModelRefValue(value: string): ModelRef | null {
   const [providerId, ...rest] = value.split(":");
   const modelId = rest.join(":");
   if (!providerId || !modelId) return null;
-  const match = (providerIds as readonly string[]).includes(providerId) && modelId.length <= 200 ? { providerId, modelId } as ModelRef : null;
+  const match = providerIdSchema.safeParse(providerId).success && modelId.length <= 200 ? { providerId, modelId } as ModelRef : null;
   return match;
 }
 

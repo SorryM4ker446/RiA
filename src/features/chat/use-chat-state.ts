@@ -9,7 +9,7 @@ import { replyUpdates } from "./steering-display";
 import { usePanelVisibility } from "./use-panel-visibility";
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { chatApi, createChatTransport, isNotFoundError } from "@/features/chat/api-client";
-import type { ModelLibraryItem } from "@/lib/models/preferences-schema";
+import { resolveComposerModel } from "@/features/chat/preferences";
 import type { InputNotice } from "@/features/chat/composer-notice";
 import { useChatPreferences } from "@/features/chat/use-chat-preferences";
 import { useConversations } from "@/features/chat/use-conversations";
@@ -56,8 +56,8 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const {
     modelMode, setModelMode, selectedChatModel: preferredChatModel, selectedImageModel,
-    applyChatPreferences, queueNeedsReview, queueSelectionPending, onModelSelect: selectPreferredModel,
-    isLoadingPreferences, preferencesError, modelLibrary, clearPreferencesError, defaultChatModel,
+    queueNeedsReview, queueSelectionPending, onModelSelect: selectPreferredModel,
+    isLoadingPreferences, preferencesError: preferencesNotice, modelLibrary, clearPreferencesError, defaultChatModel, modelLoadError, reloadModels,
   } = useChatPreferences(activeChatId);
   // A send with no model chosen is not an error: nothing was requested. It
   // turns the model hint on, and choosing a model or another mode turns it off.
@@ -73,14 +73,14 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     selectPreferredModel(value, mode);
   }
   /** Nothing of the page is left over from the conversation that was open. */
-  function resetConversation() { setInputNotice(null); }
+  function resetConversation() { setInputNotice(null); setSentWithoutModel(false); }
   const {
     chats, activeChat, isLoadingChats, isCreatingChat,
     loadChats, createNewChat, performDeleteChat, ensureActiveChatId, switchActiveChat,
     nextChatsCursor, isLoadingMoreChats, loadMoreChats, toggleEphemeral, isEphemeralSaving,
     isDocumentScopeSaving, assistants, assistantsError, loadAssistants, applyAssistant, canApplyAssistant,
     setWorkspace, isWorkspaceSaving, setApprovalRule, isApprovalSaving, restoringChatId, isRestoringChat,
-  } = useConversations({ activeChatId, setActiveChatId, preferences: { modelMode, selectedChatModel: preferredChatModel, selectedImageModel }, applyChatPreferences, resetConversation, setPageError });
+  } = useConversations({ activeChatId, setActiveChatId, preferences: { modelMode, selectedChatModel: preferredChatModel, selectedImageModel }, resetConversation, setPageError });
   // The open conversation once it is known to exist: what history-bound panels may show.
   const confirmedChatId = restoringChatId === null ? activeChatId : null;
   // A task's conversation uses the task's model, or the default chat model while
@@ -153,7 +153,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
   useEffect(() => {
     if (!activeChatId) { resetConversation(); return; }
     setPageError(null);
-    setInputNotice(null);
+    resetConversation();
     // Load the remembered history alongside the list. Keep the composer in
     // new-chat storage until the list confirms the destination still exists.
     const target = session.id === activeChatId ? session : sessionFor(activeChatId, () => makeSession(activeChatId)).session;
@@ -196,7 +196,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
   const converting = state.directOperation === "conversion";
   const isConverting = converting || isCompacting;
   const {
-    attachments, fileInputRef, attachmentNames, reuseImageActionLabel, clearAttachments, removeAttachmentAt,
+    attachments, fileInputRef, attachmentNames, imageOptions, setImageOptions, maskBlocked, maskIndex, reuseImageActionLabel, clearAttachments, removeAttachmentAt,
     appendAttachments, onReuseImageForEditing, onAttachmentInputChange, generateImage,
   } = useMediaGeneration({ session, beginDirect, checkAfterDisconnect, isConversationReady, loadChats, setPageError, modelMode, selectedImageModel, textareaRef, onUserMessage: setSentMessage });
   const {
@@ -249,14 +249,19 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
   const askArriving = arrivingQuestion !== null && (askChatId === null || activeChatId === askChatId);
   // Only until its message is there: from then on the transcript has that message to show.
   const isOpeningConversation = (askArriving && messages.length === 0) || restoringChatId !== null || (activeChatId ? state.history === "idle" : isLoadingChats);
-  const selectedModel = modelMode === "chat" ? selectedChatModel : selectedImageModel;
-  const selectedModelInfo: ModelLibraryItem | undefined = selectedModel
-    ? modelLibrary.find(model => model.providerId === selectedModel.providerId && model.modelId === selectedModel.modelId && model.modes.includes(modelMode))
-    : undefined;
-  // What the composer needs before it can send: a model added for this mode, or
-  // one chosen after a send was attempted without. Nothing while loading.
-  const modelHint: "add" | "choose" | null = isLoadingPreferences || selectedModel ? null
-    : !modelLibrary.some(model => model.modes.includes(modelMode)) ? "add" : sentWithoutModel ? "choose" : null;
+  const displayedModel = modelMode === "chat" ? selectedChatModel : selectedImageModel;
+  // Keep the saved reference visible. A retired connection cannot receive
+  // the draft, including a message waiting in this conversation's queue.
+  const { available, hint } = resolveComposerModel(displayedModel, modelMode, modelLibrary, {
+    attempted: sentWithoutModel, fixedByTemplate: !!activeChat?.assistantConfig?.model,
+  });
+  const selectedModelInfo = modelLoadError ? undefined : available;
+  // After a failed library read, the server can check a saved chat reference
+  // on explicit submission. Never revive a known removal or guess a task default.
+  const canCheckOnSend = modelLoadError && activeChatId && modelMode === "chat"
+    && (!taskOfChat || taskOfChat.model) && (!modelLibrary || available);
+  const selectedModel = selectedModelInfo || canCheckOnSend ? displayedModel : null;
+  const modelHint = isLoadingPreferences || modelLoadError ? null : hint ?? null;
   const { visibility: panelVisibility, toggle: togglePanel } = usePanelVisibility();
   const draftError = state.draftStorageError === "conflict" ? t("chatState.editConflict")
     : state.draftStorageError ? t("chatState.storageUnavailable") : null;
@@ -272,6 +277,8 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     setPageError(null);
     return loadChats({ include: activeChatId });
   } : null);
+  // A manual send can bring back a more specific refusal from the server.
+  const preferencesError = error && modelLoadError ? null : preferencesNotice;
   const effectiveError = retryApprovalHistory ? t("chatState.approvalRecovery") : unconfirmed ? t("chatState.unconfirmed") : pageError ?? draftError ?? preferencesError
     ?? (error ? readApiErrorMessage(error.message, t("chatState.requestFailed"))
       : state.readFailure ? `${t("lib.chat.generateFailed")} (${state.readFailure})`
@@ -354,6 +361,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     if (sessionRef.current !== session || session.isDisposed || current.startingSend || current.submitting
       || ("queued" in request ? current.queue[0] !== request.queued : current.draft !== request.draft)) return;
     if (current.sendingQueuedId || (queued ? queued.held : session.isUnconfirmedUpdate(current.draft))) return;
+    if (queued ? queued.imageEdit === null || queued.imageEdit?.mask : maskBlocked) return;
     if (queued && (reply.live || current.recoveringApprovalId || replyPresentation(session.chat.lastMessage, session.chat.status).live)) return;
     const draft = current.draft;
     setCompactResult(null);
@@ -416,7 +424,11 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     const content = typed.trim() || (isDocumentTool && invocation?.document ? tf("chat.document.readRequest", { name: invocation.document.filename }) : "");
     const hasContent = content.length > 0;
     if (!hasContent && !files.length) return;
-    if (!selectedModel) { setSentWithoutModel(true); return; }
+    if (!selectedModel) {
+      if (modelLoadError) reloadModels();
+      else setSentWithoutModel(true);
+      return;
+    }
     setPageError(null);
     if (modelMode !== "chat" && files.some(part => !part.mediaType.startsWith("image/"))) {
       setInputNotice({ key: "ui.chat.use-chat-state.pDFAndWordAttachmentsAreSupported" });
@@ -428,7 +440,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
       return;
     }
     if (modelMode === "chat" && files.some(part => part.mediaType.startsWith("image/")) && !selectedModelInfo?.supportsImageInput) {
-      setInputNotice({ key: "chatState.imageInputUnsupported", values: { modelId: selectedChatModel?.modelId ?? "" } });
+      setInputNotice({ key: selectedModelInfo ? "chatState.imageInputUnsupported" : "chatState.imageInputUnverified", values: { modelId: selectedModel.modelId } });
       return;
     }
 
@@ -802,7 +814,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     freedByCompaction: state.freedByCompaction && state.freedByCompaction.lastMessageId === messages.at(-1)?.id ? state.freedByCompaction.tokens : 0,
     queuedMessages: composer.queuedMessages.filter(item => item.id !== actions.editingQueuedId), queueHeldBy: composer.queueHeldBy, confirmQueued: composer.confirmQueued,
     canQueue: composer.canQueue, queueMessage: composer.queueMessage, removeQueued: composer.removeQueued, editQueued: composer.editQueued,
-    turnNotice, compactionFeedback, activeChat, isPending, isWorking, isLoadingPreferences, isOpeningConversation, arrivingQuestion: askArriving ? arrivingQuestion : null, isConversationReady, isConverting, modelMode, selectedModel, selectedModelInfo, defaultChatModel, onModeSelect,
+    turnNotice, compactionFeedback, activeChat, isPending, isWorking, isLoadingPreferences, isOpeningConversation, arrivingQuestion: askArriving ? arrivingQuestion : null, isConversationReady, isConverting, modelMode, selectedModel: displayedModel, selectedModelInfo, defaultChatModel, onModeSelect,
     onModelSelect, modelHint, inputNotice, dismissInputNotice: () => setInputNotice(null), isModelMenuOpen, setIsModelMenuOpen, isHistoryReady: historyShown, isLoadingHistory, confirmedChatId, messages, sentMessage, imageByMessageId: state.images, videoByMessageId: state.videos,
     status, editingMessageId: actions.editingMessageId, startEditingMessage: actions.startEditingMessage, regenerateMessage: actions.regenerateMessage, requestDeleteMessage: actions.requestDeleteMessage,
     setEditingMessageText: actions.setEditingMessageText, editingMessageText: actions.editingMessageText, saveEditedMessage: actions.saveEditedMessage, cancelEditingMessage: actions.cancelEditingMessage,
@@ -811,10 +823,11 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     tools, skills, choice, chooseTool, toggleSkill, removeLastChoice, removeTool, setToolDocument, setToolFormat, setToolTargetLocale, toolCatalogError: withoutGlobalEcho(toolCatalogError), loadToolCatalog,
     setInput, insertWorkspaceReference, handleTextareaKeyDown: composer.handleTextareaKeyDown, onTextareaPaste: composer.onTextareaPaste,
     textareaRef, session, reply, onAttachmentInputChange, fileInputRef, attachments,
-    clearAttachments, attachmentNames, selectedImageModel,
+    clearAttachments, attachmentNames, selectedImageModel, imageOptions, setImageOptions, maskBlocked, maskIndex,
     selectedChatModel, pendingDelete: actions.pendingDelete, isDeleting: actions.isDeleting, closeDeleteDialog: actions.closeDeleteDialog, confirmDelete: actions.confirmDelete,
     connection: state.connection, effectiveError, errorFix, openProjectRules, retryChatOnly, retryConversation, draftRecovery, memoryNoteByMessageId, setPageError,
     clearError: () => { clearError(); session.clearReadFailure(); }, clearPreferencesError, modelLibrary,
+    retryModels: !retryConversation && !unconfirmed && !pageError && !draftError && modelLoadError && preferencesError ? reloadModels : null,
     panelVisibility, togglePanel,
   };
 }

@@ -14,6 +14,7 @@ process.env.OPENROUTER_API_KEY = "offline-image-fixture";
 const { db } = await import("@/db");
 const { getModelPreferences, saveModelPreferences } = await import("@/lib/models/preferences");
 const { generateStoredImage, imageGenerationModels } = await import("@/lib/media/generation");
+const { createMediaAsset } = await import("@/lib/media/storage");
 const fallback = { providerId: "openrouter", modelId: "google/gemini-3.1-flash-image-preview" } as const;
 const generate = (signal = new AbortController().signal) => generateStoredImage({ prompt: "offline test" }, signal);
 const refusal = { error: { code: 503, message: "Unavailable" } };
@@ -72,6 +73,38 @@ test("an interrupted response or an uncertain generation charge never starts a s
   assert.deepEqual(await ledger(), responses.map(() => primaryError));
   assert.equal(await db.modelRequest.count({ where: { inputTokens: 3, outputTokens: 9 } }), 1);
   assert.equal(await db.mediaAsset.count(), 0);
+});
+
+for (const [status, code] of [[408, 408], [500, 500], [502, 502], [503, 502]]) {
+  test(`a missing upstream result (HTTP ${status}, code ${code}) cannot authorize another image`, async t => {
+    const calls = t.mock.method(globalThis, "fetch", async () => Response.json({ error: { code, message: "No response" } }, { status }));
+    await assert.rejects(generate(), { code: "UPSTREAM_FAILED", message: translate("lib.media.imageChargeUnknown") });
+    assert.equal(calls.mock.callCount(), 1);
+    assert.deepEqual(await ledger(), [primaryError]);
+    assert.equal(await db.mediaAsset.count(), 0);
+  });
+}
+
+test("zero price with a timeout or damaged output still does not authorize a second image", async t => {
+  const usage = { cost: 0 };
+  const responses = [
+    Response.json({ error: { code: 504, message: "Timeout" }, usage }, { status: 504 }),
+    unavailable({ ...refusal, data: [{ b64_json: "bad" }], usage }),
+  ];
+  const calls = t.mock.method(globalThis, "fetch", async () => responses.shift()!);
+  for (let index = 1; index <= 2; index++) {
+    await assert.rejects(generate(), { code: "UPSTREAM_FAILED", message: translate("lib.media.imageChargeUnknown") });
+    assert.equal(calls.mock.callCount(), index);
+  }
+  assert.deepEqual(await ledger(), Array(2).fill({ ...primaryError, costUsd: 0, costSource: "provider" }));
+});
+
+test("a corrupt local reference is rejected before either OpenRouter endpoint can receive it", async t => {
+  const source = await createMediaAsset({ bytes: testPng.subarray(0, 28), mediaType: "image/png", kind: "attachment" });
+  const calls = t.mock.method(globalThis, "fetch", async () => success());
+  await assert.rejects(generateStoredImage({ prompt: "edit", inputImages: [{ url: "/api/media/" + source.id }] },
+    new AbortController().signal), { code: "VALIDATION_ERROR", message: translate("lib.media.invalidReferenceImage") });
+  assert.equal(calls.mock.callCount(), 0);
 });
 
 test("a billed error or corrupt image records the charge without saving a broken asset or trying another model", async t => {

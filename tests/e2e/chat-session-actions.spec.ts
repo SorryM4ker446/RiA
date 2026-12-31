@@ -148,20 +148,24 @@ for (const switched of [false, true]) test(`a cross-page model command waits for
   }
 });
 
-for (const scenario of ["inherited", "unavailable", "explicit", "new", "refresh"] as const) {
+for (const scenario of ["inherited", "unavailable", "unavailable-explicit", "unavailable-image", "removed", "explicit", "new", "refresh"] as const) {
   test(`queue recovery respects the effective mode and the time of enqueue (${scenario})`, async ({ page }) => {
     const model = "anthropic/claude-opus-4.6", image = "google/gemini-3.1-flash-image-preview";
     const ref = { providerId: "openrouter", modelId: model };
     const fromVideo = scenario === "new" || scenario === "refresh";
+    const unavailable = scenario.startsWith("unavailable");
+    const queuedInChat = scenario === "new" || scenario === "unavailable-explicit" || scenario === "unavailable-image" || scenario === "removed";
     const row = { ...chats[0], queueNeedsReview: fromVideo,
-      ...(scenario === "unavailable" && { task: { id: "job", model: ref, running: false } }),
+      ...((scenario === "unavailable" || scenario === "removed") && { task: { id: "job", model: ref, running: false } }),
       modelPreferences: { selectedChatModel: ref, selectedImageModel: { ...ref, modelId: image },
-        ...(fromVideo || scenario === "explicit" ? { modelMode: "chat" } : {}) } };
-    const queued = { id: "saved", text: "Review this message", attachments: [], ...(scenario === "new" && { queuedMode: "chat" }) };
+        ...(fromVideo || queuedInChat || scenario === "explicit" ? { modelMode: "chat" } : {}) } };
+    const attachments = scenario === "unavailable-image"
+      ? [{ type: "file", url: "/api/media/11111111-1111-4111-8111-111111111111", mediaType: "image/png" }] : [];
+    const queued = { id: "saved", text: "Review this message", attachments, ...(queuedInChat && { queuedMode: "chat" }) };
     await page.addInitScript(item => localStorage.setItem("ria.chat.queue", JSON.stringify({ "session-0": [item] })), queued);
-    await page.route("**/api/models", route => scenario === "unavailable"
+    await page.route("**/api/models", route => unavailable
       ? route.fulfill({ status: 503, json: { error: { message: "Cannot load workspace" } } })
-      : route.fulfill({ json: { ...modelsRouteFixture([
+      : route.fulfill({ json: { ...modelsRouteFixture(scenario === "removed" ? [] : [
         fixtureLibraryItem(model, ["chat"]), fixtureLibraryItem(image, ["image"], { name: "Image model" }),
       ], { chat: model, image }), reviewInheritedQueue: true } }));
     await page.route("**/api/conversations", route => route.fulfill({ json: { data: [row] } }));
@@ -176,7 +180,15 @@ for (const scenario of ["inherited", "unavailable", "explicit", "new", "refresh"
       await expect.poll(() => sends).toEqual([queued.id]);
       return;
     }
-    await expect(page.getByRole("button", { name: "发送第一条", exact: true })).toBeEnabled();
+    const sendFirst = page.getByRole("button", { name: "发送第一条", exact: true });
+    if (scenario === "removed" || scenario === "unavailable-image") {
+      await expect(page.locator(".composer-queue-held")).toContainText(scenario === "removed" ? "请先选择模型" : "是否支持图片");
+      await expect(sendFirst).toHaveCount(0);
+      await expect(page.locator(".composer-queue-text")).toHaveText(queued.text);
+      expect(sends).toEqual([]);
+      return;
+    }
+    await expect(sendFirst).toBeEnabled();
     if (scenario === "refresh") {
       row.queueNeedsReview = false;
       row.modelPreferences.modelMode = "image";
@@ -185,8 +197,110 @@ for (const scenario of ["inherited", "unavailable", "explicit", "new", "refresh"
     }
     await expect(page.locator(".composer-queue-text")).toHaveText(queued.text);
     expect(sends).toEqual([]);
+    if (unavailable) {
+      await expect(page.locator(".composer-queue-held")).toContainText("已暂停自动发送");
+      await expect(page.getByText(/已不在“我的模型”|还没有可用的模型/)).toHaveCount(0);
+      await expect(page.getByRole("combobox", { name: "选择模型", exact: true })).toHaveText(model);
+      await sendFirst.click();
+      await expect.poll(() => sends).toEqual([queued.id]);
+      await expect(page.getByRole("alert").filter({ hasText: "End of test" })).toBeVisible();
+    }
   });
 }
+
+test("a library refresh holds the queue while history arrives and a retry cannot revive a removed model", async ({ page }) => {
+  const ref = { providerId: "openrouter", modelId: "my-chat" };
+  const row = { ...chats[0], modelPreferences: { selectedChatModel: ref, modelMode: "chat" } };
+  const queued = { id: "waiting", text: "Check the saved destination", attachments: [], queuedMode: "chat" };
+  await page.addInitScript(item => localStorage.setItem("ria.chat.queue", JSON.stringify({ "session-0": [item] })), queued);
+  let state: "ready" | "unavailable" | "removed" = "ready";
+  let releaseHistory!: () => void, releaseModels!: () => void;
+  const history = new Promise<void>(resolve => { releaseHistory = resolve; });
+  const models = new Promise<void>(resolve => { releaseModels = resolve; });
+  await page.route("**/api/models", async route => {
+    if (state === "unavailable") {
+      await models;
+      return route.fulfill({ status: 503, json: { error: { message: "Cannot refresh models" } } });
+    }
+    return route.fulfill({ json: modelsRouteFixture(state === "removed" ? [] : [fixtureLibraryItem(ref.modelId, ["chat"])]) });
+  });
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [row] } }));
+  await page.route("**/api/conversations/*/messages", async route => {
+    await history;
+    return route.fulfill({ json: { data: [{ id: "past", role: "user", content: "History arrived" }] } });
+  });
+  const sends: string[] = [];
+  await page.route("**/api/chat", route => {
+    sends.push(route.request().postDataJSON().messages.at(-1).id);
+    return route.abort();
+  });
+  const picker = page.getByRole("combobox", { name: "选择模型", exact: true });
+  const refresh = () => page.evaluate(() => window.dispatchEvent(new Event("ria:model-preferences-changed")));
+  const sendFirst = page.getByRole("button", { name: "发送第一条", exact: true });
+  const retry = page.getByRole("button", { name: "重新加载模型库", exact: true });
+  try {
+    await page.goto("/chat?conversationId=session-0");
+    await expect(picker).toHaveText(ref.modelId);
+    state = "unavailable";
+    await refresh();
+    await expect(picker).toBeDisabled();
+    releaseHistory();
+    await expect(page.getByText("History arrived", { exact: true })).toBeVisible();
+    await expect(page.locator(".composer-queue-text")).toHaveText(queued.text);
+    expect(sends).toEqual([]);
+  } finally { releaseHistory(); releaseModels(); }
+  await expect(sendFirst).toBeEnabled();
+  await expect(retry).toBeEnabled();
+  const draft = page.locator("textarea[data-chat-draft]");
+  await draft.fill("Keep this draft");
+  state = "removed";
+  await retry.click();
+  await expect(picker).toContainText("当前模型不可用");
+  await expect(page.getByRole("status").filter({ hasText: "已不在“我的模型”" }).getByRole("button", { name: "添加模型" })).toBeEnabled();
+  await expect(page.getByRole("alert").filter({ hasText: "请求失败" })).toHaveCount(0);
+  await expect(sendFirst).toHaveCount(0);
+  await expect(retry).toHaveCount(0);
+  state = "unavailable";
+  await refresh();
+  await expect(retry).toBeEnabled();
+  await expect(sendFirst).toHaveCount(0);
+  await expect(draft).toHaveValue("Keep this draft");
+  await expect(page.locator(".composer-queue-text")).toHaveText(queued.text);
+  expect(sends).toEqual([]);
+});
+
+test("a retired template model points to the assistant menu and an inactive image preference does not block chat", async ({ page }) => {
+  const current = { providerId: "openrouter", modelId: "available-chat" };
+  const retired = { ...current, modelId: "removed-chat" };
+  const row = {
+    ...chats[0], modelPreferences: { modelMode: "chat", selectedChatModel: current, selectedImageModel: { ...current, modelId: "old-image" } },
+    assistantConfig: { templateId: "t", templateRevision: 1, name: "Fixed", description: "", instructions: "Help.",
+      model: retired, tools: [], collections: [], usesMemory: true },
+  };
+  await page.route("**/api/models", route => route.fulfill({ json: modelsRouteFixture([fixtureLibraryItem(current.modelId, ["chat"])]) }));
+  await page.route("**/api/conversations", route => route.fulfill({ json: { data: [row] } }));
+  await page.route("**/api/conversations/*/messages", route => route.fulfill({ json: { data: [] } }));
+  await page.route("**/api/conversations/session-0", async route => {
+    expect(route.request().postDataJSON()).toEqual({ assistantTemplateId: null });
+    await route.fulfill({ json: { data: { ...row, assistantConfig: null } } });
+  });
+  await page.goto("/chat?conversationId=session-0");
+  const picker = page.getByRole("combobox", { name: "选择模型", exact: true });
+  const notice = page.getByRole("status").filter({ hasText: "助理模板指定的模型 removed-chat 不可用" });
+  await expect(picker).toBeDisabled();
+  await expect(notice).toContainText("会话菜单");
+  await expect(notice.getByRole("button")).toHaveCount(0);
+  const draft = page.locator("textarea[data-chat-draft]");
+  await draft.fill("Keep this draft");
+  await page.getByRole("button", { name: "会话选项：Session 0" }).click();
+  await page.getByRole("menuitemradio", { name: "通用助理", exact: true }).click();
+  await expect(picker).toBeEnabled();
+  await expect(picker).toHaveText(current.modelId);
+  await expect(notice).toHaveCount(0);
+  await expect(page.getByText(/已不在“我的模型”/)).toHaveCount(0);
+  await expect(page.getByRole("alert").filter({ hasText: "请求失败" })).toHaveCount(0);
+  await expect(draft).toHaveValue("Keep this draft");
+});
 
 for (const outcome of ["saved", "refused", "superseded", "reviewed", "review-refused"] as const) test(`a task keeps its queue until a chat model change is ${outcome}`, async ({ page }) => {
   const original = { providerId: "openrouter", modelId: "anthropic/claude-opus-4.6" };

@@ -234,7 +234,8 @@ test("parse errors preserve the draft and document attachments cannot be sent to
   await page.getByRole("button", { name: "发送", exact: true }).click();
   await expect(page.getByText("PDF 和 Word 附件仅支持聊天模式，请移除文档或切回聊天模式。", { exact: true })).toBeVisible();
   await expect(text).toHaveValue("请分析这个附件。");
-  await mode.click(); await page.getByRole("option", { name: "聊天模式", exact: true }).click();
+  await page.getByRole("combobox", { name: "文生图模式", exact: true }).click();
+  await page.getByRole("option", { name: "聊天模式", exact: true }).click();
   await page.route("**/api/chat", route => route.fulfill({ status: 503, json: { error: { code: "SERVICE_UNAVAILABLE", message: "Synthetic send unavailable" } } }), { times: 1 });
   await page.getByRole("button", { name: "发送", exact: true }).click();
   await expect(text).toHaveValue("请分析这个附件。");

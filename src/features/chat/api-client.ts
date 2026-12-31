@@ -4,6 +4,7 @@ import type { ApprovalRule } from "@/lib/approvals/rules";
 import { getLocale, t } from "@/lib/locale";
 import { getApiErrorMessage } from "@/lib/api-error-message";
 import { attachmentValidationError } from "@/lib/media/limits";
+import type { OpenAIImageOptions } from "@/lib/media/generation-recipe";
 import { decodeMediaMessage, type MediaReference } from "@/lib/media/message-codec";
 import { DefaultChatTransport, type UIMessage } from "ai";
 import type { ModelRef } from "@/lib/models/preferences-schema";
@@ -108,10 +109,11 @@ export const chatApi = {
     if (payload.data === undefined) throw new Error(failed);
     return payload;
   },
-  async generateImage(prompt: string, model: ModelRef, files: UploadableFilePart[], chatId?: string) {
+  async generateImage(prompt: string, model: ModelRef, files: UploadableFilePart[], chatId?: string, options?: OpenAIImageOptions) {
     const inputs = files.map(({ url, mediaType }) => ({ url, mediaType }));
     const fallback = t("chatApi.imageGenerateFailed");
     const payload = await requestJson<GeneratedMedia>("/api/image", fallback, jsonBody("POST", {
+      ...(model.providerId === "openai" && options),
       prompt, model, ...(chatId ? { chatId } : {}), inputImages: inputs,
     }));
     if (!payload.asset) throw new Error(fallback);

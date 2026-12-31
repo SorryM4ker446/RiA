@@ -30,7 +30,7 @@ export function QueuedMessages({
               <ListOrdered aria-hidden="true" className="size-3.5" />{t("chat.queue.short")}
             </span>
             <span className="composer-queue-text truncate" title={label}>{label}</span>
-            {index === 0 && queueHeldBy?.key === "chat.queue.reviewAfterModeChange" &&
+            {index === 0 && queueHeldBy?.confirmable &&
               <Button type="button" variant="outline" size="sm" className="h-6 px-2" disabled={!confirmQueued} onClick={confirmQueued}>{t("chat.queue.sendFirst")}</Button>}
             {target || pending ? (
               <Button variant="ghost" size="sm" className="h-7 gap-1 px-2" disabled={sendingUpdate}
@@ -66,7 +66,7 @@ export function QueuedMessages({
  * only offering "remove all", because fixing a wrong pick should not cost the
  * picks that were right.
  */
-export function ComposerAttachments({ attachments, removeAttachmentAt, isUploadingAttachments }: Pick<ChatState, "attachments" | "removeAttachmentAt" | "isUploadingAttachments">) {
+export function ComposerAttachments({ attachments, imageOptions, maskIndex, removeAttachmentAt, isUploadingAttachments }: Pick<ChatState, "attachments" | "imageOptions" | "maskIndex" | "removeAttachmentAt" | "isUploadingAttachments">) {
   useLocale();
   const [preview, setPreview] = useState<{ attachment: typeof attachments[number]; button: HTMLButtonElement } | null>(null);
   const viewing = preview && attachments.includes(preview.attachment) ? preview : null;
@@ -98,6 +98,9 @@ export function ComposerAttachments({ attachments, removeAttachmentAt, isUploadi
               <img alt={name} className="composer-thumbnail" src={attachment.url} draggable={false} />
             </button>
           )}
+          {(imageOptions || index === maskIndex) && !document && <span className="mt-1 block text-center text-[10px] text-muted-foreground">
+            {index + 1} · {t(index === maskIndex ? "chat.imageOptions.mask" : index === 0 ? "chat.imageOptions.source" : "chat.imageOptions.reference")}
+          </span>}
           <button aria-label={document ? tf("ui.chat.document-attachment.removeAttachment", { v0: name }) : t("chat.composer.removeAttachment")} className="composer-attachment-remove" onClick={() => removeAttachmentAt(index)} type="button">
             <X aria-hidden="true" />
           </button>

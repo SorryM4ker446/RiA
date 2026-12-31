@@ -2,8 +2,138 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { encodePersistedUserMessage } from "@/lib/ai/ui-message";
 import { chatApi, createChatTransport, filesToUploadParts, persistConversationMessage } from "@/features/chat/api-client";
+import { parseModelRefValue, resolveChatPreferences, resolveComposerModel } from "@/features/chat/preferences";
+import { modelChoiceLabels } from "@/features/models/model-label";
+import { modelLibraryItemSchema, modelRefKey } from "@/lib/models/preferences-schema";
+import { fixtureLibraryItem } from "../helpers/model-fixture";
 import { canRegenerateInChat, directReplyKind, editRequiresResend, mapStoredMessagesToUI, mergeConversationReceipt, type ChatSummary } from "@/features/chat/page-utils";
-import type { UIMessage } from "ai";
+import type { ChatTransport, UIMessage } from "ai";
+import { ConversationSession, DRAFT_CHAT } from "@/features/chat/conversation-session";
+import { draftValue, snapshotDraft } from "@/features/chat/draft";
+import { imageDraftSelection, imageEditFor } from "@/features/chat/image-draft";
+import { runMediaGeneration } from "@/features/chat/use-media-generation";
+
+const editor = { providerId: "openai", modelId: "gpt-image-1" } as const;
+const editInputs = () => ["source", "style", "mask"].map(name => ({
+  type: "file" as const, mediaType: "image/png", url: "/api/media/" + name,
+}));
+const editSession = (id: string) => new ConversationSession(id, {} as ChatTransport<UIMessage>, { history: "ready" });
+
+test("restored masks require their original model and source, and never enter the chat queue", () => {
+  const session = editSession("art");
+  const attachments = editInputs();
+  const imageEdit = imageEditFor(editor.modelId, attachments, { maskIndex: 2, aspectRatio: "3:2", quality: "high", outputFormat: "webp" });
+  session.setDraft({ text: "Edit", attachments, imageEdit }, { persist: false });
+  session.setDraft(current => ({ ...current, attachments: [attachments[0], attachments[2]] }), { persist: false });
+  const restored = snapshotDraft({ current: draftValue(session.getSnapshot().draft) })!;
+  assert.deepEqual(imageDraftSelection(restored.imageEdit, restored.attachments, editor).options,
+    { maskIndex: 1, aspectRatio: "3:2", quality: "high", outputFormat: "webp" });
+  for (const model of [null, { ...editor, modelId: "other" }, { ...editor, providerId: "openrouter" as const }]) {
+    assert.deepEqual(imageDraftSelection(restored.imageEdit, restored.attachments, model), { blocked: true, options: undefined });
+  }
+  assert.equal(session.queueDraft(), false);
+  session.setDraft(current => ({ ...current, attachments: current.attachments.slice(1) }), { persist: false });
+  const detached = session.getSnapshot().draft;
+  assert.equal(imageDraftSelection(detached.imageEdit, detached.attachments, editor).blocked, true);
+  assert.equal(detached.imageEdit?.mask?.index, 0);
+  session.setDraft(current => ({ ...current, attachments: [] }), { persist: false });
+  session.setDraft(current => ({ ...current, attachments }), { persist: false });
+  assert.equal(session.getSnapshot().draft.imageEdit?.mask, undefined);
+  assert.equal(session.getSnapshot().draft.imageEdit?.quality, "high");
+  const damaged = snapshotDraft({ current: JSON.stringify({ ...restored, attachments: [null, ...restored.attachments] }) })!;
+  assert.equal(imageDraftSelection(damaged.imageEdit, damaged.attachments, editor).blocked, true);
+});
+
+for (const incoming of ["none", "local", "other window"]) test(`first image failure restores the edit only to an empty new conversation (new input: ${incoming})`, async t => {
+  const storage = new Map<string, string>();
+  const browser = globalThis as { window?: unknown };
+  const previous = browser.window;
+  browser.window = { localStorage: {
+    get length() { return storage.size; },
+    key: (index: number) => [...storage.keys()][index] ?? null,
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
+  } };
+  t.after(() => { if (previous === undefined) delete browser.window; else browser.window = previous; });
+  const session = editSession(DRAFT_CHAT), target = editSession("canvas");
+  session.hydrate(); target.hydrate();
+  const attachments = editInputs();
+  const draft = { text: "Retouch", attachments, imageEdit: imageEditFor(editor.modelId, attachments, { quality: "high", maskIndex: 2 }) };
+  session.setDraft(draft);
+  let submitted;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (url !== "/api/image") return Response.json({ data: body }, { status: 201 });
+    submitted = body;
+    if (incoming === "local") target.setDraft({ text: "New local edit", attachments: [] });
+    if (incoming === "other window") editSession("canvas").setDraft({ text: "New remote edit", attachments: [] });
+    return Response.json({ error: { message: "Offline" } }, { status: 503 });
+  });
+  await runMediaGeneration({
+    session, draft, uploadParts: attachments, content: draft.text, model: editor,
+    beginDirect: kind => session.beginDirect(kind, async () => target), isVisible: owner => owner === target,
+    loadChats: async () => {}, setPageError: () => {},
+  });
+  assert.equal(submitted.maskIndex, 2);
+  assert.equal(submitted.quality, "high");
+  const reopened = editSession("canvas");
+  reopened.hydrate();
+  const result = reopened.getSnapshot().draft;
+  if (incoming === "none") {
+    assert.equal(result.text, draft.text);
+    assert.equal(result.imageEdit?.mask?.index, 2);
+    assert.equal(result.imageEdit?.quality, "high");
+    assert.equal(session.hasDraft, false);
+  } else {
+    assert.equal(result.text, incoming === "local" ? "New local edit" : "New remote edit");
+    assert.equal(result.attachments.length, 0);
+    assert.equal(session.getSnapshot().draft, draft);
+  }
+});
+
+test("a retired gateway mode is identified without replacing its saved reference or disabling the remaining mode", () => {
+  const saved = { providerId: "gateway-10000000-0000-4000-8000-000000000001", modelId: "team:shared" } as const;
+  const replacement = { ...saved, providerId: "gateway-10000000-0000-4000-8000-000000000002" } as const;
+  const original = modelLibraryItemSchema.parse(fixtureLibraryItem(saved.modelId, ["chat", "image"], {
+    ...saved, name: "Team · shared", unavailableModes: ["chat"],
+  }));
+  const library = [original, { ...original, ...replacement, unavailableModes: [] }];
+  const preferences = resolveChatPreferences({ modelMode: "chat", selectedChatModel: saved, selectedImageModel: saved },
+    { modelMode: "chat", selectedChatModel: replacement, selectedImageModel: replacement });
+  assert.deepEqual(preferences.selectedChatModel, saved);
+  assert.deepEqual(parseModelRefValue(modelRefKey(replacement)), replacement);
+  const [oldLabel, newLabel] = library.map(modelChoiceLabels(library, "chat"));
+  assert.notEqual(oldLabel, newLabel);
+  assert.match(oldLabel, /连接已移除/);
+  assert.doesNotMatch(newLabel, /连接已移除/);
+  const options = { attempted: false, fixedByTemplate: false };
+  const chat = resolveComposerModel(preferences.selectedChatModel, "chat", library, options);
+  assert.equal(chat.available, undefined);
+  assert.equal(chat.hint?.action, "choose");
+  assert.equal(chat.hint?.text, oldLabel);
+  assert.equal(resolveComposerModel(preferences.selectedImageModel, "image", library, options).available, original);
+  assert.deepEqual(resolveComposerModel(saved, "chat", null, options), {});
+  assert.equal(resolveComposerModel(saved, "chat", [], options).hint?.action, "add");
+  assert.doesNotMatch(modelChoiceLabels(library, "image")(original), /连接已移除/);
+});
+
+test("restored image models and alternative choices must satisfy the same endpoint constraints", () => {
+  const editor = modelLibraryItemSchema.parse(fixtureLibraryItem("edit", ["image"], {
+    imageConstraints: { minReferences: 1 }, endpointImageInput: null,
+  }));
+  const unsupported = modelLibraryItemSchema.parse(fixtureLibraryItem("vector", ["image"], {
+    imageConstraints: { outputSupported: false },
+  }));
+  const options = { attempted: false, fixedByTemplate: false };
+  const result = resolveComposerModel(editor, "image", [editor, unsupported], options);
+  assert.equal(result.available, undefined);
+  assert.equal(result.hint?.action, "add");
+  assert.match(result.hint!.text, /参考图端点/);
+  const verified = { ...editor, endpointImageInput: true };
+  assert.equal(resolveComposerModel(unsupported, "image", [verified, unsupported], options).hint?.action, "choose");
+  assert.equal(resolveComposerModel(editor, "image", [verified], options).available, verified);
+});
 
 test("chat API client preserves actionable API errors and handles non-JSON failures", async (t) => {
   t.mock.method(globalThis, "fetch", async () => Response.json({ error: { code: "RATE_LIMITED", message: "Too many requests", details: { retryAfterSeconds: 12 } } }, { status: 429 }));
@@ -247,6 +377,28 @@ test("image generation and message persistence send private references without e
   } });
   assert.equal(calls[1].body.status, "success");
   assert.equal(JSON.stringify(calls).includes("base64"), false);
+});
+
+test("image generation keeps mask position and omits OpenAI options for other providers", async t => {
+  const bodies: unknown[] = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(url, "/api/image");
+    bodies.push(JSON.parse(init.body));
+    return Response.json({ asset: { assetId: "output" } });
+  });
+  const model = { providerId: "openai", modelId: "gpt-image-1" } as const;
+  const inputImages = ["source", "mask", "style"].map(id => ({ url: "/api/media/" + id, mediaType: "image/png" }));
+  const files = inputImages.map(image => ({ ...image, type: "file" as const }));
+  const options = { aspectRatio: "2:3", outputFormat: "jpeg", quality: "medium", maskIndex: 1 } as const;
+  const other = { ...model, providerId: "openrouter" } as const;
+  await chatApi.generateImage("edit", model, files, "id", options);
+  await chatApi.generateImage("draw", model, []);
+  await chatApi.generateImage("edit", other, files, "id", options);
+  assert.deepEqual(bodies, [
+    { prompt: "edit", model, inputImages, chatId: "id", ...options },
+    { prompt: "draw", model, inputImages: [] },
+    { prompt: "edit", model: other, inputImages, chatId: "id" },
+  ]);
 });
 
 test("direct messages accept normalized attachments after a lost response but reject different saved messages", async t => {

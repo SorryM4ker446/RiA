@@ -2,6 +2,7 @@ import { t } from "@/lib/locale";
 import { encodeImageMessage, type ModelMode, type UploadableFilePart } from "@/features/chat/page-utils";
 import { encodePersistedUserMessage } from "@/lib/ai/ui-message";
 import { attachmentValidationError, MEDIA_LIMITS } from "@/lib/media/limits";
+import type { OpenAIImageOptions } from "@/lib/media/generation-recipe";
 import { assetIdFromUrl } from "@/lib/media/message-codec";
 import type { UIMessage } from "ai";
 import type { ModelRef } from "@/lib/models/preferences-schema";
@@ -9,6 +10,7 @@ import type { Dispatch, RefObject, SetStateAction } from "react";
 import { type ChangeEvent, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { chatApi, filesToUploadParts, persistConversationMessage, persistDirectResult } from "@/features/chat/api-client";
 import { attachmentLabel } from "@/features/chat/draft";
+import { imageDraftSelection, imageEditFor } from "./image-draft";
 import { DRAFT_CHAT, type BeginDirect, type ComposerDraft, type ConversationSession } from "@/features/chat/conversation-session";
 
 type Options = {
@@ -82,6 +84,9 @@ export async function runAttachmentUpload({ files, isReady, modelMode, existingC
  * Return whether the prompt was saved, independently of provider success. */
 export async function runMediaGeneration({ model, content, uploadParts, draft, session, beginDirect, isVisible, loadChats, setPageError, onUserMessage }: GenerationOptions) {
   if (!model) throw new Error(t("mediaGen.needModel"));
+  // History edits do not own the current composer's settings.
+  const { options: imageOptions, blocked } = imageDraftSelection(draft?.imageEdit, uploadParts, model);
+  if (blocked || (draft?.imageEdit?.mask && draft.attachments !== uploadParts)) return false;
   let operation: Awaited<ReturnType<BeginDirect>>;
   try {
     operation = await beginDirect("image", content || t("models.mode.image"));
@@ -118,11 +123,11 @@ export async function runMediaGeneration({ model, content, uploadParts, draft, s
     });
     promptSaved = true;
     if (target.isDisposed) return true;
-    const cleared = draft && session.getSnapshot().draft === draft ? { ...draft, text: "" } : null;
+    const cleared = draft?.text && session.getSnapshot().draft === draft ? { ...draft, text: "" } : null;
     if (cleared) session.setDraft(cleared, { typed: false });
     let payload;
     try {
-      payload = await chatApi.generateImage(content, model, uploadParts, chatId);
+      payload = await chatApi.generateImage(content, model, uploadParts, chatId, imageOptions);
     } catch (error) {
       // A retry should keep the prompt with its references. Never replace
       // text or attachments the user changed while the provider was busy.
@@ -152,7 +157,18 @@ export async function runMediaGeneration({ model, content, uploadParts, draft, s
       chat.messages = chat.messages.filter(message => message.id !== userMessage.id && message.id !== assistantId);
     }
     if (isVisible(target)) setPageError(current => current ?? (error instanceof Error ? error.message : t("chatApi.persistMessageFailed")));
-  } finally { finish(); }
+  } finally {
+    try {
+      // A failed first submission still owns the unbound draft. Restore it to
+      // the new conversation only if both composers are unchanged. Otherwise
+      // leave the ordinary draft recovery action available.
+      if (draft && session.id === DRAFT_CHAT && session !== target && session.getSnapshot().draft === draft
+        && !target.isDisposed && (isVisible(target) || isVisible(session))) {
+        target.hydrate();
+        if (!target.draftTypedHere && !target.uploading) session.moveDraftTo(target, false, { onlyIfEmpty: true });
+      }
+    } finally { finish(); }
+  }
   return promptSaved;
 }
 
@@ -167,11 +183,33 @@ export function remainingAttachments(current: UploadableFilePart[], sent: Upload
   return current.filter((part) => !sentParts.has(part));
 }
 
+/** The mask belongs to a particular pair of attachments, even when other
+ * references are removed, inserted or replaced with the same file again. */
+function useImageOptions(session: ConversationSession, model: ModelRef | null, attachments: UploadableFilePart[]) {
+  const read = () => session.getSnapshot().draft.imageEdit;
+  const edit = useSyncExternalStore(session.subscribe, read, read);
+  const { options: imageOptions, blocked: maskBlocked } = imageDraftSelection(edit, attachments, model);
+  function setImageOptions(options: OpenAIImageOptions) {
+    const draft = session.getSnapshot().draft;
+    if (session.isDisposed || draft.attachments !== attachments || edit !== draft.imageEdit) return;
+    if (maskBlocked) {
+      if (edit?.mask) session.setDraft({ ...draft, imageEdit: imageEditFor(edit.modelId, attachments, edit) });
+      else session.setDraft({ ...draft, imageEdit: undefined });
+      return;
+    }
+    if (model?.providerId !== "openai") return;
+    if (options.maskIndex !== undefined && attachments[options.maskIndex]?.mediaType !== "image/png") return;
+    session.setDraft({ ...draft, imageEdit: imageEditFor(model.modelId, attachments, options) });
+  }
+  return { imageOptions, setImageOptions, maskBlocked, maskIndex: edit?.mask?.index };
+}
+
 export function useMediaGeneration({ session, beginDirect, checkAfterDisconnect, isConversationReady, loadChats, setPageError, modelMode, selectedImageModel, textareaRef, onUserMessage }: Options) {
   // Attachments are part of the conversation's draft: stored as the reference the
   // upload returned rather than as the chosen file, since a file cannot be recovered
   // after a reload and a reference can.
   const attachments = useSyncExternalStore(session.subscribe, () => session.getSnapshot().draft.attachments, () => session.getSnapshot().draft.attachments);
+  const imageControls = useImageOptions(session, modelMode === "image" ? selectedImageModel : null, attachments);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const visible = useRef<ConversationSession | null>(session);
   const modeRef = useRef(modelMode);
@@ -183,7 +221,7 @@ export function useMediaGeneration({ session, beginDirect, checkAfterDisconnect,
   const attachmentNames = attachments.map(attachmentLabel);
   const setAttachmentsOf = (target: ConversationSession, change: (current: UploadableFilePart[]) => UploadableFilePart[]) =>
     target.setDraft(draft => ({ ...draft, attachments: change(draft.attachments) }));
-  const reuseImageActionLabel = modelMode === "image" ? t("mediaGen.reuseEdit") : null;
+  const reuseImageActionLabel = modelMode === "image" ? t(attachments.length ? "mediaGen.reuseReference" : "mediaGen.reuseEdit") : null;
   function clearAttachments() {
     setAttachmentsOf(session, () => []);
     if (fileInputRef.current) fileInputRef.current.value = "";
@@ -273,7 +311,7 @@ export function useMediaGeneration({ session, beginDirect, checkAfterDisconnect,
     });
   }
   return {
-    attachments, fileInputRef, attachmentNames, reuseImageActionLabel, clearAttachments, removeAttachmentAt,
+    attachments, fileInputRef, attachmentNames, ...imageControls, reuseImageActionLabel, clearAttachments, removeAttachmentAt,
     appendAttachments, onReuseImageForEditing, onAttachmentInputChange, generateImage,
   };
 }

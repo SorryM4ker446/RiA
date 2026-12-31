@@ -8,6 +8,22 @@ import { Button } from "@/components/ui/button";
 import { ImageViewer } from "@/components/media/image-viewer";
 import { assetKind, formatBytes, type AssetDetail, type SourceChat } from "@/features/media/api-client";
 import { formatDateTime, t, tf } from "@/lib/locale";
+import type { GenerationRecipe } from "@/lib/media/generation-recipe";
+import { isGatewayId } from "../../../electron/model-providers";
+
+function generationParameters(recipe: GenerationRecipe) {
+  const parts: string[] = [t("asset.quantity")];
+  if (recipe.aspectRatio) parts.push(t("asset.aspectRatio") + recipe.aspectRatio);
+  if (recipe.type === "video") {
+    parts.push(t("asset.duration") + (recipe.duration === undefined ? t("asset.modelDefault") : recipe.duration + " " + t("asset.seconds")));
+    parts.push(t("asset.fps") + (recipe.fps ?? t("asset.modelDefault")));
+  } else {
+    if (recipe.quality) parts.push(tf("asset.quality", { quality: t(`chat.imageOptions.${recipe.quality}`) }));
+    if (recipe.outputFormat) parts.push(tf("asset.outputFormat", { format: recipe.outputFormat.toUpperCase() }));
+    if (parts.length === 1 && recipe.maskIndex === undefined) parts.push(t("asset.otherOptions"));
+  }
+  return parts.join(" · ");
+}
 
 /**
  * showInFolder: selects the asset's own file in the file manager (in the desktop
@@ -24,6 +40,9 @@ export function AssetDetailPanel({ asset, busy, close, download, remove, showInF
   const isImage = asset.mediaType.startsWith("image/");
   const promptText = asset.generation?.prompt || asset.description || "";
   const recipe = asset.generation;
+  const provider = asset.modelProvider ?? recipe?.modelProvider;
+  const providerName = asset.modelProviderName || provider;
+  const editing = recipe?.type === "image" && recipe.inputImages.length > 0 && (provider === "openai" || isGatewayId(provider));
   const previewAlt = recipe ? t("asset.previewAlt") : asset.description || t("asset.previewAlt");
   const chats = [...new Map([...(asset.sourceChat ? [asset.sourceChat] : []), ...asset.references.map(ref => ref.chat)].map(chat => [chat.id, chat])).values()];
   return <section aria-label={t("asset.detailTitle")} className="media-detail space-y-5">
@@ -52,7 +71,11 @@ export function AssetDetailPanel({ asset, busy, close, download, remove, showInF
     <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm">
       <dt className="text-muted-foreground">{t("asset.typeAndSize")}</dt><dd>{assetKind(asset.kind)} · {asset.mediaType} · {formatBytes(asset.byteSize)}</dd>
       <dt className="text-muted-foreground">{t("asset.createdAt")}</dt><dd>{formatDateTime(asset.createdAt)}</dd>
-      <dt className="text-muted-foreground">{t("asset.model")}</dt><dd className="break-words font-mono text-[13px]">{asset.modelId || t("asset.unrecorded")}</dd>
+      {providerName && <><dt className="text-muted-foreground">{t("models.providerLabel")}</dt>
+        <dd className="wrap-anywhere" title={provider}>{providerName}
+          {providerName !== provider && isGatewayId(provider) && <span className="text-xs text-muted-foreground"> · {provider.slice(-8)}</span>}
+        </dd></>}
+      <dt className="text-muted-foreground">{t("asset.model")}</dt><dd className="wrap-anywhere font-mono text-[13px]">{asset.modelId || recipe?.modelId || t("asset.unrecorded")}</dd>
       <dt className="text-muted-foreground">{t("asset.resourceId")}</dt><dd className="break-all font-mono text-[13px]">{asset.id}</dd>
       <dt className="text-muted-foreground">{t("asset.references")}</dt><dd>{asset.messageReferenceCount} {t("asset.messageUnit")} · {asset.generationReferenceCount} {t("asset.generationUnit")}</dd>
     </dl>
@@ -61,11 +84,15 @@ export function AssetDetailPanel({ asset, busy, close, download, remove, showInF
       {/* All of it, however long: this is the one place the prompt is shown. */}
       <p className="asset-prompt whitespace-pre-wrap break-words rounded-lg bg-muted p-3 text-sm leading-6" data-testid="asset-prompt">{promptText || t("asset.unrecordedText")}</p></div>
     {recipe ? <div className="space-y-2 text-sm"><h3 className="font-medium tracking-label">{t("asset.generationParams")}</h3>
-      <p>{t("asset.quantity")} · {recipe.aspectRatio ? `${t("asset.aspectRatio")}${recipe.aspectRatio}` : t("asset.otherOptions")}
-        {recipe.type === "video" ? ` · ${t("asset.duration")}${recipe.duration === undefined ? t("asset.modelDefault") : `${recipe.duration} ${t("asset.seconds")}`} · ${t("asset.fps")}${recipe.fps ?? t("asset.modelDefault")}` : null}</p>
+      <p>{generationParameters(recipe)}</p>
       <p className="text-xs text-muted-foreground">{t(recipe.type === "video" ? "lib.media.videoGenerationRemoved" : "asset.recipeNote")}</p>
-      <p>{t("asset.referenceImages")}{recipe.inputImages.length} {t("asset.imageUnit")}</p>
-      {recipe.inputImages.map((input, index) => <Button key={`${input.assetId}-${index}`} variant="ghost" size="sm" disabled={busy} onClick={() => inspect(input.assetId)}>{t("asset.viewReference")} {index + 1}</Button>)}
+      {editing ? <p>{t("asset.editInputs")}</p> : <p>{t("asset.referenceImages")}{recipe.inputImages.length} {t("asset.imageUnit")}</p>}
+      <div className="flex flex-wrap gap-2 empty:hidden">
+        {recipe.inputImages.map((input, index) => <Button key={`${input.assetId}-${index}`} variant="ghost" size="sm" disabled={busy} onClick={() => inspect(input.assetId)}>
+          {editing ? `${index + 1} · ${t(index === 0 ? "chat.imageOptions.source" : index === recipe.maskIndex ? "chat.imageOptions.mask" : "chat.imageOptions.reference")}`
+            : `${t("asset.viewReference")} ${index + 1}`}
+        </Button>)}
+      </div>
     </div> : <p className="text-sm text-muted-foreground">{t("asset.noRecipe")}</p>}
     <div className="space-y-2 text-sm"><h3 className="font-medium tracking-label">{t("asset.sourceChats")}</h3>
       {chats.length ? chats.map(chat => <div key={chat.id} className="flex flex-wrap items-center gap-2"><span className="break-words text-sm">{chat.title}{chat.id === asset.sourceChat?.id ? t("asset.generationSource") : ""}</span><Button size="sm" variant="ghost" disabled={busy} onClick={() => openChat(chat)}>{chat.archived ? t("asset.reopenChat") : t("asset.openChat")}</Button></div>) : <p className="text-muted-foreground">{t("asset.noSource")}</p>}

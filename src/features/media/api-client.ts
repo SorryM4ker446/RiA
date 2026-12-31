@@ -5,7 +5,11 @@ import type { GenerationRecipe } from "@/lib/media/generation-recipe";
 
 export type Asset = { id: string; url: string; mediaType: string; byteSize: number; kind: string; modelId: string | null; description: string | null; createdAt: string; referenceCount: number };
 export type SourceChat = { id: string; title: string; archived: boolean };
-export type AssetDetail = Omit<Asset, "referenceCount"> & { generation: GenerationRecipe | null; sourceChat: SourceChat | null; references: { messageId: string; chat: SourceChat }[]; usedByGenerations: string[]; messageReferenceCount: number; generationReferenceCount: number; regenerationUnavailable: string | null };
+export type AssetDetail = Omit<Asset, "referenceCount"> & {
+  modelProvider: string | null; modelProviderName: string | null; generation: GenerationRecipe | null;
+  sourceChat: SourceChat | null; references: { messageId: string; chat: SourceChat }[]; usedByGenerations: string[];
+  messageReferenceCount: number; generationReferenceCount: number; regenerationUnavailable: string | null;
+};
 export type Filters = { type: string; kind: string; usage: string };
 
 export class MediaRequestError extends Error {

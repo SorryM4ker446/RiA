@@ -22,6 +22,7 @@ async function POSTHandler(req: NextRequest, context: { params: Promise<{ id: st
     // a recipe written before references were provider-qualified still resolves
     // to the provider it was actually generated through.
     const body = { prompt: recipe.prompt, model: recipeModelRef(recipe), ...(detail.sourceChat ? { chatId: detail.sourceChat.id } : {}),
+      quality: recipe.quality, outputFormat: recipe.outputFormat, maskIndex: recipe.maskIndex,
       inputImages: inputs, ...(recipe.aspectRatio ? { aspectRatio: recipe.aspectRatio } : {}) };
     return Response.json(await generateStoredImage(body, req.signal, { allowFallback: false }), { status: 201, headers: { "Cache-Control": "private, no-store" } });
   } catch (error) { return createApiErrorResponse(error, t("api.media.regenerateFailed")); }

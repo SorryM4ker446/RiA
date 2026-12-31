@@ -109,6 +109,7 @@ function sameQueuedContent(left: QueuedItem, right: QueuedItem) {
   return left.text === right.text && left.steeringId === right.steeringId
     && left.steeringTarget === right.steeringTarget && left.queueTransfer === right.queueTransfer
     && isDeepStrictEqual(left.attachments, right.attachments)
+    && isDeepStrictEqual(left.imageEdit, right.imageEdit)
     && isDeepStrictEqual(left.workspaceReferences ?? [], right.workspaceReferences ?? []);
 }
 
@@ -134,6 +135,7 @@ function draftContent(raw: string) {
     || typeof parsed.updatedAt !== "number" || !Number.isFinite(parsed.updatedAt)) throw new Error("Invalid stored draft.");
   if (Date.now() - parsed.updatedAt > DRAFT_MAX_AGE_MS || (!parsed.text && !parsed.attachments.length)) return null;
   return { text: parsed.text, attachments: parsed.attachments, workspaceReferences: parsed.workspaceReferences,
+    ...(parsed.imageEdit !== undefined && { imageEdit: parsed.imageEdit }),
     ...(pending ? { steeringTarget: pending.target, steeringId: pending.id } : {}) };
 }
 

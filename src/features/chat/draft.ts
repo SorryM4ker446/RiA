@@ -4,6 +4,7 @@ import { DRAFT_MAX_AGE_MS as MAX_AGE_MS, NEW_CONVERSATION_DRAFT, isStoredAttachm
 import type { UploadableFilePart } from "@/features/chat/page-utils";
 import { workspaceReferencesSchema, type WorkspaceReference } from "@/lib/project-files/reference-schema";
 import { chatStorage, mutateChatStorage, type ChatStorage, type ChatStorageChange, type StoredVersion } from "./chat-storage";
+import { imageEditSchema, type ImageEdit } from "./image-draft";
 
 /**
  * An unsent message, kept per conversation.
@@ -23,6 +24,7 @@ import { chatStorage, mutateChatStorage, type ChatStorage, type ChatStorageChang
 export type ChatDraft = {
   text: string;
   attachments: UploadableFilePart[];
+  imageEdit?: ImageEdit;
   workspaceReferences?: WorkspaceReference[];
   updatedAt: number;
   queueTransfer?: string;
@@ -59,7 +61,7 @@ export function draftValue(draft: Omit<ChatDraft, "updatedAt">) {
   if (!draft.text && draft.attachments.length === 0) return null;
   // Even a server rejection for excessive length must return the full editable input.
   return JSON.stringify({ text: draft.text, queueTransfer: draft.queueTransfer, pendingUpdate: draft.pendingUpdate, attachments: draft.attachments,
-    workspaceReferences: draft.workspaceReferences, updatedAt: Date.now() } satisfies ChatDraft);
+    workspaceReferences: draft.workspaceReferences, imageEdit: draft.imageEdit, updatedAt: Date.now() } satisfies ChatDraft);
 }
 
 /** Only intact drafts can be expired or migrated on read. A partially
@@ -73,16 +75,19 @@ function decodeDraft(raw: string | null): { draft: ChatDraft | null; damaged: bo
     const updatedAt = parsed.updatedAt;
     if (typeof updatedAt !== "number" || !Number.isFinite(updatedAt)) return { draft: null, damaged: true };
     const references = workspaceReferencesSchema.safeParse(parsed.workspaceReferences);
+    const edit = imageEditSchema.optional().safeParse(parsed.imageEdit);
     const pending = parsed.pendingUpdate;
     const pendingUpdate = pending && steeringRequest.safeParse({ target: pending.target, id: pending.id, text }).success
       ? { target: pending.target, id: pending.id } : undefined;
     const damaged = typeof parsed.text !== "string" || !Array.isArray(parsed.attachments)
       || (pending !== undefined && !pendingUpdate)
-      || attachments.length !== parsed.attachments.length || (parsed.workspaceReferences !== undefined && !references.success);
+      || !edit.success || attachments.length !== parsed.attachments.length || (parsed.workspaceReferences !== undefined && !references.success);
     if ((!text && !attachments.length) || Date.now() - updatedAt > MAX_AGE_MS) return { draft: null, damaged };
     return { damaged, draft: { text, attachments, updatedAt,
       ...(typeof parsed.queueTransfer === "string" ? { queueTransfer: parsed.queueTransfer } : {}),
       ...(pendingUpdate && { pendingUpdate }),
+      // Never turn a partially readable mask into a normal upload.
+      ...(parsed.imageEdit !== undefined && { imageEdit: edit.success && attachments.length === parsed.attachments?.length ? edit.data : null }),
       workspaceReferences: references.data } };
   } catch { return { draft: null, damaged: true }; }
 }
@@ -133,6 +138,7 @@ export function releaseStoredChatDraft(chatId: string | null, draft: Omit<ChatDr
     const saved = snapshotDraft(snapshot);
     if (!saved || saved.text !== draft.text
       || JSON.stringify(saved.attachments) !== JSON.stringify(draft.attachments)
+      || JSON.stringify(saved.imageEdit) !== JSON.stringify(draft.imageEdit)
       || JSON.stringify(saved.workspaceReferences) !== JSON.stringify(draft.workspaceReferences)) return;
     const changes = (storage: ChatStorage) => {
       const current = draftSnapshot(storage, chatId);

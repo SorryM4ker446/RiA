@@ -2,7 +2,8 @@ import { expect, test as base, type Page } from "@playwright/test";
 import { trackChatStreams, waitForChatStream } from "../helpers/chat-stream";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { openWorkspace } from "../helpers/workspace-entry";
-import { configureOfflineModels } from "../helpers/model-fixture";
+import { configureOfflineModels, fixtureLibraryItem, modelsRouteFixture } from "../helpers/model-fixture";
+import { openRecentConversations } from "../helpers/conversations";
 import { browserApi } from "../helpers/browser-api";
 import { distinctPng } from "../helpers/model-provider";
 
@@ -64,6 +65,244 @@ test("image mode and library regeneration each record the provider's charge", as
   expect(usage.recent).toEqual(Array.from({ length: 2 }, () => expect.objectContaining({
     mode: "image", source: "media", status: "success", costUsd: 0.0123, costSource: "provider",
   })));
+  await page.goto(app.origin + "/media?asset=" + regenerated.body.asset.assetId);
+  const detail = page.getByRole("region", { name: "媒体详情" });
+  await expect(detail.getByText("OpenRouter", { exact: true })).toBeVisible();
+  await expect(detail).toContainText(regenerated.body.modelId);
+  await expect(detail.getByTestId("asset-prompt")).toHaveText("Draw a red tree.");
+});
+
+test("refreshing defaults keeps a new draft on its chosen image model and cannot send to a removed target", async ({ page, app }) => {
+  await openWorkspace(page, app.origin);
+  let revision = 0;
+  await page.route("**/api/models", route => route.fulfill({ json: modelsRouteFixture([
+    fixtureLibraryItem(revision ? "next-chat" : "first-chat", ["chat"]),
+    fixtureLibraryItem("default-image", ["image"]),
+    ...(revision < 2 ? [fixtureLibraryItem("gpt-image-1", ["image"], { providerId: "openai", name: revision ? "Studio updated" : "Studio" })] : []),
+  ], { chat: revision ? "next-chat" : "first-chat", image: "default-image" }) }));
+  const requests: string[] = [];
+  await page.route(/\/api\/(conversations|chat|image)$/, route => {
+    if (route.request().method() !== "POST") return route.continue();
+    requests.push(route.request().url());
+    return route.abort();
+  });
+  await page.goto(app.origin + "/chat");
+  const model = page.getByRole("combobox", { name: "选择模型", exact: true });
+  const mode = (name: string) => page.getByRole("combobox", { name, exact: true });
+  const select = (name: string) => page.getByRole("option", { name, exact: true }).click();
+  await expect(model).toHaveText("first-chat");
+  await mode("聊天模式").click();
+  await select("文生图模式");
+  await model.click();
+  await select("Studio");
+  const input = page.getByPlaceholder(/描述你想生成的图片/);
+  await input.fill("Keep my draft and its destination");
+  await page.getByLabel("选择要上传的附件", { exact: true })
+    .setInputFiles({ name: "scene.png", mimeType: "image/png", buffer: distinctPng(5) });
+  await expect(mode("参考图模式")).toBeVisible();
+  const refresh = async () => {
+    revision++;
+    const reloaded = page.waitForResponse("**/api/models");
+    await page.evaluate(() => window.dispatchEvent(new Event("ria:model-preferences-changed")));
+    await (await reloaded).finished();
+  };
+  await refresh();
+  await expect(model).toHaveText("Studio updated");
+  await expect(input).toHaveValue("Keep my draft and its destination");
+  // Untouched choices still inherit the current defaults.
+  await mode("参考图模式").click();
+  await select("聊天模式");
+  await expect(model).toHaveText("next-chat");
+  await mode("聊天模式").click();
+  await select("参考图模式");
+  await expect(model).toHaveText("Studio updated");
+  await refresh();
+  await expect(model).toContainText("当前模型不可用：gpt-image-1");
+  await input.press("Enter");
+  await expect(page.getByRole("status").filter({ hasText: "先选择一个模型再发送" })).toBeVisible();
+  await expect(input).toHaveValue("Keep my draft and its destination");
+  expect(requests).toEqual([]);
+});
+
+test("a restored editor without an eligible endpoint stays disabled until another model is chosen", async ({ page, app }) => {
+  await openWorkspace(page, app.origin);
+  const library = modelsRouteFixture([
+    fixtureLibraryItem("offline-editor", ["image"], { imageConstraints: { minReferences: 1 }, endpointImageInput: null }),
+    fixtureLibraryItem("working-image", ["image"]),
+  ], { image: "offline-editor" });
+  library.data.defaultMode = "image";
+  await page.route("**/api/models", route => route.fulfill({ json: library }));
+  const requests: string[] = [];
+  await page.route(/\/api\/(conversations|image)$/, route => {
+    if (route.request().method() !== "POST") return route.continue();
+    requests.push(route.request().url());
+    return route.abort();
+  });
+  await page.goto(app.origin + "/chat");
+  const hint = page.getByRole("status").filter({ hasText: "没有已确认兼容的参考图端点" });
+  const draft = page.locator("textarea[data-chat-draft]");
+  await expect(hint).toBeVisible();
+  await draft.fill("Keep my image draft");
+  await draft.press("Enter");
+  const choose = page.getByRole("status").filter({ hasText: "先选择一个模型再发送" });
+  await choose.getByRole("button", { name: "选择模型" }).click();
+  await expect(page.getByRole("option", { name: "offline-editor", exact: true })).toBeDisabled();
+  await page.getByRole("option", { name: "working-image", exact: true }).click();
+  await expect(page.getByRole("combobox", { name: "选择模型", exact: true })).toHaveText("working-image");
+  await expect(choose).toHaveCount(0);
+  await expect(draft).toHaveValue("Keep my image draft");
+  expect(requests).toEqual([]);
+});
+
+test("OpenAI image options follow the selected conversation, model and original mask pair", async ({ page, app }) => {
+  await openWorkspace(page, app.origin);
+  const selected = { providerId: "openai", modelId: "gpt-image-1" };
+  const settings = modelsRouteFixture([
+    fixtureLibraryItem(selected.modelId, ["image"], { providerId: "openai" }),
+    fixtureLibraryItem("gpt-image-1.5", ["image"], { providerId: "openai" }),
+    fixtureLibraryItem("router-image", ["image"]),
+  ]);
+  await page.route("**/api/models", route => route.fulfill({ json: settings }));
+  // Exercise real uploads, conversation writes and retries without a paid request.
+  await page.route("**/api/image", route => route.fulfill({ status: 503, json: { error: { message: "offline-image-refusal" } } }));
+  const modelPreferences = { modelMode: "image", selectedImageModel: selected, selectedChatModel: null };
+  const first = (await browserApi(page, "/api/conversations", "POST", { title: "Canvas A", modelPreferences })).body.data;
+  await browserApi(page, "/api/conversations", "POST", { title: "Canvas B", modelPreferences });
+  await page.goto(app.origin + "/chat?conversationId=" + first.id);
+  const options = page.getByRole("button", { name: "图片选项", exact: true });
+  const panel = page.getByRole("dialog", { name: "图片选项" });
+  async function closeOptions() {
+    await page.keyboard.press("Escape");
+    await expect(panel).toBeHidden();
+  }
+  const selectedModel = page.getByRole("combobox", { name: "选择模型", exact: true });
+  const mask = panel.getByRole("combobox", { name: "蒙版", exact: true });
+  const input = page.getByPlaceholder(/描述你想生成的图片/);
+  const attachments = page.getByRole("list", { name: "已添加的附件" });
+  const image = (name: string) => attachments.getByRole("listitem").filter({ has: page.getByRole("img", { name, exact: true }) });
+  await options.click();
+  await expect(mask).toHaveCount(0);
+  await panel.getByRole("radio", { name: "1:1" }).click();
+  await closeOptions();
+  await expect(options).toContainText("1:1");
+  const conversations = await openRecentConversations(page);
+  await conversations.getByRole("button", { name: /^Canvas B/ }).click();
+  await expect(options).toHaveText("图片选项");
+  await options.click();
+  await panel.getByRole("radio", { name: "2:3" }).click();
+  await closeOptions();
+  await selectedModel.click();
+  await page.getByRole("option", { name: "gpt-image-1.5", exact: true }).click();
+  await expect(options).toHaveText("图片选项");
+  await selectedModel.click();
+  await page.getByRole("option", { name: "router-image", exact: true }).click();
+  await expect(options).toHaveCount(0);
+  await conversations.getByRole("button", { name: /^Canvas A/ }).click();
+  await expect(selectedModel).toContainText(selected.modelId);
+  await expect(options).toHaveText("图片选项");
+  const sharp = (await import("sharp")).default;
+  const png = (name: string, id: number) => ({ name, mimeType: "image/png", buffer: distinctPng(id) });
+  const jpeg = await sharp({ create: { width: 1, height: 1, channels: 3, background: "red" } }).jpeg().toBuffer();
+  const transparent = await sharp({ create: { width: 1, height: 1, channels: 4, background: "transparent" } }).png().toBuffer();
+  await page.getByLabel("选择要上传的附件", { exact: true }).setInputFiles([
+    png("source.png", 1), { name: "style.jpg", mimeType: "image/jpeg", buffer: jpeg },
+    { name: "mask.png", mimeType: "image/png", buffer: transparent }, png("other.png", 2),
+  ]);
+  await expect(attachments.getByRole("img")).toHaveCount(4);
+  await expect(page.getByRole("combobox", { name: "参考图模式", exact: true })).toContainText("参考图模式");
+  await expect(image("source.png")).toContainText("原图");
+  await options.click();
+  await panel.getByRole("radio", { name: "3:2" }).click();
+  await panel.getByRole("radio", { name: "高", exact: true }).click();
+  await panel.getByRole("radio", { name: "WEBP" }).click();
+  await expect(mask).toContainText("不使用蒙版");
+  await mask.click();
+  await expect(page.getByRole("option", { name: /source.png|style.jpg/ })).toHaveCount(0);
+  await page.getByRole("option", { name: /mask.png/ }).click();
+  await expect(mask).toContainText("mask.png");
+  await expect(page.getByRole("listbox")).toHaveCount(0);
+  await closeOptions();
+  await image("style.jpg").getByRole("button", { name: "移除这张图片" }).click();
+  await expect(image("mask.png")).toContainText("2 · 蒙版");
+  const urls = await attachments.getByRole("img").evaluateAll(items => items.map(item => item.getAttribute("src")));
+  await input.fill("Edit this picture");
+  const send = page.getByRole("button", { name: "发送", exact: true });
+  const [request] = await Promise.all([page.waitForRequest("**/api/image"), send.click()]);
+  expect(request.postDataJSON()).toEqual({
+    prompt: "Edit this picture", chatId: first.id, model: selected,
+    aspectRatio: "3:2", quality: "high", outputFormat: "webp", maskIndex: 1,
+    inputImages: urls.map(url => ({ url, mediaType: "image/png" })),
+  });
+  await expect(input).toHaveValue("Edit this picture");
+  await expect(send).toBeEnabled();
+  await selectedModel.click();
+  await page.getByRole("option", { name: "router-image", exact: true }).click();
+  await expect(send).toBeDisabled();
+  await expect(image("mask.png")).toContainText("2 · 蒙版");
+  await expect(page.getByRole("alert").filter({ hasText: "蒙版与当前模型或原图不匹配" })).toBeVisible();
+  await selectedModel.click();
+  await page.getByRole("option", { name: selected.modelId, exact: true }).click();
+  await expect(send).toBeEnabled();
+  await expect(options).toContainText("WEBP");
+  await image("source.png").getByRole("button", { name: "移除这张图片" }).click();
+  await expect(image("mask.png")).toContainText("1 · 蒙版");
+  await expect(send).toBeDisabled();
+  await page.getByRole("button", { name: "改用普通图片", exact: true }).click();
+  await expect(image("mask.png")).toContainText("1 · 原图");
+  await options.click();
+  await expect(mask).toContainText("不使用蒙版");
+  await panel.getByRole("button", { name: "恢复默认" }).click();
+  await closeOptions();
+  const [retry] = await Promise.all([page.waitForRequest("**/api/image"), send.click()]);
+  expect(retry.postDataJSON()).toEqual({
+    prompt: "Edit this picture", chatId: first.id, model: selected,
+    inputImages: urls.slice(1).map(url => ({ url, mediaType: "image/png" })),
+  });
+  await expect(send).toBeEnabled();
+  for (const name of ["mask.png", "other.png"]) await image(name).getByRole("button", { name: "移除这张图片" }).click();
+  await expect(page.getByRole("combobox", { name: "文生图模式", exact: true })).toContainText("文生图模式");
+});
+
+test("a failed first image edit restores the prompt, source and mask in its new conversation across reload", async ({ page, app }) => {
+  const model = { providerId: "openai", modelId: "gpt-image-1" };
+  const settings = modelsRouteFixture([fixtureLibraryItem(model.modelId, ["image"], { providerId: "openai" })]);
+  await page.route("**/api/models", route => route.fulfill({ json: {
+    ...settings, data: { ...settings.data, defaultMode: "image", image: { model, fallback: null } },
+  } }));
+  await page.route("**/api/image", route => route.fulfill({ status: 503, json: { error: { message: "offline-image-refusal" } } }));
+  await openWorkspace(page, app.origin);
+  const input = page.getByPlaceholder(/描述你想生成的图片/);
+  await input.fill("Retouch only the masked area");
+  const files = ["source.png", "mask.png"].map((name, index) => ({ name, mimeType: "image/png", buffer: distinctPng(index + 1) }));
+  await page.getByLabel("选择要上传的附件", { exact: true }).setInputFiles(files);
+  const attachments = page.getByRole("list", { name: "已添加的附件" });
+  await expect(attachments.getByRole("img")).toHaveCount(2);
+  const options = page.getByRole("button", { name: "图片选项", exact: true });
+  await options.click();
+  const panel = page.getByRole("dialog", { name: "图片选项" });
+  await panel.getByRole("radio", { name: "高", exact: true }).click();
+  await panel.getByRole("combobox", { name: "蒙版", exact: true }).click();
+  await page.getByRole("option", { name: /mask.png/ }).click();
+  await expect(page.getByRole("listbox")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(panel).toBeHidden();
+  const send = page.getByRole("button", { name: "发送", exact: true });
+  const [created, sent] = await Promise.all([
+    page.waitForResponse(response => response.request().method() === "POST" && response.url().endsWith("/api/conversations")),
+    page.waitForRequest("**/api/image"),
+    send.click(),
+  ]);
+  const chatId = (await created.json()).data.id;
+  expect(sent.postDataJSON()).toMatchObject({ model, chatId, quality: "high", maskIndex: 1 });
+  await expect(send).toBeEnabled();
+  await expect(input).toHaveValue("Retouch only the masked area");
+  await expect(attachments).toContainText("2 · 蒙版");
+  await page.reload();
+  await expect(input).toHaveValue("Retouch only the masked area");
+  await expect(attachments).toContainText("2 · 蒙版");
+  await expect(options).toContainText("高");
+  const [retry] = await Promise.all([page.waitForRequest("**/api/image"), send.click()]);
+  expect(retry.postDataJSON()).toEqual(sent.postDataJSON());
 });
 
 test("a pending image below the viewport only offers to return once the result arrives", async ({ page, app }) => {
@@ -125,7 +364,7 @@ test("image mode keeps excess chat references editable across reload without spe
   });
   const selected = page.waitForResponse(response => response.url().endsWith(path) && response.request().method() === "PATCH");
   await page.getByRole("combobox").filter({ hasText: "聊天模式" }).click();
-  await page.getByRole("option", { name: "文生图模式", exact: true }).click();
+  await page.getByRole("option", { name: "参考图模式", exact: true }).click();
   expect((await selected).ok()).toBe(true);
   const input = page.getByPlaceholder(/描述你想生成的图片/);
   const sendImage = page.getByRole("button", { name: "发送", exact: true });
@@ -179,6 +418,7 @@ test("image mode continues editing a generated picture over 8 MiB without upload
   expect((await headResponse).status()).toBe(200);
   const composerImage = page.getByRole("list", { name: "已添加的附件" }).getByRole("img");
   await expect(composerImage).toHaveAttribute("src", asset.url);
+  await expect(page.getByRole("button", { name: "添加为参考图", exact: true })).toBeVisible();
   await input.fill("Change the tree to blue");
   const editResponse = imageResponse();
   const saved = page.waitForResponse(response => response.url().endsWith(`/api/conversations/${chatId}/messages`) &&

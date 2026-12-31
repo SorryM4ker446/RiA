@@ -157,6 +157,27 @@ test("desktop legacy import merges distinct queued messages and remembers comple
   } finally { reopened.close(); }
 });
 
+test("a migrated mask remains distinct from the same pictures sent as references", t => {
+  const { store } = fixture(t);
+  const attachments = ["source", "mask"].map(id => ({ type: "file", mediaType: "image/png", url: "/api/media/" + id }));
+  const draft = { text: "Edit", attachments, updatedAt: Date.now() };
+  const imageEdit = { modelId: "gpt-image-1", mask: { index: 1, original: attachments[0].url }, quality: "high" };
+  const id = crypto.randomUUID();
+  store.setItem(DRAFT, JSON.stringify(draft));
+  store.setItem(SUBMISSIONS + id, JSON.stringify({ ...draft, id, held: "unconfirmed" }));
+  assert.equal(store.importLegacy("old", [
+    { key: DRAFT, value: JSON.stringify({ ...draft, imageEdit }) },
+    { key: QUEUE, value: JSON.stringify({ "chat-1": [{ ...draft, id, imageEdit }] }) },
+  ]), true);
+  const queue = JSON.parse(store.getItem(QUEUE));
+  assert.deepEqual(JSON.parse(store.getItem(DRAFT)), draft);
+  for (const key of ["draft", "chat-1"]) {
+    assert.equal(queue[key].length, 1);
+    assert.equal(queue[key][0].held, "failed");
+    assert.deepEqual(queue[key][0].imageEdit, imageEdit);
+  }
+});
+
 test("a legacy composer without a conversation stays editable in the new-chat queue", t => {
   const { store } = fixture(t);
   const origin = "http://127.0.0.1:40001";

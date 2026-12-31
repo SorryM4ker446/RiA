@@ -55,7 +55,7 @@ for (const pointer of ["mouse", "touch"] as const) {
         const saved = page.waitForResponse(response => response.request().method() === "PATCH" && new URL(response.url()).pathname === "/api/conversations/toggle");
         await page.keyboard.press("Enter");
         expect((await saved).ok()).toBe(true);
-        await expect(mode).toContainText("文生图模式");
+        await expect(page.getByRole("combobox", { name: "文生图模式", exact: true })).toContainText("文生图模式");
         await expect(page.getByRole("listbox")).toHaveCount(0);
         expect(writes).toBe(1);
       });
