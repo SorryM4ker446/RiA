@@ -240,6 +240,39 @@ test("DeepSeek Pro uses native Responses web_search and preserves actual citatio
   assert.deepEqual(result.usage, { inputTokens: 50, outputTokens: 20 });
 });
 
+test("DeepSeek search counts successful queries, preserves cached tokens and separates retrieval from citations", async () => {
+  const search = { type: "web_search_call", id: "s1", status: "completed", action: { type: "search", sources: [row] } };
+  const text = { type: "message", content: [{ type: "output_text", text: "No citation", annotations: [] }] };
+  const usage = { input_tokens: 50, output_tokens: 20, input_tokens_details: { cached_tokens: 10 }, server_tool_use: { tool_search: 2, tool_fetch: 3 } };
+  const result = await executeProviderSearch("deepseek-native", input, deepseek, undefined, fixture({ output: [search, text], usage }));
+  assert.equal(result.output.usage?.searchRequests, 2);
+  assert.equal(result.usage.inputTokenDetails?.cacheReadTokens, 10);
+  assert.equal(result.output.results[0].url, row.url);
+  assert.equal(result.output.evidenceSummary, undefined);
+  for (const output of [[{ ...search, status: "failed" }, text], [search, search, text], [search, { ...text, status: "in_progress" }]]) {
+    await assert.rejects(executeProviderSearch("deepseek-native", input, deepseek, undefined, fixture({ output, usage })),
+      { code: "UPSTREAM_FAILED", receipt: { usage: result.usage } });
+  }
+});
+
+test("OpenRouter citations cannot override an explicit zero search count or an unfinished choice", async t => {
+  const message = { content: "Unsupported claim", annotations: [{ type: "url_citation", url_citation: row }] };
+  const usage = { prompt_tokens: 44, completion_tokens: 2, server_tool_use: { web_search_requests: 0 }, cost: 0.003 };
+  const payload = { choices: [{ message, finish_reason: "stop" }], usage };
+  const { output } = await executeProviderSearch("openrouter", input, CHAT_MODEL_REF, undefined, fixture(payload));
+  assert.equal(output.skipped, "temporarilyUnavailable");
+  assert.deepEqual(output.results, []);
+  assert.equal(output.evidenceSummary, undefined);
+  assert.deepEqual(output.usage, { searchRequests: 0, costUsd: 0.003 });
+  const { runWebSearch } = await import("@/tools/definitions/web-search");
+  const calls = t.mock.method(globalThis, "fetch", fixture({ ...payload, choices: [{ message, finish_reason: "length" }] }));
+  await assert.rejects(runWebSearch(input, undefined, CHAT_MODEL_REF), { code: "UPSTREAM_FAILED" });
+  assert.equal(calls.mock.callCount(), 1);
+  const receipt = await db.modelRequest.findFirstOrThrow();
+  assert.equal(receipt.status, "error");
+  assert.equal(receipt.costUsd, 0.003);
+});
+
 test("OpenRouter gateway search is bounded, returns source excerpts and records provider cost through the real tool wrapper", async t => {
   t.mock.method(globalThis, "fetch", fixture({ id: "gateway-search", choices: [{ message: { content: "Grounded answer", annotations: [{ type: "url_citation", url_citation: { ...row, content: "Gateway excerpt" } }] } }], usage: { prompt_tokens: 40, completion_tokens: 10, cost: 0.004, server_tool_use: { web_search_requests: 1 } } }, (url, body) => {
     assert.equal(url, "https://openrouter.ai/api/v1/chat/completions");

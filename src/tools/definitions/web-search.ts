@@ -1,6 +1,7 @@
-import { resolveSearchRoute, prepareProviderSearch } from "./provider-search";
+import { resolveSearchRoute, prepareProviderSearch, SearchResponseError, type SearchRoute } from "./provider-search";
 import type { ModelRef } from "@/lib/models/preferences-schema";
-import { withModelLease } from "@/lib/models/preferences";
+import { modelInLibrary, withModelLease } from "@/lib/models/preferences";
+import { t } from "@/lib/locale";
 import { beginModelAttempt } from "@/lib/models/call-controls";
 import { recordModelAttempt } from "@/lib/models/usage";
 import { ApiError } from "@/lib/server/api-error";
@@ -13,7 +14,7 @@ export type WebSearchResultItem = {
   url: string;
   snippet: string;
   score: number | null;
-  source: "deepseek-native" | "deepseek-search" | "openrouter";
+  source: SearchRoute;
 };
 
 export type WebSearchOutput = {
@@ -34,23 +35,29 @@ export type WebSearchOutput = {
 export async function runWebSearch(input: WebSearchInput, signal?: AbortSignal, modelRef?: ModelRef,
   options: { beforeSubmit?: () => Promise<void>; scheduled?: boolean } = {}): Promise<WebSearchOutput> {
   const route = resolveSearchRoute(modelRef);
-  if (!route || !modelRef) throw new ApiError({ code: "CONFIGURATION_ERROR", message: "Web search needs a selected DeepSeek or OpenRouter chat model with a configured provider key." });
+  const unavailable = () => new ApiError({ code: "CONFIGURATION_ERROR", message: t("lib.tools.webSearchNotConfigured") });
+  if (!route || !modelRef) throw unavailable();
   if (signal?.aborted) throw new ApiError({ code: "TIMEOUT", message: "Web search was cancelled." });
   const ref = modelRef;
   const started = Date.now();
   // A failed provider search is reported as is. It is never repeated on another
   // engine, which could bypass access policies or duplicate a billable search.
-  return withModelLease("chat", ref, async () => {
+  return withModelLease("chat", ref, async model => {
+    if (resolveSearchRoute(model) !== route) throw unavailable();
     const request = prepareProviderSearch(route, input, ref);
     const admission = await beginModelAttempt({ mode: "chat", ref, source: "tool", ...request.admission, background: options.scheduled, signal });
     try {
       await options.beforeSubmit?.();
+      // A lease keeps the entry in the library. A catalog refresh can still
+      // revoke hosted search while this request waits for admission.
+      if (resolveSearchRoute(await modelInLibrary("chat", ref) ?? undefined) !== route) throw unavailable();
       signal?.throwIfAborted();
       const result = await request.execute(signal);
       await recordModelAttempt({ attemptId: admission.id, source: "tool", mode: "chat", modelId: ref.modelId, modelProvider: ref.providerId, started, usage: result.usage, metadata: result.metadata, rate: admission.rate });
       return result.output;
     } catch (error) {
-      await recordModelAttempt({ attemptId: admission.id, source: "tool", mode: "chat", modelId: ref.modelId, modelProvider: ref.providerId, started, error });
+      const receipt = error instanceof SearchResponseError ? error.receipt : undefined;
+      await recordModelAttempt({ attemptId: admission.id, source: "tool", mode: "chat", modelId: ref.modelId, modelProvider: ref.providerId, started, error, ...receipt });
       throw error;
     }
   });

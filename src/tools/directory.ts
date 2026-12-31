@@ -1,4 +1,4 @@
-import { libraryModel, type ModelRef } from "@/lib/models/preferences-schema";
+import { isModelModeAvailable, libraryModel, type ModelRef } from "@/lib/models/preferences-schema";
 import type { Extension } from "@prisma/client";
 import { db } from "@/db";
 import { t } from "@/lib/locale";
@@ -67,11 +67,12 @@ export async function builtinToolAvailability(toolId: string, modelRef?: ModelRe
     const ready = Boolean(candidate && !unavailable(candidate) && getModelProvider(candidate.providerId).isConfigured());
     return ready ? { available: true, reason: null, configEntry: null } : { available: false, reason: "notConfigured", configEntry: settingsHref("models") };
   }
-  if (toolId === "webSearch" && !searchConfigured(modelRef)) {
-    // The reason a tool is missing comes with where to fix it, so the interface
-    // can offer the way out instead of only reporting the absence.
-    // Search uses the provider keys entered in the same section.
-    return { available: false, reason: "notConfigured", configEntry: settingsHref("services") };
+  if (toolId === "webSearch") {
+    const model = modelRef && await modelInLibrary("chat", modelRef);
+    if (!searchConfigured(model ?? modelRef)) {
+      const configured = modelRef && getModelProvider(modelRef.providerId).isConfigured();
+      return { available: false, reason: "notConfigured", configEntry: settingsHref(configured ? "models" : "services") };
+    }
   }
   return available;
 }
@@ -155,7 +156,7 @@ export async function listPublicToolCatalog(mode?: ToolMode, modelRef?: ModelRef
 async function toolCallingEntry(modelRef?: ModelRef): Promise<PublicToolCatalogItem> {
   const supported = modelRef
     ? (await modelInLibrary("chat", modelRef))?.supportsTools === true
-    : (await getModelPreferences()).library.some(model => model.modes.includes("chat") && model.supportsTools);
+    : (await getModelPreferences()).library.some(model => isModelModeAvailable(model, "chat") && model.supportsTools);
   return { id: "toolCalling", displayName: t("tools.toolCalling.displayName"), description: t("tools.toolCalling.description"), modeSupport: ["chat"],
     surface: { category: "context", user: null, template: "always" }, requiresApproval: false,
     ...(supported ? available : { available: false, reason: "notConfigured" as const, configEntry: settingsHref("models") }) };

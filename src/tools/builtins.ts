@@ -7,7 +7,7 @@ import { getChatModel } from "@/lib/ai/client";
 import { t } from "@/lib/locale";
 import { bindEntryReplacement, saveApprovedEntry } from "@/lib/knowledge/entry-approval";
 import { saveKnowledgeEntryFields, saveKnowledgeEntryModelFields, type SaveKnowledgeEntryToolInput } from "@/lib/knowledge/entry-input";
-import { preferredModel, getModelPreferences } from "@/lib/models/preferences";
+import { preferredModel, getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
 import { attemptAccess } from "@/lib/models/attempt-access";
 import { runInternalAgent } from "@/lib/agents/internal";
 import { reportBodyForAnalysis } from "@/lib/agents/report-status";
@@ -49,7 +49,8 @@ async function resolveWebSearchInput(params: {
 
   // Older callers can omit the count. Only plan a search the selected
   // provider can run, leaving an unavailable route to the usual tool receipt.
-  const route = resolveSearchRoute(params.modelRef);
+  const model = params.modelRef && await modelInLibrary("chat", params.modelRef);
+  const route = resolveSearchRoute(model ?? params.modelRef);
   if (!route) return params.input;
   const query = checkedSearchQuery(route, params.input.query);
   const selectedModel = await preferredModel("chat", params.modelRef);
