@@ -35,6 +35,7 @@ Keep small, isolated changes lightweight. Investigate and verify more deeply whe
 Use engineering judgment to adapt design and validation to the requirements, evidence, and risks. Treat examples, implementation patterns, and verification methods as guidance unless the task, behavior contract, or repository rules require them. Avoid work or complexity added solely to demonstrate compliance.
 
 - Before implementation, identify the intended outcome, acceptance criteria, and existing behavior to preserve. Change established behavior only when the requested outcome requires it.
+- Within the user's stated scope, check comparable workflows and shared contracts for capabilities and lifecycle behavior the requested outcome reasonably implies. Include these in the acceptance criteria even when the user has not listed each one. Explain material differences from established behavior.
 - Trace the relevant flow across components or services when behavior spans those boundaries. Identify who owns the authoritative data and state, which interfaces and consumers are affected, and how the change could affect them.
 - Distinguish observed facts and confirmed causes from hypotheses and unverified assumptions. Treat a screenshot, failing test, or reported symptom as a starting point for investigation.
 - For bugs, use reversible experiments as needed to test hypotheses. Identify the failure mechanism before choosing a lasting fix. State when the cause remains uncertain.
@@ -42,7 +43,7 @@ Use engineering judgment to adapt design and validation to the requirements, evi
 
 ## 3. Choose the simplest design that satisfies the contract
 
-Reuse established mechanisms when their contracts fit. Judge simplicity by the state, coupling, special cases, and long-term maintenance burden each option leaves in the system. A broader change can be simpler when it removes workarounds or addresses the cause directly. When options are otherwise comparable, prefer the narrower change.
+Do not narrow the required behavior to reduce implementation effort. Reuse established mechanisms when their contracts fit. Judge simplicity by the state, coupling, special cases, and long-term maintenance burden each option leaves in the system. A broader change can be simpler when it removes workarounds or addresses the cause directly. Prefer the narrower change only when the options meet the same acceptance criteria and their tradeoffs are otherwise comparable.
 
 - Keep one authoritative source for each fact. Avoid unnecessary duplicated state, hidden synchronization, and fragile execution-order dependencies.
 - Before writing custom code to address an apparent limitation of a dependency, check whether the current version or a newer release meets the requirement. Weigh the benefits of upgrading, compatibility risks, and migration effort alongside the long-term cost of maintaining custom code.
