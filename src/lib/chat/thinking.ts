@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { UIMessage } from "ai";
+import type { ProviderMetadata, UIMessage } from "ai";
 import { completedToolName } from "./tool-outcome";
 
 /**
@@ -23,12 +23,25 @@ export type ThinkingRecord = z.infer<typeof thinkingRecordSchema>;
 
 type ReasoningLike = { type: string; text?: unknown; providerMetadata?: unknown };
 
+/** Keep only the information needed to label a live reasoning block. */
+export function displayReasoningMetadata(metadata?: ProviderMetadata): ProviderMetadata | undefined {
+  if (metadata?.openai) return { openai: {} };
+  if (metadata?.anthropic) return { anthropic: {} };
+  const details = metadata?.openrouter?.reasoning_details;
+  if (!Array.isArray(details)) return;
+  const types = new Set(details.map(detail => (detail as { type?: unknown })?.type));
+  const visible = ["reasoning.text", "reasoning.summary"].filter(type => types.has(type));
+  if (visible.length) return { openrouter: { reasoning_details: visible.map(type => ({ type })) } };
+}
+
 /** A provider that sent only summary details has not shown its reasoning itself. */
 export function reasoningKindOf(parts: readonly ReasoningLike[]): "full" | "summary" | null {
   const reasoning = parts.filter(part => part.type === "reasoning" && typeof part.text === "string" && part.text.trim());
   if (!reasoning.length) return null;
   const types = reasoning.flatMap(part => {
-    const details = (part.providerMetadata as { openrouter?: { reasoning_details?: unknown } } | undefined)?.openrouter?.reasoning_details;
+    const metadata = part.providerMetadata as { openrouter?: { reasoning_details?: unknown }; openai?: unknown; anthropic?: unknown } | undefined;
+    if (metadata?.openai || metadata?.anthropic) return ["reasoning.summary"];
+    const details = metadata?.openrouter?.reasoning_details;
     return Array.isArray(details) ? details.map(detail => (detail as { type?: unknown })?.type) : [];
   });
   return types.includes("reasoning.summary") && !types.includes("reasoning.text") ? "summary" : "full";

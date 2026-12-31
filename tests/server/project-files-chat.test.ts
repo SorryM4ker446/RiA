@@ -1032,7 +1032,7 @@ test("an update after approval keeps the first write and requires a fresh decisi
         controller.enqueue({ type: "text-delta", id: "answer", delta: "Done." });
         controller.enqueue({ type: "text-end", id: "answer" });
       }
-      controller.enqueue({ type: "finish", finishReason: { unified: path ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.enqueue({ type: "finish", finishReason: { unified: path ? "tool-calls" : "stop", raw: path ? "tool_calls" : "stop" }, usage });
       controller.close();
     } }) };
   });
@@ -1114,7 +1114,7 @@ test("file discovery uses the original request and all applied instructions in t
         controller.enqueue({ type: "text-delta", id: "answer", delta: current ? "Done." : "Looking." });
         controller.enqueue({ type: "text-end", id: "answer" });
       }
-      controller.enqueue({ type: "finish", finishReason: { unified: current === 1 ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.enqueue({ type: "finish", finishReason: { unified: current === 1 ? "tool-calls" : "stop", raw: current === 1 ? "tool_calls" : "stop" }, usage });
       controller.close();
     } }) };
   });

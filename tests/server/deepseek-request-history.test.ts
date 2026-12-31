@@ -12,7 +12,6 @@ import { LOCAL_FILE_LIMITS } from "../../src/lib/local-files/limits";
 import type { ModelRef } from "../../src/lib/models/preferences-schema";
 
 // DeepSeek's cache matches a prefix exactly, so this compares the bytes the adapter sends.
-process.env.DEEPSEEK_API_KEY = "sk-offline-fixture";
 process.env.APP_RUNTIME = "test";
 const FLASH = { providerId: "deepseek" as const, modelId: "deepseek-flash" };
 const PRO = { providerId: "deepseek" as const, modelId: "deepseek-v4-pro" };
@@ -54,6 +53,7 @@ globalThis.fetch = async (input, init) => {
 };
 
 const cleanup = createTestDatabase();
+process.env.DEEPSEEK_API_KEY = "sk-offline-fixture";
 const { db } = await import("@/db");
 const chatRoute = await import("@/app/api/chat/route");
 const chatStream = await import("@/app/api/chat/[id]/stream/route");
@@ -180,6 +180,7 @@ async function answer(chatId: string, model: ModelRef, messages: UIMessage[], st
   const result = await postChat(chatId, model, messages);
   const wire = await result.text();
   assert.equal(result.status, 200, wire.slice(-800));
+  assert.doesNotMatch(wire, /riaReasoning|offline-signature|offline-opaque/);
   await compactionsSettled();
   assert.doesNotMatch(wire, /"type":"error"/, wire.slice(-800));
   assert.equal(script.length, 0, "each expected provider step was reached");

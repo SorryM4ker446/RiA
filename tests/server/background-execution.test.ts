@@ -51,7 +51,7 @@ async function fixture(t: TestContext, maxCostUsd?: number) {
     return {
       content: first ? [{ type: "tool-call", toolCallId: "calculate", toolName: "runTerminalCommand",
         input: JSON.stringify({ grantId: grant.id, command }) }] : [{ type: "text", text: "Calculation checked." }],
-      finishReason: { unified: first ? "tool-calls" : "stop", raw: undefined }, warnings: [],
+      finishReason: { unified: first ? "tool-calls" : "stop", raw: first ? "tool_calls" : "stop" }, warnings: [],
       usage: { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 5, text: 5, reasoning: 0 } },
       providerMetadata: { openrouter: { usage: { cost: 0.002 } } },
     };

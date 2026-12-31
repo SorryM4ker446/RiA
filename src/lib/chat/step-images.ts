@@ -82,8 +82,10 @@ async function scopeProjectResults(messages: ModelMessage[], latestUser: number,
 
 /** Attach current tool results and user-selected references within the same media budget. */
 export async function prepareStepImages(messages: ModelMessage[], options: StepImageSource & {
-  supportsImages: boolean; inputTokens: number; localFileImages?: LocalFileImages;
+  supportsImages: boolean; supportsToolImages?: boolean; inputTokens: number; localFileImages?: LocalFileImages;
 }) {
+  const toolImages = options.supportsToolImages ?? options.supportsImages;
+  const noToolImages = options.supportsImages ? "this connection cannot receive pictures in tool results" : "this model cannot see images";
   const latestUser = messages.map(message => message.role).lastIndexOf("user");
   const sent = new Set<string>();
   // Keep applicable instructions with the current request so folding or
@@ -108,7 +110,7 @@ export async function prepareStepImages(messages: ModelMessage[], options: StepI
   const toolResults = input.slice(latestUser + 1).flatMap(message => message.role === "tool" ? message.content.filter(part => part.type === "tool-result") : []);
   const candidates = toolResults.flatMap(receiptImages);
   if (!rules.size && !candidates.length && !toolResults.some(localImageReceipt) && !options.priorLocalImages?.length && !options.workspaceReferences?.length) return input;
-  const conversationImages = candidates.length && options.supportsImages ? await import("@/lib/media/conversation-images") : null;
+  const conversationImages = candidates.length && toolImages ? await import("@/lib/media/conversation-images") : null;
   const allowed = conversationImages ? await conversationImages.conversationImageIds(options.chatId, candidates.filter(image => image.available).map(image => image.mediaId), options.imageScope) : new Set<string>();
   const result = input.slice();
   const roomForImage = () => count >= MEDIA_LIMITS.historyAttachmentCount ? 0
@@ -140,9 +142,9 @@ export async function prepareStepImages(messages: ModelMessage[], options: StepI
       if (local) {
         const image = options.localFileImages?.get(local.id);
         const value: ImageContentPart[] = [];
-        let note = !options.supportsImages ? "this model cannot see images; switch to a model that accepts pictures"
+        let note = !toolImages ? noToolImages
           : !image ? "pixels are no longer available; read the file again if needed" : "image exceeds the remaining media budget";
-        if (options.supportsImages && image && image.bytes.length <= roomForImage() && remainingPixels > 0) {
+        if (toolImages && image && image.bytes.length <= roomForImage() && remainingPixels > 0) {
           try {
             options.signal?.throwIfAborted();
             await image.verify();
@@ -162,7 +164,7 @@ export async function prepareStepImages(messages: ModelMessage[], options: StepI
       const value: ImageContentPart[] = [];
       for (const image of images) {
         options.signal?.throwIfAborted();
-        let note = !image.available ? "image unavailable in this conversation" : !options.supportsImages ? "this model cannot see images" :
+        let note = !image.available ? "image unavailable in this conversation" : !toolImages ? noToolImages :
           !allowed.has(image.mediaId) ? "image no longer available in this conversation" : sent.has(image.mediaId) ? "pixels already included elsewhere in this request" : "image exceeds the remaining media budget";
         const room = roomForImage();
         if (conversationImages && allowed.has(image.mediaId) && !sent.has(image.mediaId) && room > 0 && remainingPixels > 0) {

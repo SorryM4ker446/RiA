@@ -9,7 +9,7 @@ import { isTerminalOutputTool, terminalResultForModel } from "@/lib/terminal/mod
 import { projectInstructionReadReference, readEvidence, readEvidenceReference } from "./tool-read-evidence";
 import type { ProjectInstructionFile } from "@/lib/local-files/project-instructions";
 import { generatedImageReceipt } from "@/tools/definitions/generate-image";
-import { canReplayReasoning, readReasoningReplay, reasoningReplayMetadata, withoutReasoningReplay } from "@/lib/models/reasoning-replay";
+import { canReplayReasoning, readReasoningReplay, reasoningReplayMetadata, textPhaseMetadata, withoutReasoningReplay } from "@/lib/models/reasoning-replay";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 
 type ContextOptions = {
@@ -153,6 +153,21 @@ function withCurrentToolNames(message: UIMessage): UIMessage {
 
 const displaySteps = z.array(z.object({ calls: z.array(z.string()), text: z.string().optional(), reasoning: z.string().optional() }));
 
+function stepTextParts({ text, textPhases }: PersistedStep): UIMessage["parts"] {
+  if (!text) return [];
+  const parts: UIMessage["parts"] = [];
+  let position = 0;
+  for (const span of textPhases ?? []) {
+    // If the original boundaries are unavailable, replay the text unmarked.
+    if (span.start < position || span.end <= span.start || span.end > text.length) return [{ type: "text", text }];
+    if (position < span.start) parts.push({ type: "text", text: text.slice(position, span.start) });
+    parts.push({ type: "text", text: text.slice(span.start, span.end), providerMetadata: textPhaseMetadata(span) });
+    position = span.end;
+  }
+  if (position < text.length) parts.push({ type: "text", text: text.slice(position) });
+  return parts;
+}
+
 /** A message read back from storage, laid out in the steps it was recorded with. */
 export function withSteps(message: UIMessage, savedSteps?: PersistedStep[]): UIMessage {
   const display = (message.metadata as { steps?: unknown } | undefined)?.steps;
@@ -165,7 +180,7 @@ export function withSteps(message: UIMessage, savedSteps?: PersistedStep[]): UIM
     ...(savedSteps && step.reasoningParts ? step.reasoningParts.map(part => ({ type: "reasoning" as const, text: part.text,
       ...(part.replay ? { providerMetadata: reasoningReplayMetadata(part.replay) } : {}) }))
       : step.reasoning ? [{ type: "reasoning" as const, text: step.reasoning }] : []),
-    ...(step.text ? [{ type: "text" as const, text: step.text }] : []),
+    ...stepTextParts(step),
     ...step.calls.flatMap(id => {
       const call = calls.get(id);
       if (!call) return [];
@@ -200,7 +215,7 @@ function toolHistorySizes(messages: UIMessage[], covered: ReadonlySet<string>, m
       const { output, callProviderMetadata, ...call } = part;
       const shown = isTerminalOutputTool(name) ? terminalResultForModel(output)
         : name === "generateImage" ? generatedImageReceipt(output) ?? output : output;
-      size += measure(JSON.stringify({ ...call, callProviderMetadata: withoutReasoningReplay(callProviderMetadata, canReplayReasoning(readReasoningReplay(callProviderMetadata), ref)) }));
+      size += measure(JSON.stringify({ ...call, callProviderMetadata: withoutReasoningReplay(callProviderMetadata, canReplayReasoning(readReasoningReplay(callProviderMetadata, "tool-call"), ref)) }));
       const projectReference = projectInstructionReadReference(name, shown, projectInstructions);
       if (projectReference) { size += measure(JSON.stringify(projectReference)); continue; }
       const full = measure(JSON.stringify(shown) ?? "");

@@ -64,7 +64,7 @@ function script(t: TestContext, parent: Step[], subagent: (call: number, options
         controller.enqueue({ type: "text-end", id: "a" });
       }
       calls.forEach((call, index) => controller.enqueue({ type: "tool-call", toolCallId: `parent-${seen.parent.length}-${index}`, toolName: call.name, input: JSON.stringify(call.input) }));
-      controller.enqueue({ type: "finish", finishReason: { unified: calls.length ? "tool-calls" : "stop", raw: undefined }, usage });
+      controller.enqueue({ type: "finish", finishReason: { unified: calls.length ? "tool-calls" : "stop", raw: calls.length ? "tool_calls" : "stop" }, usage });
       controller.close();
     } }) };
   });
@@ -86,7 +86,7 @@ function script(t: TestContext, parent: Step[], subagent: (call: number, options
     return {
       content: calls.length ? calls.map((tool, index) => ({ type: "tool-call" as const, toolCallId: `sub-${call}-${index}`, toolName: tool.name, input: JSON.stringify(tool.input) })) : [{ type: "text" as const, text: step.text ?? "Report." }],
       // Input counted roughly as a provider would, so the sub-agent's context planning sees how full the window is.
-      finishReason: { unified: calls.length ? "tool-calls" : "stop", raw: undefined }, warnings: [],
+      finishReason: { unified: calls.length ? "tool-calls" : "stop", raw: calls.length ? "tool_calls" : "stop" }, warnings: [],
       usage: { ...usage, inputTokens: { ...usage.inputTokens, total: Math.ceil(JSON.stringify(options.prompt).length / 3), noCache: Math.ceil(JSON.stringify(options.prompt).length / 3) } },
       providerMetadata: { openrouter: { usage: { cost: 0.002 } } },
     };
@@ -769,7 +769,7 @@ for (const switching of [false, true]) test(`a fork leaves room for the latest c
         const total = switching ? 5000 : contextBudget(limits).inputTokens - 64;
         return { content: [{ type: "text", text: "Progress " + "3".repeat(3200) },
           { type: "tool-call", toolCallId: "child-query", toolName: "searchKnowledge", input: JSON.stringify({ query: "proposal" }) }],
-          finishReason: { unified: "tool-calls", raw: undefined }, warnings: [],
+          finishReason: { unified: "tool-calls", raw: "tool_calls" }, warnings: [],
           usage: { ...usage, inputTokens: { ...usage.inputTokens, total, noCache: total } } };
       }
       if (switching && prompts.length === 2) throw Object.assign(new Error("Unavailable"), { statusCode: 404 });
@@ -967,7 +967,7 @@ test("switching workspaces while a child is generating prevents review of an inh
     if (offers.length > 1) throw new Error("Unexpected review after a switch");
     await db.chat.update({ where: { id: chatId }, data: { workspaceGrantId: grantId } });
     return { content: [{ type: "tool-call", toolCallId: "inspect", toolName, input: JSON.stringify({ arguments: {} }) }],
-      finishReason: { unified: "tool-calls", raw: undefined }, usage, warnings: [] };
+      finishReason: { unified: "tool-calls", raw: "tool_calls" }, usage, warnings: [] };
   });
   const result = await runTaskAgent({ chatId, task: "Inspect the service.", parentToolCallId: "inspect-parent",
     modelRef: CHAT_MODEL_REF, userText: ["Check the service."], access: "inherit", tools: [toolName] });

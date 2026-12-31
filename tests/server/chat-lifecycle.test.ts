@@ -113,7 +113,7 @@ test("an approval resume keeps folded and unfinished calls when the provider reu
       for (const [index, toolCallId] of ["folded", "started", "older", "new"].entries()) {
         controller.enqueue({ type: "tool-call", toolCallId, toolName: "searchKnowledge", input: JSON.stringify({ query: `New query ${index}` }) });
       }
-      controller.enqueue({ type: "finish", finishReason: { unified: "tool-calls", raw: undefined },
+      controller.enqueue({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" },
         usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } } });
       controller.close();
     } }) };

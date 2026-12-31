@@ -5,22 +5,24 @@ import { t } from "@/lib/locale";
 import { dataRequestContext } from "@/lib/server/data-operations";
 import { ApiError } from "@/lib/server/api-error";
 import { acquireModelLease, getModelPreferences, modelInLibrary, withModelLease } from "@/lib/models/preferences";
-import { getModelProvider, type ReasoningPreference } from "@/lib/models/providers";
+import { EmbeddingResponseError, getModelProvider, type ReasoningPreference } from "@/lib/models/providers";
 import { canFallback, recordModelAttempt } from "@/lib/models/usage";
 import { isBackgroundCall, modelCallSource } from "./call-context";
 import { beginModelAttempt } from "./call-controls";
 import { currentTurn } from "@/lib/agent/turn-context";
 import { type ModelPreferences, type ModelRef } from "@/lib/models/preferences-schema";
-import { modelRefKey } from "@/lib/models/preferences-schema";
+import { acceptsToolImages, modelRefKey, type ModelLibraryItem } from "@/lib/models/preferences-schema";
 import { assertContextFits, contextBudget, estimateContextTokens, MIN_CALIBRATION, requestOutputCap, type ContextBudget } from "./context-budget";
 import { contextCalibration } from "./context-calibration";
 import { MODEL_RETRIES, QUICK_RETRIES, retryDelay, waitForRetry } from "./model-retry";
 import { continueTruncated } from "./continuation";
-import { completedGeneration, generationFailure, responseFinish } from "./response-finish";
+import { completedGeneration, generationFailure, responseFinish, sdkProtocol, withReportedCost } from "./response-finish";
 import { distinguishToolCalls, inspectToolBatch, reserveToolIds, type LocalToolBatch } from "./response-tools";
 import { toolStreamGuard } from "./providers/tool-stream";
+import { ResponsesFailure } from "./providers/responses-failure";
 import { needsCacheBreakpoints, withCacheBreakpoints } from "./prompt-cache";
 import { projectReasoning, reasoningOrigin, tagGeneratedReasoning, tagReasoningPart } from "./reasoning-replay";
+import { anthropicToolHistory } from "./providers/anthropic-replay";
 import { projectTerminalInputs, sanitizeTerminalToolCall } from "@/lib/terminal/model-input";
 
 type Model = Extract<LanguageModel, { specificationVersion: "v3" }>;
@@ -51,17 +53,25 @@ export type ObserveOptions = {
    * prepared for it.
    */
   onSwitch?: (ref: ModelRef) => Promise<Prompt | undefined>;
+  /** A repeated request can reissue actions under new tool call IDs. */
+  onRetry?: () => void;
   /** Applied per attempt, in the terms of whichever model answers it. */
   reasoning?: ReasoningPreference;
 };
 
 const sameRef = (a: ModelRef, b: ModelRef) => a.providerId === b.providerId && a.modelId === b.modelId;
-const hasImages = (prompt: Prompt) => prompt.some(message => {
-  if (message.role === "user") return message.content.some(part => part.type === "file");
+const unsupportedImages = (prompt: Prompt, model: ModelLibraryItem) => prompt.some(message => {
+  if (message.role === "user") return !model.supportsImageInput && message.content.some(part => part.type === "file");
   if (message.role !== "tool" && message.role !== "assistant") return false;
-  return message.content.some(part => part.type === "tool-result" && part.output.type === "content"
+  return !acceptsToolImages(model) && message.content.some(part => part.type === "tool-result" && part.output.type === "content"
     && part.output.value.some(item => item.type === "image-data" || item.type === "image-url"));
 });
+
+function checkInput(model: ModelLibraryItem, params: StreamParams) {
+  const issue = params.tools?.length && !model.supportsTools ? t("lib.models.chatNoTools")
+    : unsupportedImages(params.prompt, model) ? t(model.supportsImageInput ? "lib.models.chatNoToolImage" : "lib.models.chatNoImage") : null;
+  if (issue) throw new ApiError({ code: "VALIDATION_ERROR", message: `${t("lib.models.chatPrefix")} ${model.modelId} ${issue}` });
+}
 
 /**
  * How long a chat model that failed stays degraded. Within the window its calls
@@ -92,6 +102,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
   let current: ModelRef = modelRef;
   // The SDK uses one ID namespace for all tool parts in an assistant message.
   const usedToolIds = new Set(options.reservedToolCallIds);
+  const toolHistory = anthropicToolHistory();
   const callSource = modelCallSource();
   const background = isBackgroundCall(callSource, options.scheduled);
   // An unattended call under a money ceiling spends its allowance on every
@@ -136,9 +147,10 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
   const candidatesFor = async (params: { prompt: Prompt; tools?: readonly unknown[] }): Promise<ModelRef[]> => {
     if (options.singleAttempt) return [modelRef];
     const configured = (await getModelPreferences()).chat.fallback;
-    const fallbackModel = configured ? await modelInLibrary("chat", configured) : null;
+    const fallbackModel = configured && getModelProvider(configured.providerId).isConfigured()
+      ? await modelInLibrary("chat", configured) : null;
     const fallback = configured && fallbackModel && !sameRef(configured, modelRef)
-      && (!params.tools?.length || fallbackModel.supportsTools) && (!hasImages(params.prompt) || fallbackModel.supportsImageInput) ? configured : null;
+      && (!params.tools?.length || fallbackModel.supportsTools) && !unsupportedImages(params.prompt, fallbackModel) ? configured : null;
     if (!fallback) return [modelRef];
     if (sameRef(current, fallback)) return [fallback];
     return degradedTo(modelRef, fallback) ? [fallback, modelRef] : [modelRef, fallback];
@@ -163,9 +175,11 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
   // Generation and streaming use the same prompt projection, admission
   // estimate and retry policy. Only a provider failure can change models.
   const prepareRequest = async (selected: ModelRef, params: StreamParams, cachePrefix: boolean) => {
-    const projected = { ...params, prompt: projectTerminalInputs(projectReasoning(params.prompt, selected, true)) };
-    return withReasoning(selected, { ...projected, maxOutputTokens: await plannedCap(selected, projected),
-      ...(cachePrefix && needsCacheBreakpoints(selected) ? { prompt: withCacheBreakpoints(projected.prompt) } : {}) });
+    const base = await withReasoning(selected, { ...params, prompt: projectTerminalInputs(projectReasoning(params.prompt, selected, true)) });
+    const history = toolHistory(selected, base);
+    const projected = history ? { ...base, prompt: history.prompt } : base;
+    return { history, selectedParams: { ...projected, maxOutputTokens: await plannedCap(selected, projected),
+      ...(cachePrefix && needsCacheBreakpoints(selected) ? { prompt: withCacheBreakpoints(projected.prompt) } : {}) } };
   };
   const admit = (ref: ModelRef, params: StreamParams, fallback: boolean) =>
     beginModelAttempt({ mode: "chat", ref, source: callSource, background, prompt: params.prompt, tools: params.tools,
@@ -174,11 +188,23 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
     let index = 0, retries = 0;
     return {
       get selected() { return candidates[index]; },
+      // A degradation is only a preference. If the fallback cannot fit a
+      // different request, re-plan it for the user's original model. Never
+      // bypass admission, authorization or a continuation's fixed target.
+      skipUndersizedFallback(error: unknown) {
+        const next = candidates[index + 1];
+        if (signal?.aborted || !next || !sameRef(next, modelRef)
+          || !(error instanceof ApiError) || error.code !== "CONTEXT_LIMIT") return false;
+        index++;
+        retries = 0;
+        return true;
+      },
       async recover(error: unknown) {
         if (signal?.aborted) throw error;
         const next = candidates[index + 1];
         const delay = await retriable() ? retryDelay(error, retries, signal, next ? QUICK_RETRIES : MODEL_RETRIES) : null;
         if (delay !== null) {
+          options.onRetry?.();
           announceRetry(++retries, delay);
           await waitForRetry(delay, signal);
           return;
@@ -208,19 +234,21 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
         let awaitingProvider = false;
         try {
           if (!sameRef(selected, current)) base = await switchTo(selected, params);
-          const selectedParams = await prepareRequest(selected, base, options.readsCachedPrefix === true);
-          const result = await withModelLease("chat", selected, async () => {
+          const { selectedParams, history } = await prepareRequest(selected, base, options.readsCachedPrefix === true);
+          const result = await withModelLease("chat", selected, async item => {
+            checkInput(item, selectedParams);
             admission = await admit(selected, selectedParams, isFallback);
             const provider = isFallback ? alternate(selected) : model;
             await options.beforeSubmit?.();
             params.abortSignal?.throwIfAborted();
             awaitingProvider = true;
-            const result = await provider.doGenerate(selectedParams);
+            const result = withReportedCost(await provider.doGenerate(selectedParams));
             awaitingProvider = false;
             const batch = result.content.reduce<LocalToolBatch>(inspectToolBatch, "none");
-            return { ...result, finishReason: responseFinish(provider.provider, result.finishReason, batch) };
+            return { ...result, finishReason: responseFinish(provider.provider, result.finishReason, batch, getModelProvider(selected.providerId).protocol) };
           });
           const failure = generationFailure(result.finishReason);
+          if (!failure) history?.generated(result);
           const receipt = admission;
           admission = undefined;
           if (receipt) await recordModelAttempt({ attemptId: receipt.id, requestId: context?.requestId, mode: "chat", modelId: selected.modelId, modelProvider: selected.providerId, started, usage: result.usage, metadata: result.providerMetadata, error: failure, fallback: isFallback, rate: receipt.rate });
@@ -232,7 +260,9 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
             part.type !== "tool-call" || part.providerExecuted || completedGeneration(result.finishReason.unified));
           return { ...result, content: content.map(part => distinguish(part.type === "tool-call" ? sanitizeTerminalToolCall(part) : part)) };
         } catch (error) {
-          if (admission) await recordModelAttempt({ attemptId: admission.id, requestId: context?.requestId, mode: "chat", modelId: selected.modelId, modelProvider: selected.providerId, started, error, fallback: isFallback });
+          if (admission) await recordModelAttempt({ attemptId: admission.id, requestId: context?.requestId, mode: "chat", modelId: selected.modelId, modelProvider: selected.providerId, started, error, fallback: isFallback,
+            usage: awaitingProvider && error instanceof ResponsesFailure ? error.measurement.usage : undefined });
+          if (!admission && !awaitingProvider && plan.skipUndersizedFallback(error)) continue;
           if (!awaitingProvider) throw error;
           await plan.recover(error);
         }
@@ -246,9 +276,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
       // A continuation appends to text already delivered. Rebuilding the step
       // for a different model would discard that text and the continuation prompt.
       const candidates = continuing ? [continuing] : await candidatesFor(params);
-      if (hasImages(params.prompt) && !libraryModel.supportsImageInput && candidates.some(ref => sameRef(ref, target))) {
-        throw new ApiError({ code: "VALIDATION_ERROR", message: `${t("lib.models.chatPrefix")} ${target.modelId} ${t("lib.models.chatNoImage")}` });
-      }
+      if (candidates.some(ref => sameRef(ref, target))) checkInput(libraryModel, params);
       // The call as sent to the model now answering; re-planned when that changes.
       let base = params;
       reserveToolIds(params.prompt, usedToolIds);
@@ -274,7 +302,8 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
         const record = async (error?: unknown) => {
           try {
             if (!admission) return;
-            await recordModelAttempt({ attemptId: admission.id, requestId: context?.requestId, mode: "chat", modelId: selected.modelId, modelProvider: selected.providerId, started, usage: finished?.usage, metadata: finished?.providerMetadata, error, fallback: isFallback, rate: admission.rate });
+            const receipt = awaitingProvider && !reader && error instanceof ResponsesFailure ? error.measurement : guard?.failedResponse ?? finished;
+            await recordModelAttempt({ attemptId: admission.id, requestId: context?.requestId, mode: "chat", modelId: selected.modelId, modelProvider: selected.providerId, started, usage: receipt?.usage, metadata: finished?.providerMetadata, error, fallback: isFallback, rate: admission.rate });
           } finally { await releaseLease?.(); }
         };
         // EOF, failure and cancellation can overlap while usage is being saved.
@@ -287,7 +316,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
             // Some providers queue a billing receipt directly behind the
             // error. Cancel before yielding so this read can only consume
             // available data. Never forward a tail event to the SDK.
-            const tail = providerError && !finished && outcome !== "ended" ? reader?.read().catch(() => undefined) : undefined;
+            const tail = providerError && !finished && outcome !== "ended" ? (guard ? guard.readReceipt() : reader?.read().catch(() => undefined)) : undefined;
             try {
               if (outcome !== "ended") await reader?.cancel(reason);
             } catch (error) {
@@ -318,24 +347,22 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
           }
           const lease = await acquireModelLease("chat", selected);
           releaseLease = lease.release;
-          const selectedParams = await prepareRequest(selected, base, true);
+          checkInput(lease.model, base);
+          const { selectedParams, history } = await prepareRequest(selected, base, true);
           admission = await admit(selected, selectedParams, isFallback);
           const provider = isFallback ? alternate(selected) : model;
-          guard = toolStreamGuard(provider.provider, selectedParams.includeRawChunks);
+          const protocol = getModelProvider(selected.providerId).protocol;
+          guard = toolStreamGuard(provider.provider, selectedParams.includeRawChunks || !sdkProtocol(provider.provider), protocol);
           await options.beforeSubmit?.();
           params.abortSignal?.throwIfAborted();
           awaitingProvider = true;
           const result = await provider.doStream(guard ? { ...selectedParams, includeRawChunks: true } : selectedParams);
-          const source = result.stream.getReader();
+          const source = (guard?.transform(result.stream, selectedParams.tools, history?.raw) ?? result.stream).getReader();
           reader = source;
           const read = async (): Promise<ReadableStreamReadResult<Part>> => {
-            for (;;) {
-              const item = await source.read();
-              if (item.done || cancelled) return item;
-              const part = guard ? guard.accept(item.value) : item.value;
-              if (part?.type === "error") providerError = true;
-              if (part) return { done: false, value: part };
-            }
+            const item = await source.read();
+            if (!item.done && item.value.type === "error") providerError = true;
+            return item;
           };
           const buffered: Part[] = [];
           // The SDK may stop consuming without cancelling the provider. Keep
@@ -366,9 +393,10 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
           const distinguish = distinguishToolCalls(usedToolIds);
           let batch: LocalToolBatch = "none";
           const emit = (controller: ReadableStreamDefaultController<Part>, part: Part) => {
+            history?.observe(part);
             batch = inspectToolBatch(batch, part);
             if (part.type === "finish") {
-              finished = { ...part, finishReason: responseFinish(provider.provider, part.finishReason, batch) };
+              finished = { ...part, finishReason: responseFinish(provider.provider, part.finishReason, batch, protocol) };
               part = finished;
               streamError ??= generationFailure(finished.finishReason);
             }
@@ -404,6 +432,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
                 const item = await read();
                 if (cancelled) return;
                 if (item.done) {
+                  if (finished?.finishReason.unified === "tool-calls" && !streamError && !guard?.invalid) history?.completed();
                   await settle("ended", finished ? undefined : new Error("Incomplete model stream"));
                   if (!cancelled) controller.close();
                   return;
@@ -425,6 +454,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
           return { ...result, stream: continueTruncated(observed, base, next => stream({ params: next, continuing: selected }), options.yieldTextLimit, guard) };
         } catch (error) {
           await settle("failed", error);
+          if (!admission && !awaitingProvider && plan.skipUndersizedFallback(error)) continue;
           if (!awaitingProvider || guard?.preventsRetry) throw error;
           await plan.recover(error);
         }
@@ -448,7 +478,9 @@ export function observeEmbeddingModel(model: Embed, ref: ModelRef, beforeSubmit?
      if (admission) await recordModelAttempt({ attemptId: admission.id, source: "embedding", requestId: context?.requestId, mode: "embedding", modelId: modelRef.modelId, modelProvider: modelRef.providerId, started, usage: result.usage, metadata: result.providerMetadata, rate: admission!.rate });
      return result;
    }).catch(async error => {
-     if (admission) await recordModelAttempt({ attemptId: admission.id, source: "embedding", requestId: context?.requestId, mode: "embedding", modelId: modelRef.modelId, modelProvider: modelRef.providerId, started, error });
+     if (admission) await recordModelAttempt({ attemptId: admission.id, source: "embedding", requestId: context?.requestId, mode: "embedding", modelId: modelRef.modelId, modelProvider: modelRef.providerId, started, error,
+       rate: admission.rate, usage: error instanceof EmbeddingResponseError ? error.measurement.usage : undefined,
+       metadata: error instanceof EmbeddingResponseError ? error.measurement.providerMetadata : undefined });
      throw error;
    });
   } } });

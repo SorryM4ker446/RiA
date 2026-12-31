@@ -1,6 +1,6 @@
 import { steeringRecords } from "@/lib/chat/steering";
 import { thinkingRecordSchema, type ThinkingRecord } from "@/lib/chat/thinking";
-import { readReasoningReplay, reasoningReplaySchema } from "@/lib/models/reasoning-replay";
+import { readReasoningReplay, readTextPhase, reasoningReplaySchema, textPhaseSchema } from "@/lib/models/reasoning-replay";
 import { messageNoticeSchema, readMessageInvocation, readMessageNotice, type MessageInvocation, type MessageNotice } from "@/lib/chat/invocation-schema";
 import { documentDiagnosticsSchema, type DocumentDiagnostics } from "@/lib/documents/diagnostics";
 import { UIMessage } from "ai";
@@ -42,6 +42,8 @@ export type PersistedAssistantToolItem = {
   toolName: string;
   toolCallId: string;
   state: string;
+  /** Dispatch evidence while awaiting a decision. Null means a verified preflight skip, absent means unknown. */
+  actionModel?: ModelRef | null;
   /** Number of whole passages retained when the result was shown as an excerpt. */
   shownReportMatches?: number;
   input?: unknown;
@@ -228,10 +230,40 @@ export function decodePersistedUserMessage(content: string, options?: { authorOn
 
 const persistedStepSchema = z.object({
   reasoning: z.string().optional(), text: z.string().optional(), calls: z.array(z.string()),
+  // Multiple Responses messages can share one tool step. Keep their ranges
+  // in the existing step text, including any whitespace between items.
+  textPhases: z.array(textPhaseSchema.extend({ start: z.int().nonnegative(), end: z.int().positive() })).optional().catch(undefined),
   reasoningParts: z.array(z.object({ text: z.string(), replay: reasoningReplaySchema.optional() })).optional().catch(undefined),
   toolReasoning: z.array(z.object({ id: z.string(), replay: reasoningReplaySchema })).optional().catch(undefined),
 });
 export type PersistedStep = z.infer<typeof persistedStepSchema>;
+
+/** The SDK allocates a tool part when its preview starts. A split name or
+ * interleaved stream can make a later preview appear first. Once validated,
+ * place calls in dispatch order without moving text, unfinished previews or
+ * any part from another step. */
+export function partsInCallOrder(parts: UIMessage["parts"], ids: unknown) {
+  if (!Array.isArray(ids) || ids.length < 2 || !ids.every(id => typeof id === "string")) return parts;
+  const rank = new Map(ids.map((id, index) => [id, index]));
+  const slots: { index: number; rank: number }[] = [];
+  let result: UIMessage["parts"] | undefined;
+  function finishStep() {
+    if (slots.some((slot, i) => i > 0 && slot.rank < slots[i - 1].rank)) {
+      result ??= parts.slice();
+      const ordered = [...slots].sort((a, b) => a.rank - b.rank);
+      for (const [i, slot] of slots.entries()) result[slot.index] = parts[ordered[i].index];
+    }
+    slots.length = 0;
+  }
+  for (const [index, part] of parts.entries()) {
+    if (part.type === "step-start") finishStep();
+    if (!("toolCallId" in part)) continue;
+    const order = rank.get(part.toolCallId);
+    if (order !== undefined) slots.push({ index, rank: order });
+  }
+  finishStep();
+  return result ?? parts;
+}
 
 /** Where the steps of a response begin and what each held. A single step needs no record. */
 export function stepsOfMessage(parts: UIMessage["parts"]): PersistedStep[] | undefined {
@@ -244,10 +276,15 @@ export function stepsOfMessage(parts: UIMessage["parts"]): PersistedStep[] | und
       const replay = readReasoningReplay(part.providerMetadata);
       (step.reasoningParts ??= []).push({ text: part.text, ...(replay ? { replay } : {}) });
     }
-    else if (part.type === "text") step.text = `${step.text ?? ""}${part.text}`;
+    else if (part.type === "text") {
+      const start = step.text?.length ?? 0;
+      step.text = `${step.text ?? ""}${part.text}`;
+      const phase = readTextPhase(part.providerMetadata);
+      if (phase && part.text) (step.textPhases ??= []).push({ ...phase, start, end: step.text.length });
+    }
     else if ("toolCallId" in part && typeof part.toolCallId === "string") {
       step.calls.push(part.toolCallId);
-      const replay = "callProviderMetadata" in part ? readReasoningReplay(part.callProviderMetadata) : undefined;
+      const replay = "callProviderMetadata" in part ? readReasoningReplay(part.callProviderMetadata, "tool-call") : undefined;
       if (replay) (step.toolReasoning ??= []).push({ id: part.toolCallId, replay });
     }
   }
@@ -314,11 +351,13 @@ export function decodePersistedAssistantToolMessage(
         if (tool.dynamic) return dynamicToolFailure(tool);
         const toolName = currentToolId(tool.toolName);
         const output = isTerminalOutputTool(toolName) ? stripLegacyTerminalFields(tool.output) : tool.output;
+        const actionModel = tool.actionModel == null ? tool.actionModel : modelRefSchema.safeParse(tool.actionModel).data;
         return {
           ...(typeof tool.title === "string" ? { title: tool.title.slice(0, 500) } : {}),
           toolName,
           toolCallId: tool.toolCallId,
           state: tool.state,
+          ...(actionModel !== undefined && { actionModel }),
           ...(toolName === "checkSubagents" && Number.isSafeInteger(tool.shownReportMatches) && tool.shownReportMatches! >= 0
             ? { shownReportMatches: tool.shownReportMatches } : {}),
           ...(tool.input !== undefined ? { input: tool.input } : {}),

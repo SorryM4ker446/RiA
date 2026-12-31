@@ -208,6 +208,27 @@ test("a required tool choice is downgraded while thinking is on, and honoured wh
   assert.equal(requests[0].body.tool_choice, "required");
 });
 
+test("a text-only turn can retain tool definitions while disabling calls in either thinking mode", async () => {
+  const model = createDeepSeekChatModel({ modelId: "deepseek-flash", getApiKey: () => "test-key", baseURL: deepSeekBaseURL() });
+  for (const enabled of [true, false]) {
+    const options: Parameters<typeof model.doGenerate>[0] = {
+      prompt: [{ role: "user", content: [{ type: "text", text: "Summarize the results." }] }],
+      tools: [{ type: "function", name: "lookup", inputSchema: { type: "object", properties: {} } }],
+      toolChoice: { type: "none" },
+      providerOptions: { deepseek: { thinking: { enabled } } },
+    };
+    handler = () => ({ status: 200, json: { choices: [{ index: 0, message: { content: "Summary" }, finish_reason: "stop" }] } });
+    await model.doGenerate(options);
+    handler = () => textStream("Summary");
+    await collect((await model.doStream(options)).stream);
+    for (const { body } of requests.slice(-2)) {
+      assert.equal(body.thinking.type, enabled ? "enabled" : "disabled");
+      assert.equal(body.tools[0].function.name, "lookup");
+      assert.equal(body.tool_choice, "none");
+    }
+  }
+});
+
 test("a tool call is streamed as tool input and reported as a tool finish", async () => {
   handler = () => ({
     sse: [

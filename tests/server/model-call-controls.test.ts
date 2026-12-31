@@ -9,6 +9,8 @@ import { createTestDatabase } from "../helpers/database";
 import { skipRetryWaits } from "../helpers/retry-waits";
 import { seedTestModelPreferences, CHAT_MODEL_REF } from "../helpers/model-library";
 const cleanup = createTestDatabase();
+process.env.OPENROUTER_API_KEY = "offline-primary";
+process.env.DEEPSEEK_API_KEY = "offline-fallback";
 const { db } = await import("@/db");
 const { admitBackgroundRun, beginModelAttempt, budgetDay, recoverModelAttempts } = await import("@/lib/models/call-controls");
 const { recordModelAttempt, usageSummary, usageCost } = await import("@/lib/models/usage");

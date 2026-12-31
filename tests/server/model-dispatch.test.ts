@@ -276,6 +276,28 @@ test("encrypted reasoning ends retry eligibility and still permits a text contin
   }
 });
 
+test("OpenRouter keeps split tool names, interleaved calls and the SDK reasoning receipt together", async () => {
+  const details = [{ type: "reasoning.encrypted", data: "opaque-sample", id: "rs_a", format: "openai-responses-v1", index: 0 }];
+  const provider = streamGateway([
+    { delta: { reasoning_details: details, tool_calls: [
+      { index: 0, id: "same-id", type: "function", function: { name: "wr", arguments: '{"n":' } },
+      delta(1, '{"n":2}'),
+    ] }, finish_reason: null },
+    { delta: { tool_calls: [{ index: 0, function: { name: "ite", arguments: '1}' } }] }, finish_reason: "tool_calls" },
+  ]);
+  const { reviewed, written, options } = request(provider);
+  const result = streamText(options);
+  const previews: string[] = [];
+  for await (const part of result.fullStream) if (part.type === "tool-input-start") previews.push(part.toolName);
+  assert.equal(await result.finishReason, "tool-calls");
+  assert.deepEqual(previews, ["write", "write"]);
+  assert.deepEqual(reviewed, [1, 2]);
+  assert.deepEqual(written, [1, 2]);
+  const batch = await result.toolCalls;
+  assert.equal(new Set(batch.map(call => call.toolCallId)).size, 2);
+  assert.deepEqual(batch.flatMap(call => call.providerMetadata?.openrouter?.reasoning_details ?? []), details);
+});
+
 test("a single unnumbered gateway call retains one identity across fragments", async () => {
   const start = { id: "single", type: "function", function: { name: "write", arguments: '{"n":' } };
   const { reviewed, written, options } = request(gateway([[start], [{ function: { arguments: '1}' } }]]));

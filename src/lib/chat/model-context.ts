@@ -111,7 +111,7 @@ async function storedConversation(chatId: string | undefined, messages: UIMessag
   const restore = (message: UIMessage, content?: string) => {
     if (message.role !== "assistant") return message;
     // UI history carries decisions and display text. Only stored data can supply native replay blocks.
-    const parts = message.parts.map(part => part.type === "reasoning" && part.providerMetadata
+    const parts = message.parts.map(part => (part.type === "reasoning" || part.type === "text") && part.providerMetadata
       ? { ...part, providerMetadata: withoutReasoningReplay(part.providerMetadata) }
       : "callProviderMetadata" in part && part.callProviderMetadata
         ? { ...part, callProviderMetadata: withoutReasoningReplay(part.callProviderMetadata) } : part);

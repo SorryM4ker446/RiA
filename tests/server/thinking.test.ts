@@ -8,7 +8,7 @@ import { seedTestModelPreferences } from "../helpers/model-library";
 import { languageModel, resetProviderState } from "../helpers/model-provider";
 import { wireText } from "../helpers/wire-text";
 import { replyStages } from "@/features/chat/steering-display";
-import { runningToolCall } from "@/lib/chat/thinking";
+import { displayReasoningMetadata, runningToolCall } from "@/lib/chat/thinking";
 
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
@@ -82,6 +82,18 @@ test("the clock counts each step's reasoning, not the tools or the answer around
   assert.deepEqual(carried.report(), { kind: "summary", durationMs: 4000 }, "an approval resume that does not reason keeps the turn's earlier record");
   carried.stepStarted(); carried.stepFinished({ reasoning: [{ type: "reasoning", text: "想" }], hiddenReasoning: false });
   assert.deepEqual(carried.report(), { kind: "full", durationMs: 4000 });
+});
+
+test("live reasoning preserves summary labels without exposing replay items", () => {
+  for (const metadata of [
+    { openai: { itemId: "private", reasoningEncryptedContent: "private" } },
+    { anthropic: { signature: "private" } },
+    { openrouter: { reasoning_details: [{ type: "reasoning.summary", text: "private" }, { type: "reasoning.encrypted", data: "private" }] } },
+  ]) {
+    const providerMetadata = displayReasoningMetadata({ ...metadata, riaReasoning: { responseId: "private" } });
+    assert.doesNotMatch(JSON.stringify(providerMetadata), /private|riaReasoning/);
+    assert.equal(reasoningKindOf([{ type: "reasoning", text: "Progress", providerMetadata }]), "summary");
+  }
 });
 
 test("a provider that sent only summary details is not presented as the reasoning itself", () => {
