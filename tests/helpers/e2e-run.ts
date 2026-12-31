@@ -1,3 +1,4 @@
+import { modelProviders } from "../../electron/model-providers";
 import { randomUUID } from "node:crypto";
 import { rmSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
@@ -35,11 +36,14 @@ export async function getE2ERun(environment: Partial<NodeJS.ProcessEnv> = proces
   };
 }
 
+export const emptyProviderKeys = Object.fromEntries(Object.values(modelProviders).map(({ apiKeyEnv }) => [apiKeyEnv, ""]));
+
 // Only explicit test overrides belong here. Playwright includes the shared
 // server's configuration in its JSON report.
 export function browserWorkspaceEnvironment(directory: string) {
   return {
     APP_RUNTIME: "test",
+    RIA_MODEL_GATEWAYS: "[]",
     APP_ORIGIN: "",
     LOCAL_DATABASE_FILE: resolve(directory, "app.db"),
     RIA_CACHE_DIRECTORY: resolve(directory, "cache"),
@@ -49,8 +53,7 @@ export function browserWorkspaceEnvironment(directory: string) {
     MEDIA_DIRECTORY: resolve(directory, "media"),
     LEGACY_VIDEO_DIRECTORY: resolve(directory, "legacy-videos"),
     RIA_REAL_API_KEY: "",
-    OPENROUTER_API_KEY: "",
-    DEEPSEEK_API_KEY: "",
+    ...emptyProviderKeys,
   };
 }
 

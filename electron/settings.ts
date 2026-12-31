@@ -2,7 +2,8 @@ import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { app, safeStorage } from "electron";
 import { isDeepStrictEqual } from "node:util";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { type BuiltinProviderId, gatewayDraft, type GatewayChange, type GatewayView, providerCredentials, type ProviderKeyInput, type ProviderKeyStatus, type StoredProviderKeys } from "./model-providers";
 
 /**
  * What closing the window does.
@@ -37,12 +38,9 @@ export function systemDesktopLocale(languages: readonly string[]): DesktopLocale
   return "en-US";
 }
 
-export type DesktopSettingsInput = {
+export type DesktopSettingsInput = ProviderKeyInput & {
+  gatewayChange?: GatewayChange;
   locale?: DesktopLocale;
-  openrouterApiKey?: string;
-  deepseekApiKey?: string;
-  clearOpenrouterApiKey?: boolean;
-  clearDeepseekApiKey?: boolean;
   outboundProxyUrl?: string;
   webFakeIpDoh?: boolean;
   openrouterSiteName?: string;
@@ -55,10 +53,10 @@ export type DesktopSettingsInput = {
   taskNotifications?: Partial<TaskNotificationPreferences>;
 };
 
-export type DesktopSettingsView = {
+export type DesktopSettingsView = ProviderKeyStatus & {
+  gateways?: GatewayView[];
+  unreadableKeys?: BuiltinProviderId[];
   locale: DesktopLocale;
-  hasOpenrouterApiKey: boolean;
-  hasDeepseekApiKey: boolean;
   outboundProxyUrl: string;
   webFakeIpDoh: boolean;
   openrouterSiteName: string;
@@ -71,13 +69,20 @@ export type DesktopSettingsView = {
   taskNotifications: TaskNotificationPreferences;
 };
 
-type StoredDesktopSettings = {
+type StoredGateway = Omit<GatewayView, "hasKey"> & { encryptedKey: string };
+
+function publicGateway(value: StoredGateway) {
+  const draft = gatewayDraft(value);
+  if (!draft?.id || !draft.revision || typeof value.encryptedKey !== "string" || draft.apiKey !== undefined) {
+    throw new Error("Invalid saved model connection.");
+  }
+  return { ...draft, id: draft.id, revision: draft.revision };
+}
+
+type StoredDesktopSettings = StoredProviderKeys & {
+  gateways?: StoredGateway[];
   locale?: DesktopLocale;
   version: 1;
-  encryptedOpenrouterApiKey?: string;
-  // Each provider keeps its own key. They are not interchangeable and neither
-  // is derivable from the other, so a provider can be configured on its own.
-  encryptedDeepseekApiKey?: string;
   encryptedExtensionKey?: string;
   outboundProxyUrl?: string;
   webFakeIpDoh?: boolean;
@@ -94,10 +99,11 @@ type StoredDesktopSettings = {
 // Check the types consumed by this version. Keep additional fields and notice
 // events intact, and leave decryption failures to the credential reader.
 function hasValidFieldTypes(settings: StoredDesktopSettings) {
+  if (settings.gateways !== undefined && (!Array.isArray(settings.gateways) || new Set(settings.gateways.map(row => publicGateway(row).id)).size !== settings.gateways.length)) return false;
   const strings = [
     settings.locale, settings.closeBehaviour, settings.globalHotkey, settings.outboundProxyUrl,
-    settings.openrouterSiteName, settings.openrouterHttpReferer, settings.encryptedOpenrouterApiKey,
-    settings.encryptedDeepseekApiKey, settings.encryptedExtensionKey,
+    settings.openrouterSiteName, settings.openrouterHttpReferer, settings.encryptedExtensionKey,
+    ...providerCredentials.map(({ stored }) => settings[stored]),
   ];
   if (strings.some(value => value !== undefined && typeof value !== "string")) return false;
   if ([settings.autoCheckUpdates, settings.webFakeIpDoh].some(value => value !== undefined && typeof value !== "boolean")) return false;
@@ -144,8 +150,7 @@ type ServiceChange = {
 };
 
 export function includesServiceSettings(input: DesktopSettingsInput) {
-  return input.openrouterApiKey !== undefined || input.deepseekApiKey !== undefined
-    || input.clearOpenrouterApiKey || input.clearDeepseekApiKey
+  return input.gatewayChange !== undefined || providerCredentials.some(field => input[field.input] !== undefined || input[field.clear])
     || input.outboundProxyUrl !== undefined || input.webFakeIpDoh !== undefined
     || input.openrouterSiteName !== undefined || input.openrouterHttpReferer !== undefined;
 }
@@ -161,6 +166,10 @@ function connectionSettings(stored: StoredDesktopSettings) {
 
 export class DesktopSettingsStore {
   constructor(private readonly settingsFile: string, private readonly systemLanguages = app.getPreferredSystemLanguages()) {}
+
+  // A key store may unlock while the desktop service is still using its
+  // startup environment. Keep only IDs, never a second copy of a key.
+  private unavailableAtLaunch = new Set<string>();
 
   /*
    * Two writers, one file.
@@ -215,18 +224,41 @@ export class DesktopSettingsStore {
     renameSync(temporaryFile, this.settingsFile);
   }
 
+  private async encryptionAvailable(): Promise<boolean> {
+    try {
+      return safeStorage.isEncryptionAvailable() && await safeStorage.isAsyncEncryptionAvailable();
+    } catch {
+      return false;
+    }
+  }
+
   private async encrypt(value: string): Promise<string> {
-    if (!safeStorage.isEncryptionAvailable()) {
+    if (!await this.encryptionAvailable()) {
       throw new Error("Operating-system credential encryption is not available.");
     }
     return (await safeStorage.encryptStringAsync(value)).toString("base64");
   }
 
-  private async decrypt(value: string | undefined): Promise<string> {
-    if (!value) return "";
-    if (!safeStorage.isEncryptionAvailable()) return "";
-    const result = await safeStorage.decryptStringAsync(Buffer.from(value, "base64"));
-    return result.result;
+  private async decrypt(value: string | undefined, available?: boolean): Promise<string> {
+    if (!value || !(available ?? await this.encryptionAvailable())) return "";
+    try {
+      return (await safeStorage.decryptStringAsync(Buffer.from(value, "base64"))).result;
+    } catch {
+      // One damaged or OS-bound credential must not block the workspace.
+      // Leave its ciphertext intact until the user clears or replaces it.
+      return "";
+    }
+  }
+
+  private async readCredentials(stored: StoredDesktopSettings) {
+    const encryptionAvailable = await this.encryptionAvailable();
+    // Explicit empty values keep the shell and .env from supplying missing keys.
+    const keys: Record<string, string> = {};
+    for (const field of providerCredentials) keys[field.apiKeyEnv] = await this.decrypt(stored[field.stored], encryptionAvailable);
+    const gateways = await Promise.all((stored.gateways ?? []).map(async row => ({
+      metadata: publicGateway(row), apiKey: await this.decrypt(row.encryptedKey, encryptionAvailable),
+    })));
+    return { encryptionAvailable, keys, gateways };
   }
 
   /**
@@ -286,15 +318,18 @@ export class DesktopSettingsStore {
 
   async getView(): Promise<DesktopSettingsView> {
     const stored = this.readStored();
+    const { encryptionAvailable, keys, gateways } = await this.readCredentials(stored);
+    const status = Object.fromEntries(providerCredentials.map(field => [field.configured, Boolean(keys[field.apiKeyEnv])])) as ProviderKeyStatus;
     return {
       locale: this.resolveLocale(stored.locale),
-      hasOpenrouterApiKey: Boolean(stored.encryptedOpenrouterApiKey),
-      hasDeepseekApiKey: Boolean(stored.encryptedDeepseekApiKey),
+      ...status,
+      unreadableKeys: providerCredentials.filter(field => stored[field.stored] !== undefined && !status[field.configured]).map(field => field.id),
+      gateways: gateways.map(({ metadata, apiKey }) => ({ ...metadata, hasKey: Boolean(apiKey) })),
       outboundProxyUrl: stored.outboundProxyUrl || "",
       webFakeIpDoh: stored.webFakeIpDoh === true,
       openrouterSiteName: stored.openrouterSiteName || "",
       openrouterHttpReferer: stored.openrouterHttpReferer || "",
-      encryptionAvailable: safeStorage.isEncryptionAvailable(),
+      encryptionAvailable,
       closeBehaviour: stored.closeBehaviour === "tray" ? "tray" : "quit",
       globalHotkey: normalizeHotkey(stored.globalHotkey),
       windowBounds: stored.windowBounds ?? null,
@@ -309,6 +344,33 @@ export class DesktopSettingsStore {
 
   saveConfiguration(input: DesktopSettingsInput, change?: ServiceChange) {
     return this.enqueue(() => this.applySave(input, change));
+  }
+
+  private async changeGateway(rows: StoredGateway[], change: GatewayChange) {
+    if (!change || !["delete", "save"].includes(change.action)) throw new Error("Invalid connection change.");
+    const draft = change.action === "save" ? gatewayDraft(change.draft) : null;
+    const target = change.action === "delete" ? change : draft;
+    if (!target) throw new Error("Invalid connection settings.");
+    const existing = rows.find(row => row.id === target.id);
+    if ((change.action === "delete" || target.id !== undefined) && (!existing || existing.revision !== target.revision)) {
+      throw new Error("Connection changed. Reopen settings and try again.");
+    }
+    if (!draft) return rows.filter(row => row !== existing);
+    const { apiKey, ...fields } = draft;
+    const duplicate = (name: string) => name.toLowerCase() === fields.name.toLowerCase();
+    if (rows.some(row => row !== existing && duplicate(row.name)) || providerCredentials.some(row => duplicate(row.displayName))) {
+      throw new Error("Connection name already in use.");
+    }
+    const sameTarget = existing && existing.baseURL === fields.baseURL && existing.protocol === fields.protocol;
+    if (!sameTarget && !apiKey) throw new Error("Enter an API key for the new destination.");
+    const encryptedKey = apiKey && (!sameTarget || await this.decrypt(existing.encryptedKey) !== apiKey)
+      ? await this.encrypt(apiKey) : existing!.encryptedKey;
+    // A changed endpoint must never inherit the old library, history or index identity.
+    const next: StoredGateway = { ...fields, encryptedKey, id: sameTarget ? existing.id : `gateway-${randomUUID()}`,
+      revision: existing?.revision ?? randomUUID() };
+    if (isDeepStrictEqual(existing, next)) return rows;
+    if (existing) next.revision = randomUUID();
+    return existing ? rows.map(row => row === existing ? next : row) : [...rows, next];
   }
 
   private async applySave(input: DesktopSettingsInput, change?: ServiceChange) {
@@ -345,21 +407,23 @@ export class DesktopSettingsStore {
       ...(input.windowBounds ? { windowBounds: input.windowBounds } : {})
     };
 
-    if (input.clearOpenrouterApiKey) delete next.encryptedOpenrouterApiKey;
-    if (input.clearDeepseekApiKey) delete next.encryptedDeepseekApiKey;
-
-    const openrouterApiKey = normalizeText(input.openrouterApiKey, 4096);
-    const deepseekApiKey = normalizeText(input.deepseekApiKey, 4096);
-    // Re-encryption produces fresh ciphertext. Compare the effective value
-    // before replacing a key. A damaged saved key can still be replaced.
-    if (openrouterApiKey && !input.clearOpenrouterApiKey && openrouterApiKey !== await this.decrypt(current.encryptedOpenrouterApiKey).catch(() => "")) {
-      next.encryptedOpenrouterApiKey = await this.encrypt(openrouterApiKey);
+    for (const field of providerCredentials) {
+      if (input[field.clear]) {
+        delete next[field.stored];
+        continue;
+      }
+      const key = normalizeText(input[field.input], 4096);
+      // Re-encryption produces fresh ciphertext. Compare the effective value
+      // before replacing a key. A damaged saved key can still be replaced.
+      if (key && key !== await this.decrypt(current[field.stored])) {
+        next[field.stored] = await this.encrypt(key);
+      }
     }
-    if (deepseekApiKey && !input.clearDeepseekApiKey && deepseekApiKey !== await this.decrypt(current.encryptedDeepseekApiKey).catch(() => "")) {
-      next.encryptedDeepseekApiKey = await this.encrypt(deepseekApiKey);
-    }
-    const restarting = current.encryptedOpenrouterApiKey !== next.encryptedOpenrouterApiKey
-      || current.encryptedDeepseekApiKey !== next.encryptedDeepseekApiKey
+    if (input.gatewayChange !== undefined) next.gateways = await this.changeGateway(current.gateways ?? [], input.gatewayChange);
+    const replacement = input.gatewayChange?.action === "save" ? input.gatewayChange.draft : undefined;
+    const restored = providerCredentials.some(field => this.unavailableAtLaunch.has(field.id) && input[field.input]?.trim())
+      || !!(replacement?.id && replacement.apiKey && this.unavailableAtLaunch.has(replacement.id));
+    const restarting = restored || current.gateways !== next.gateways || providerCredentials.some(({ stored }) => current[stored] !== next[stored])
       || !isDeepStrictEqual(connectionSettings(current), connectionSettings(next));
     if (restarting) await change?.acquire();
     change?.assertCurrent();
@@ -369,23 +433,38 @@ export class DesktopSettingsStore {
 
   async getServerEnvironment(): Promise<Record<string, string>> {
     const stored = this.readStored();
-    const openrouterApiKey = await this.decrypt(stored.encryptedOpenrouterApiKey);
-    const deepseekApiKey = await this.decrypt(stored.encryptedDeepseekApiKey);
+    const { encryptionAvailable, keys, gateways } = await this.readCredentials(stored);
     // One persistent, OS-protected key encrypts extension credentials in SQLite.
     // Keep it out of the renderer view and portable workspace archives.
-    const extensionKey = safeStorage.isEncryptionAvailable() ? await this.enqueue(async () => {
+    const extensionKey = encryptionAvailable ? await this.enqueue(async () => {
       const current = this.readStored();
       // An unreadable wrapping key disables credential-backed extensions. Do
       // not replace it silently or prevent the rest of the workspace opening.
-      if (current.encryptedExtensionKey) return this.decrypt(current.encryptedExtensionKey).catch(() => "");
+      if (current.encryptedExtensionKey) return this.decrypt(current.encryptedExtensionKey);
       const key = randomBytes(32).toString("base64");
-      this.writeStored(current, { ...current, encryptedExtensionKey: await this.encrypt(key) });
+      const encryptedExtensionKey = await this.encrypt(key).catch(() => "");
+      if (!encryptedExtensionKey) return "";
+      this.writeStored(current, { ...current, encryptedExtensionKey });
       return key;
     }) : "";
+    this.unavailableAtLaunch = new Set([
+      ...providerCredentials.filter(field => stored[field.stored] && !keys[field.apiKeyEnv]).map(field => field.id),
+      ...gateways.filter(row => !row.apiKey).map(row => row.metadata.id),
+    ]);
+    // The OS-encrypted record is stable across restarts and changes on
+    // replacement. Never persist a fingerprint of the plaintext API key.
+    const catalogs: Record<string, string> = {};
+    for (const field of providerCredentials) {
+      if (!("accountCatalog" in field)) continue;
+      const encrypted = stored[field.stored];
+      catalogs[`RIA_CATALOG_${field.id.toUpperCase()}`] = encrypted && keys[field.apiKeyEnv]
+        ? createHash("sha256").update(encrypted).digest("hex") : "";
+    }
     return {
+      ...catalogs,
+      RIA_MODEL_GATEWAYS: JSON.stringify(gateways.map(({ metadata, apiKey }) => apiKey ? { ...metadata, apiKey } : metadata)),
       RIA_EXTENSION_KEY: extensionKey,
-      OPENROUTER_API_KEY: openrouterApiKey,
-      DEEPSEEK_API_KEY: deepseekApiKey,
+      ...keys,
       ...connectionSettings(stored),
       // Until the user chooses a language in the app, unattended work is worded in this one.
       RIA_INTERFACE_LOCALE: this.resolveLocale(stored.locale),

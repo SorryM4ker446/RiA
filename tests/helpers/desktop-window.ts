@@ -1,3 +1,4 @@
+import { emptyProviderKeys } from "./e2e-run";
 import { expect } from "@playwright/test";
 import { _electron, type ElectronApplication, type Page } from "playwright";
 import { once } from "node:events";
@@ -21,7 +22,7 @@ export async function startDesktopWindow(mode: "full" | "performance" = "full", 
       args: [resolve("tests/helpers/chat-window.cjs"), "--user-data-dir=" + profile],
       env: {
         ...process.env, NODE_OPTIONS: "", DESKTOP_SMOKE_TEST: "0", DESKTOP_FORCE_PACKAGED: "0",
-        RIA_REAL_API_KEY: "", OPENROUTER_API_KEY: "", DEEPSEEK_API_KEY: "",
+        RIA_REAL_API_KEY: "", ...emptyProviderKeys,
         RIA_CHAT_TEST_ORIGIN: server.origin, RIA_CHAT_TEST_ROOT: server.root,
         RIA_CHAT_TEST_MODE: mode, DESKTOP_SESSION_TOKEN: TEST_ACCESS_TOKEN,
       },

@@ -1,20 +1,6 @@
-type DesktopSettingsView = {
-  locale: "zh-CN" | "en-US";
-  hasOpenrouterApiKey: boolean;
-  hasDeepseekApiKey: boolean;
-  outboundProxyUrl: string;
-  webFakeIpDoh: boolean;
-  openrouterSiteName: string;
-  openrouterHttpReferer: string;
-  encryptionAvailable: boolean;
-  closeBehaviour: "quit" | "tray";
-  windowBounds: { x: number; y: number; width: number; height: number } | null;
-  globalHotkey: string;
-  autoCheckUpdates: boolean;
-  taskNotifications: Record<DesktopTaskNoticeEvent, boolean>;
-};
-
-type DesktopTaskNoticeEvent = "task-unverified" | "task-finished" | "task-failed" | "task-needs-approval" | "task-skipped" | "task-missed";
+type DesktopSettingsView = import("../../electron/settings").DesktopSettingsView;
+type DesktopSettingsInput = import("../../electron/settings").DesktopSettingsInput;
+type DesktopTaskNoticeEvent = import("../../electron/settings").TaskNoticeEvent;
 
 type DesktopUpdateState = import("../../electron/updater").UpdateState;
 
@@ -57,23 +43,6 @@ type DesktopRuntimeInfo = {
   cacheSeparate: boolean;
   logFile: string;
   notificationsSupported: boolean;
-};
-
-type DesktopSettingsInput = {
-  locale?: "zh-CN" | "en-US";
-  openrouterApiKey?: string;
-  deepseekApiKey?: string;
-  clearOpenrouterApiKey?: boolean;
-  clearDeepseekApiKey?: boolean;
-  outboundProxyUrl?: string;
-  webFakeIpDoh?: boolean;
-  openrouterSiteName?: string;
-  openrouterHttpReferer?: string;
-  closeBehaviour?: "quit" | "tray";
-  globalHotkey?: string;
-  windowBounds?: { x: number; y: number; width: number; height: number };
-  autoCheckUpdates?: boolean;
-  taskNotifications?: Partial<Record<DesktopTaskNoticeEvent, boolean>>;
 };
 
 interface Window {

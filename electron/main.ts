@@ -11,6 +11,7 @@ import { findAvailablePort } from "./next-server";
 import { resolveDataRoot, resolveDesktopPaths } from "./paths";
 import { removeLegacyWebCache, settleDataLocation, webCacheForThisRun, writeNotes } from "./desktop-data-location";
 import { DesktopSettingsStore, systemDesktopLocale, type DesktopLocale } from "./settings";
+import { hasAnyProviderKey } from "./model-providers";
 import { createChatStorageWorker, DesktopChatStorage } from "./chat-storage";
 import { importLegacyChatStorage } from "./legacy-chat-storage";
 import { probeUpdateLocation } from "./update-location";
@@ -130,8 +131,7 @@ async function bootstrap() {
   if (runtime.isQuitting) return;
   if (smokeTest) {
     const smokeSecret = `desktop-smoke-key-${process.pid}`;
-    // Both providers are seeded so the smoke proves a second key is stored and
-    // cleared on its own, not just that one key happens to work.
+    // Seed two providers to check that a key can be cleared independently.
     const deepseekSecret = `desktop-smoke-deepseek-${process.pid}`;
     // These UI fixtures assert Chinese copy. Make their preference explicit
     // so the smoke checks do not depend on the host's system language.
@@ -188,11 +188,7 @@ async function bootstrap() {
   registerIpcHandlers();
 
   const settings = await runtime.settingsStore.getView();
-  // The welcome page is for an installation that cannot call any model at all.
-  // Keying it on one provider sent a workspace configured only for DeepSeek to
-  // the settings screen on every launch, asking for a key it does not need.
-  const hasAnyProviderKey = settings.hasOpenrouterApiKey || settings.hasDeepseekApiKey;
-  const initialPath = packagedRuntime && !hasAnyProviderKey ? "/chat?settings=services&welcome=1" : "/chat";
+  const initialPath = packagedRuntime && !hasAnyProviderKey(settings) ? "/chat?settings=services&welcome=1" : "/chat";
   runtime.mainWindow = await createMainWindow(initialPath, true);
   if (runtime.isQuitting) return;
   mainWindowOpened = true;

@@ -22,10 +22,11 @@ const compiledStore = join(repositoryRoot, "electron-dist", "settings.js");
  * Electron process; the store itself is plain and has no other Electron coupling.
  */
 const runner = `
-const { app } = require("electron");
+const { app, safeStorage } = require("electron");
 const { join } = require("node:path");
 const { writeFileSync, readFileSync } = require("node:fs");
-const { DesktopSettingsStore } = require(${JSON.stringify(compiledStore)});
+const { DesktopSettingsStore, includesServiceSettings } = require(${JSON.stringify(compiledStore)});
+const { hasAnyProviderKey, providerCredentials } = require(${JSON.stringify(join(repositoryRoot, "electron-dist", "model-providers.js"))});
 const assert = require("node:assert/strict");
 
 const root = __dirname;
@@ -72,6 +73,7 @@ app.whenReady().then(async () => {
       ['{"version":1', /unreadable.*restore a backup/],
       ['{"version":1,"globalHotkey":42}', /unreadable.*restore a backup/],
       ['{"version":1,"encryptedExtensionKey":null}', /unreadable.*restore a backup/],
+      ['{"version":1,"encryptedOpenaiApiKey":false}', /unreadable.*restore a backup/],
       ['{"version":1,"autoCheckUpdates":"false"}', /unreadable.*restore a backup/],
       ['{"version":1,"windowBounds":{"x":0,"y":2,"height":712}}', /unreadable.*restore a backup/],
       ['{"version":1,"taskNotifications":[]}', /unreadable.*restore a backup/],
@@ -136,7 +138,173 @@ app.whenReady().then(async () => {
 
     const concurrent = new DesktopSettingsStore(join(root, "concurrent.json"));
     report.encryptionAvailable = (await concurrent.getView()).encryptionAvailable;
+    // A legacy credential and a custom connection can both outlive the OS key
+    // that protected them. Preserve the original record for recovery.
+    const recoveryFile = join(root, "credentials-recovery.json");
+    const legacy = {
+      id: "gateway-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", revision: "old-revision",
+      name: "Old gateway", baseURL: "https://old.test/v1", protocol: "responses", modelId: "old-model",
+      checks: { basic: true, stream: true, tools: true, result: true, image: false },
+      encryptedKey: "unreadable-gateway-ciphertext",
+    };
+    const oldSettings = { version: 1, encryptedOpenrouterApiKey: "unreadable-provider-ciphertext", gateways: [legacy] };
+    writeFileSync(recoveryFile, JSON.stringify(oldSettings));
+    const recovery = new DesktopSettingsStore(recoveryFile);
+    const initial = await recovery.getView();
+    assert.equal(hasAnyProviderKey(initial), false);
+    assert.deepEqual(initial.unreadableKeys, ["openrouter"]);
+    assert.equal(initial.gateways[0].hasKey, false);
+    assert.equal(JSON.stringify(initial).includes("ciphertext"), false);
+    const initialEnv = await recovery.getServerEnvironment();
+    assert.equal(initialEnv.OPENROUTER_API_KEY, "");
+    const [unavailable] = JSON.parse(initialEnv.RIA_MODEL_GATEWAYS);
+    assert.equal("apiKey" in unavailable || "encryptedKey" in unavailable, false);
+    assert.equal(unavailable.id, legacy.id);
+    assert.equal(unavailable.revision, legacy.revision);
+    assert.deepEqual(unavailable.modelChecks, [{ modelId: legacy.modelId, checks: legacy.checks }]);
+    assert.equal((await recovery.saveConfiguration({ closeBehaviour: "tray", openrouterApiKey: "" })).restarting, false);
+    const preserved = JSON.parse(readFileSync(recoveryFile, "utf8"));
+    assert.equal(preserved.encryptedOpenrouterApiKey, oldSettings.encryptedOpenrouterApiKey);
+    assert.deepEqual(preserved.gateways, oldSettings.gateways);
+
     if (report.encryptionAvailable) {
+      const credentialsFile = join(root, "credentials.json");
+      const credentials = new DesktopSettingsStore(credentialsFile);
+      assert.equal(hasAnyProviderKey(await credentials.getView()), false);
+      assert.equal(includesServiceSettings({ locale: "zh-CN" }), false);
+      const gateway = { name: "Example", protocol: "responses", baseURL: "https://example.test/v1/", apiKey: "offline-gateway-placeholder", modelId: "sample" };
+      const saveGateway = draft => ({ gatewayChange: { action: "save", draft } });
+      const mixed = await recovery.save({ ...saveGateway(gateway), deepseekApiKey: "offline-healthy" });
+      assert.equal(hasAnyProviderKey(mixed), true);
+      assert.deepEqual(mixed.unreadableKeys, ["openrouter"]);
+      assert.equal(mixed.hasDeepseekApiKey, true);
+      assert.deepEqual(mixed.gateways.map(row => row.hasKey), [false, true]);
+      assert.equal(JSON.stringify(mixed).includes("offline-"), false);
+      const reopenedRecovery = new DesktopSettingsStore(recoveryFile);
+      const mixedEnv = await reopenedRecovery.getServerEnvironment();
+      assert.equal(mixedEnv.OPENROUTER_API_KEY, "");
+      assert.equal(mixedEnv.DEEPSEEK_API_KEY, "offline-healthy");
+      assert.equal(JSON.parse(mixedEnv.RIA_MODEL_GATEWAYS)[1].apiKey, gateway.apiKey);
+      const replaced = await reopenedRecovery.saveConfiguration({
+        ...saveGateway({ ...mixed.gateways[0], apiKey: "offline-replacement" }), openrouterApiKey: "offline-restored",
+      });
+      assert.equal(replaced.restarting, true);
+      assert.deepEqual(replaced.settings.unreadableKeys, []);
+      assert.equal(replaced.settings.gateways[0].id, legacy.id);
+      assert.notEqual(replaced.settings.gateways[0].revision, legacy.revision);
+      const repairedEnv = await new DesktopSettingsStore(recoveryFile).getServerEnvironment();
+      assert.equal(repairedEnv.OPENROUTER_API_KEY, "offline-restored");
+      assert.equal(JSON.parse(repairedEnv.RIA_MODEL_GATEWAYS)[0].apiKey, "offline-replacement");
+
+      // The async key store can be temporarily unavailable even after startup.
+      const available = safeStorage.isAsyncEncryptionAvailable;
+      try {
+        safeStorage.isAsyncEncryptionAvailable = async () => false;
+        const locked = await recovery.getView();
+        assert.equal(locked.encryptionAvailable, false);
+        assert.equal(hasAnyProviderKey(locked), false);
+        assert.deepEqual(locked.unreadableKeys, ["openrouter", "deepseek"]);
+        const lockedEnv = await recovery.getServerEnvironment();
+        assert.equal(lockedEnv.RIA_EXTENSION_KEY, "");
+        assert.equal(lockedEnv.DEEPSEEK_API_KEY, "");
+        assert.ok(JSON.parse(lockedEnv.RIA_MODEL_GATEWAYS).every(row => !("apiKey" in row)));
+        await assert.rejects(recovery.save({ openrouterApiKey: "offline-restored" }), /encryption is not available/);
+        await assert.rejects(recovery.save(saveGateway({ ...locked.gateways[1], apiKey: gateway.apiKey })), /encryption is not available/);
+        const cleared = await recovery.saveConfiguration({
+          clearOpenrouterApiKey: true, gatewayChange: { action: "delete", id: legacy.id, revision: locked.gateways[0].revision },
+        });
+        assert.equal(cleared.restarting, true);
+        assert.deepEqual(cleared.settings.unreadableKeys, ["deepseek"]);
+        assert.equal(cleared.settings.gateways.length, 1);
+      } finally {
+        safeStorage.isAsyncEncryptionAvailable = available;
+      }
+      const restored = saveGateway({ ...(await recovery.getView()).gateways[0], apiKey: gateway.apiKey });
+      assert.equal((await recovery.saveConfiguration({ deepseekApiKey: "offline-healthy" })).restarting, true);
+      assert.equal((await recovery.saveConfiguration(restored)).restarting, true);
+      await recovery.getServerEnvironment();
+      assert.equal((await recovery.saveConfiguration({ deepseekApiKey: "offline-healthy", ...restored })).restarting, false);
+      const unlockedEnv = await new DesktopSettingsStore(recoveryFile).getServerEnvironment();
+      assert.equal(unlockedEnv.OPENROUTER_API_KEY, "");
+      assert.equal(unlockedEnv.DEEPSEEK_API_KEY, "offline-healthy");
+      assert.equal(JSON.parse(unlockedEnv.RIA_MODEL_GATEWAYS)[0].apiKey, gateway.apiKey);
+      assert.equal(unlockedEnv.RIA_EXTENSION_KEY, repairedEnv.RIA_EXTENSION_KEY);
+
+      // An older installation may need its first wrapping key just as the
+      // key store goes offline. Opening settings must still be possible.
+      const upgradeFile = join(root, "upgrade.json");
+      writeFileSync(upgradeFile, JSON.stringify(oldSettings));
+      const encrypt = safeStorage.encryptStringAsync;
+      try {
+        safeStorage.encryptStringAsync = async () => { throw new Error("Credential store unavailable"); };
+        const upgrade = new DesktopSettingsStore(upgradeFile);
+        assert.equal((await upgrade.getServerEnvironment()).RIA_EXTENSION_KEY, "");
+        assert.deepEqual(JSON.parse(readFileSync(upgradeFile, "utf8")), oldSettings);
+        assert.deepEqual((await upgrade.getView()).unreadableKeys, ["openrouter"]);
+      } finally {
+        safeStorage.encryptStringAsync = encrypt;
+      }
+
+      assert.equal(includesServiceSettings(saveGateway(gateway)), true);
+      const added = await credentials.saveConfiguration(saveGateway(gateway));
+      assert.equal(added.restarting, true);
+      assert.equal(hasAnyProviderKey(added.settings), true);
+      const [first] = added.settings.gateways;
+      assert.equal(first.baseURL, "https://example.test/v1");
+      assert.equal(JSON.stringify(first).includes(gateway.apiKey), false);
+      assert.equal(readFileSync(credentialsFile, "utf8").includes(gateway.apiKey), false);
+      assert.equal((await credentials.saveConfiguration(saveGateway(first))).restarting, false);
+      await assert.rejects(credentials.save(saveGateway({ ...first, baseURL: "https://another.test/v1" })));
+      await assert.rejects(credentials.save(saveGateway({ ...first, protocol: "messages" })));
+      await assert.rejects(credentials.save(saveGateway({ ...gateway, name: "EXAMPLE" })));
+      const moved = await credentials.save(saveGateway({ ...first, apiKey: "second-offline-key", baseURL: "https://another.test/v1" }));
+      assert.notEqual(first.id, moved.gateways[0].id);
+      const [second] = moved.gateways;
+      const reopenedGateway = new DesktopSettingsStore(credentialsFile);
+      const [target] = JSON.parse((await reopenedGateway.getServerEnvironment()).RIA_MODEL_GATEWAYS);
+      assert.equal(target.apiKey, "second-offline-key");
+      assert.equal(target.id, second.id);
+      const renamed = await reopenedGateway.save(saveGateway({ ...second, name: "Changed" }));
+      await assert.rejects(credentials.save({ gatewayChange: { action: "delete", id: second.id, revision: second.revision } }));
+      const deleted = await credentials.save({ gatewayChange: { action: "delete", id: second.id, revision: renamed.gateways[0].revision } });
+      assert.equal(hasAnyProviderKey(deleted), false);
+      assert.equal((await credentials.getServerEnvironment()).RIA_MODEL_GATEWAYS, "[]");
+
+      const saved = Object.fromEntries(providerCredentials.map(field => [field.input, "offline-" + field.id]));
+      const allKeys = await credentials.save(saved);
+      assert.ok(allKeys.hasOpenrouterApiKey && allKeys.hasDeepseekApiKey && allKeys.hasOpenaiApiKey && allKeys.hasAnthropicApiKey);
+      const environment = await new DesktopSettingsStore(credentialsFile).getServerEnvironment();
+      const encrypted = JSON.parse(readFileSync(credentialsFile, "utf8"));
+      assert.ok(encrypted.encryptedOpenrouterApiKey && encrypted.encryptedDeepseekApiKey);
+      assert.equal(environment.OPENROUTER_API_KEY, "offline-openrouter");
+      assert.equal(environment.DEEPSEEK_API_KEY, "offline-deepseek");
+      assert.equal(environment.OPENAI_API_KEY, "offline-openai");
+      assert.equal(environment.ANTHROPIC_API_KEY, "offline-anthropic");
+      for (const field of providerCredentials) {
+        assert.equal(includesServiceSettings({ [field.input]: "new" }), true);
+        assert.equal(includesServiceSettings({ [field.clear]: true }), true);
+        const input = { [field.input]: "  " + field.id + "-replacement  " };
+        assert.equal((await credentials.saveConfiguration(input)).restarting, true);
+        const changed = await credentials.getServerEnvironment();
+        assert.equal((await credentials.saveConfiguration(input)).restarting, false);
+        const savedAgain = await new DesktopSettingsStore(credentialsFile).getServerEnvironment();
+        assert.equal(savedAgain[field.apiKeyEnv], field.id + "-replacement");
+        const cleared = await credentials.saveConfiguration({ ...input, [field.clear]: true });
+        assert.equal(cleared.restarting, true);
+        const remaining = await credentials.getServerEnvironment();
+        if (field.accountCatalog) {
+          const revision = "RIA_CATALOG_" + field.id.toUpperCase();
+          assert.ok(environment[revision] && changed[revision] && environment[revision] !== changed[revision]);
+          assert.equal(savedAgain[revision], changed[revision]);
+          assert.equal(remaining[revision], "");
+        }
+        for (const other of providerCredentials) {
+          assert.equal(cleared.settings[other.configured], other !== field);
+          assert.equal(remaining[other.apiKeyEnv], other === field ? "" : saved[other.input]);
+        }
+        await credentials.save({ [field.input]: saved[field.input] });
+      }
+
       // The credential path is the one that awaits mid-write, which is what makes
       // the two writers overlap: the snapshot is taken, then the write pauses on
       // encryption while the geometry write lands, then the stale snapshot returns.
