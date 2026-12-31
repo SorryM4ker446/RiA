@@ -6,7 +6,7 @@
 
 ![RiA answering a question from the user's own documents, with citations](docs/images/en/chat.png)
 
-RiA keeps your chats, documents, memory and settings on your PC. Connect OpenRouter or DeepSeek for chat. OpenRouter also provides image and embedding models. [What leaves your computer](#privacy)
+RiA keeps your chats, documents, memory and settings on your PC. Connect OpenRouter, DeepSeek, OpenAI or Anthropic for chat. OpenRouter and OpenAI also provide image and embedding models. You can add [custom gateways](docs/model-catalog.md#supported-connections) in desktop settings. [What leaves your computer](#privacy)
 
 Windows x64 · [Package version 0.1.29](package.json) · [Get started](#get-started) · [Documentation](docs/README.md) · [Releases](https://github.com/SorryM4ker446/RiA/releases)
 
@@ -66,7 +66,7 @@ Within one long conversation, RiA can summarize earlier turns as the context fil
 
 ![My models with chat, image and embedding models from OpenRouter](docs/images/en/models.png)
 
-Add models from OpenRouter or DeepSeek and choose defaults for each type of work. A chat model without tool support can still answer in text. You can configure a fallback and choose an **Internal sub-agent model** for summaries and approval reviews.
+Search for a provider, add models from its catalog and choose defaults for each type of work. A chat model without tool support can still answer in text. You can configure a fallback and choose an **Internal sub-agent model** for summaries and approval reviews.
 
 Check usage by request or by reply. Totals include calls made by delegated tasks and distinguish provider charges, estimates and unknown costs. Independent background indexing appears in usage history. [Models and usage](docs/model-usage.md)
 
@@ -81,7 +81,7 @@ Check usage by request or by reply. Totals include calls made by delegated tasks
 | Feature | What you can do |
 | --- | --- |
 | Chat | Streaming answers, highlighted code, formulas, Mermaid diagrams and image, PDF or Word attachments. Search, tag, archive and export conversations and track unread replies. [Conversations](docs/conversation-management.md) |
-| Media | Generate images with OpenRouter. View, play and download older videos in the private media library. [Media library](docs/media-library.md) |
+| Media | Generate and edit images with OpenRouter or OpenAI. View, play and download older videos in the private media library. [Media library](docs/media-library.md) |
 | Tasks | Run a prompt once or on a schedule in its own conversation. Schedule backups or reminders separately, and choose which notifications to receive. [Tasks](docs/tasks.md) |
 | Desktop | Tray, global hotkey, command palette (**Ctrl+K**), notifications when an answer or a task finishes, in-app updates, light and dark themes, Chinese and English interface. [Desktop](docs/desktop.md) |
 | Your data | Backup and restore, storage cleanup, backups as a scheduled task, workspace reviews, and moving the data or the cache to another drive. [Backups](docs/workspace-backups.md) · [Storage](docs/media-storage.md) · [Data location](docs/data-location.md) |
@@ -93,7 +93,7 @@ Check usage by request or by reply. Totals include calls made by delegated tasks
 ## Get started
 
 1. On Windows x64, download `RiA-Setup-<version>-x64.exe` from [Releases](https://github.com/SorryM4ker446/RiA/releases) for the RiA installer, or choose `RiA-<version>-x64.msi` for Windows Installer. To build them locally, see [Build an installer](#build-an-installer).
-2. Open **Settings → API keys** and add an OpenRouter or DeepSeek key. OpenRouter is needed for images and embeddings.
+2. Open **Settings → API keys** and select a provider. Enter its key, save and restart the local service. For images or embeddings, choose OpenRouter, OpenAI or a compatible custom connection.
 3. In **Settings → Models**, add models to **My models** and choose a default chat model. Pick one that supports tool calling for file operations, on-demand Skill references and knowledge search in chat. Add an embedding model for semantic search.
 4. Use **Workspace permissions** to grant a folder, then select it as the conversation’s workspace above the composer. Type `/` to choose tools, or import documents under **Knowledge** to make them available for search across chats.
 

@@ -10,9 +10,7 @@
 
 In **Settings → Models**, choose a provider, browse the catalog and add the models you want to **My models**. Only saved models can be selected or called. The first chat model or image model that can generate from text fills an empty default for that mode. Later additions leave existing choices alone. Select an embedding model separately. A conversation remembers its mode and model choices across desktop restarts.
 
-OpenRouter catalog browsing requires a configured API key in this application.
-Without a key, all OpenRouter catalog categories return no rows and make no upstream
-requests, including forced refreshes. Existing catalog snapshots are hidden but
+Search by provider name or ID. OpenRouter, OpenAI and Anthropic require an API key to browse. Without one, their catalog categories return no rows and make no upstream requests, including forced refreshes. DeepSeek can still show cached models and attempt a catalog read without a key. All providers require credentials for generation. Existing catalog snapshots are hidden but
 retained, so configuring a key restores normal cache and refresh behavior. Saved
 library entries and model preferences are preserved.
 
@@ -24,11 +22,15 @@ A delisted model keeps its library entry, history and media recipes. Removing a 
 
 OpenRouter image models aggregate capabilities across providers. When a user adds an image-generation model, the app also requests its official per-endpoint records and marks reference-image support only when an endpoint advertises `input_references`. The catalog labels models that require references and disables adding models with no supported output format. Refresh the image catalog to update these restrictions for saved models. Endpoint availability and provider-specific limits can still change.
 
-## DeepSeek (direct)
+## Direct connections
 
-With a DeepSeek key alone, you can add a chat model from the DeepSeek catalog and use it directly. Image generation still requires an OpenRouter model. Without a selected embedding model, memory search uses keywords.
+With a DeepSeek, OpenAI or Anthropic key alone, you can add a chat model and use it directly. When model names match, the selector includes the provider and, if needed, the model ID. OpenAI and OpenRouter each support image generation, editing and embeddings. [Custom gateways](model-catalog.md#custom-connections) can declare these endpoints independently. Without a selected embedding model, memory search uses keywords.
 
-**Thinking mode** is a workspace preference. RiA applies it according to the selected provider and model. For DeepSeek, turning thinking off also omits reasoning effort. With thinking enabled, RiA uses automatic tool choice when the adapter cannot force a specific tool. Cache counts, when supplied, can affect [cost estimates](#usage-and-estimates).
+**Thinking mode** is a workspace preference. Leaving the effort unset preserves the model default. Cache counts, when supplied, can affect [cost estimates](#usage-and-estimates).
+
+- **OpenAI** uses Responses with `store: false`. RiA can replay encrypted reasoning and message phases on compatible tool steps. The adapter selects the nearest supported effort and requests `none` only where supported.
+- **Anthropic** uses Messages. RiA can request adaptive thinking or effort when the catalog confirms support. During a tool sequence the direct adapter can return a complete set of [signed and redacted thinking blocks](https://platform.claude.com/docs/en/build-with-claude/thinking/reference/tool-use) in order. This requires the same model, unchanged instructions, tools, preceding messages and calls, and matching results. Signatures and opaque blocks stay in memory for that request. Reopening a chat, resuming an approval or switching connections starts without them.
+- **DeepSeek** omits the effort setting when thinking is off. With thinking enabled, RiA uses automatic tool choice when it cannot force a particular tool. A request that disables tools keeps them disabled.
 
 ### Reasoning in a conversation
 
@@ -49,9 +51,12 @@ The chat model supplies the result count in its search call. RiA can still make 
 Fallback is off by default. You can choose one different backup model per mode. Switching models and retrying a request can each incur additional charges. Open **Settings → Usage → View call details** to check which attempts were made.
 
 - A chat request can switch before the model starts returning text, reasoning or tool input. Even a tool fragment received before the first visible preview prevents a retry or switch. The backup must support the tools and images the request needs. RiA checks the input against its [context window](context-management.md#request-budgets) and uses that model for the remaining steps of the request.
-- A chat request can switch after a missing model (404), a billing or credit limit (402), throttling (429), a server error or a connection failure. Cancellation, invalid parameters, denied access and invalid credentials require a different response. Check **Settings → API keys** for a missing or rejected key.
+- A chat request can switch after a missing model (404), a billing or credit limit (402), throttling (429), a server error or a connection failure. A 429 marked `insufficient_quota` skips transient retries. A fallback whose key has been cleared is skipped. Cancellation, invalid parameters, denied access and invalid credentials require a different response. Check **Settings → API keys** for a missing or rejected key.
 - For transient failures before output, RiA can retry the same chat model up to three times while another model is available, or up to ten times otherwise. It honors a provider retry delay of up to a minute. Automatic calls under a spending ceiling skip these retries.
-- After a switch, the local service can try the compatible backup first for five minutes. A successful call to the selected model clears that preference early. Restarting the service clears it too.
+- After a switch, the local service can try the compatible backup first for five minutes. If the backup cannot fit a new request, RiA can plan the request again for the selected model. A successful call to that model clears the preference early. Restarting the service clears it too.
+- RiA waits for a complete batch of tool calls and the protocol’s final response before executing local tools. A new tool ID alone cannot authorize repeating an earlier write after a retry or model switch. When the result is uncertain, review what happened before authorizing another attempt.
+
+If a paid image request starts but returns no usable result, RiA keeps the need for confirmation when the conversation pauses for another question or approval. Older conversations can also require confirmation if the saved record does not show whether the request was sent. Check the provider’s usage before approving the same generation again.
 
 When a text answer reaches its output limit without starting a tool call, RiA can request up to three continuations and append them to the same answer. RiA reports a cut-off tool call as incomplete and never resumes its arguments as text. A continuation is a separate model call.
 
@@ -63,7 +68,7 @@ Spending limits apply to each lookup. If a legacy call needs a separate planning
 
 For tool-free chat, use an assistant template with an empty tool allowlist. Choosing an individual action in the tool picker leaves automatic tools available in ordinary chats.
 
-An image fallback keeps the request's prompt and options. RiA can go directly to a compatible fallback if the primary cannot handle the selected references or requires an image for a text-only request. After submission, switching requires a retryable failure and evidence of a refusal or a zero charge. An interrupted connection, an unreadable response or a reported charge stops automatic resubmission. Check provider usage before trying again. Only attempts actually made appear in usage.
+An image fallback keeps the request's prompt and options. Choosing an explicit OpenAI quality, output format or mask pins the request to the selected model. For other requests, RiA can go directly to a compatible fallback if the primary cannot handle the selected references or requires an image for a text-only request. After submission, switching requires a retryable failure and a clear refusal such as [OpenRouter finding no eligible route](https://www.openrouter.ai/docs/api_reference/errors-and-debugging). A timeout, lost connection, uncertain output or reported charge stops automatic resubmission, even if a partial response lists a zero price. Check provider usage before trying again. Only attempts actually made appear in usage.
 
 [Generating again from a saved media recipe](media-library.md#generate-again) is available only through `POST /api/media/:id/regenerate`. The API uses the provider and model recorded in the recipe. The desktop media library has no regeneration button.
 
@@ -85,7 +90,7 @@ A failed call can still have a reported charge. Missing records, interrupted cal
 
 RiA retains up to 5,000 completed attempts for up to 90 days, with cleanup as new attempts are recorded. Portable backups include retained call history.
 
-RiA sends image generation and edits to the [OpenRouter Images API](https://openrouter.ai/docs/guides/overview/multimodal/image-generation). It sends approved references inline and decodes the returned image before storing it locally. Images from the chat tool, image mode and the regeneration API share this accounting. RiA records a reported charge even if the image is corrupt or exceeds the [storage limits](media-storage.md). A malformed success stops generation. Existing rows with unknown costs remain unknown.
+RiA uses the [OpenAI Images API](https://developers.openai.com/api/docs/guides/image-generation) or the [OpenRouter Images API](https://openrouter.ai/docs/guides/overview/multimodal/image-generation). It sends approved references as multipart files or inline data and decodes the returned image before storing it locally. Images from the chat tool, image mode and the regeneration API share this accounting. RiA records a reported charge even if the image is corrupt or exceeds the [storage limits](media-storage.md). A malformed success stops generation. Existing rows with unknown costs remain unknown.
 
 ## Local API and configuration
 
@@ -107,9 +112,9 @@ Version 4 preferences identify each model by `{ providerId, modelId }`. Older ve
 
 Rates are keyed by `provider:model` and can include `inputPerMillion`, `outputPerMillion`, `cacheReadPerMillion`, `cacheWritePerMillion` and `perRequest`. A null rate is unspecified. Read the latest object before replacing it.
 
-Selecting a different embedding model schedules background indexing of documents and knowledge entries. Saved vectors are matched by provider and model. Keyword retrieval remains available while matching vectors are missing.
+Selecting a different embedding model schedules background indexing of documents and knowledge entries. RiA matches vectors by connection, model and dimension. If an endpoint changes vector width under the same ID, review the affected counts and confirm the rebuild in **Knowledge**. Keyword retrieval remains available while matching vectors are missing.
 
-OpenRouter's official catalog endpoints are called by the local server and use the existing `OPENROUTER_API_KEY` when configured; the key is never returned to the browser. `EMBEDDING_MODEL_ID` is read only as a migration candidate when upgrading pre-library preferences and does not select a runtime model. Desktop encrypted key handling is unchanged. Preferences and library membership are included in [workspace backups](workspace-backups.md); catalog snapshots are a refreshable cache.
+The local server contacts the selected provider using its own key. For browser development, see the four variables in [.env.example](../.env.example). The desktop app reads [encrypted local settings](desktop.md). `EMBEDDING_MODEL_ID` is read only as a migration candidate when upgrading pre-library preferences and does not select a runtime model. Preferences and library membership are included in [workspace backups](workspace-backups.md); catalog snapshots are a refreshable cache.
 
 
 ## Turn usage

@@ -109,7 +109,7 @@ Run shards 1 to 5 for the whole server suite. With `CI=true`, use `npm.cmd run t
 | Tools, terminal, approvals | `tool-*`, `terminal*`, `approval-rules`, `approval-evidence`, `project-files*`, `workspace-path-context`, `workspace-changes`, `restart-recovery`, `run-steps`, `agent-budget` | `terminal`, `tool-execution`, `execution-*`, `chat-permissions` | `terminal-migration`, `desktop-turns`, `desktop-workspace-paths` |
 | Documents and knowledge | `document*`, `knowledge-*`, `retrieval-diagnostics` | `document*`, `knowledge-*` | `document-*-migration` |
 | Tasks and scheduling | `tasks`, `scheduler-fixes` | `tasks-ui` | `task-*` |
-| Models, providers, usage | `model-*`, `providers-fixes`, `deepseek-*`, `openrouter-*`, `catalog-pricing` | `model-*`, `account-settings` | `model-usage-migration` |
+| Models, providers, usage | `model-*`, `providers-fixes`, `deepseek-*`, `openrouter-*`, `openai-*`, `anthropic-provider`, `custom-gateways`, `gateway-tool-*`, `hosted-search`, `search-failover`, `provider-embeddings`, `provider-adapters`, `direct-provider-fallback`, `catalog-pricing` | `model-*`, `account-settings`, `settings-layout`, `generate-image`, `desktop-provider-settings`, `desktop-gateways` | `model-usage-migration` |
 | Media | `media*` | `media-*` | `media-library-migration` |
 | Extensions, plugins, skills | `extension*`, `plugin-packages`, `skill-marketplace` | `extension*`, `plugin-packages`, `skill-marketplace` | `extension-migration`, `plugin-migration` |
 | Backups and upgrades | `backups`, `backup-fixes`, `local-workspace-*` | `account-settings` | `*-migration`, `updater`, `windows-installer`, `release-*` |

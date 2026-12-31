@@ -7,11 +7,16 @@ RiA exposes one `webSearch` tool. The model decides when a question needs a look
 | DeepSeek `deepseek-v4-pro` | Native `web_search` through the official Responses API |
 | Other DeepSeek chat models, including Flash | Official independent `POST /v1/tools/search`; structured results go back to the chat model |
 | OpenRouter | Gateway `openrouter:web_search`, with gateway engine selection |
+| OpenAI models with web search | [Responses web search](https://developers.openai.com/api/docs/guides/tools-web-search/) with `max_tool_calls: 1` |
+| Anthropic Claude models | [Messages web search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool) using `web_search_20250305` with `max_uses: 1` |
+| Custom connection or unsupported model | Hosted search unavailable |
 | No provider key for the selected model | Search is unavailable and reported as not configured |
+
+Account permissions apply even when a model supports search. A chat fallback to another provider does not authorize that provider to receive the search query. RiA checks the active model again before sending the request. OpenAI and Anthropic results need a completed search and a valid citation before RiA forwards an evidence summary. Retrieved URLs can still be listed separately. [Reading a page](#reading-a-page) retains its own permission and network checks.
 
 The native DeepSeek capability is documented for that exact model. Independent DeepSeek searches accept up to 128 Unicode characters; oversized queries are reported for reformulation instead of silently truncating operators. Configure the selected provider key normally. `DEEPSEEK_BASE_URL` also applies to search, so a DeepSeek-compatible endpoint must implement the search routes to provide search.
 
-Sources: [DeepSeek Search](https://api-docs.deepseek.com/guides/search/), [DeepSeek Responses](https://api-docs.deepseek.com/guides/responses_api/), [OpenRouter server search](https://openrouter.ai/docs/guides/features/server-tools/web-search), reviewed 2026-10-18. OpenRouter server tools are beta. Deprecated web plugins and `:online` suffixes are not used.
+Sources: [DeepSeek Search](https://api-docs.deepseek.com/guides/search/), [DeepSeek Responses](https://api-docs.deepseek.com/guides/responses_api/), [OpenRouter server search](https://openrouter.ai/docs/guides/features/server-tools/web-search), reviewed 2026-10-18. OpenRouter server tools are beta. RiA never appends `:online` to activate a search. If an account lists an ID that already includes that suffix, RiA counts it as automatic provider search. A search price alone leaves search optional.
 
 ## Limits and failure handling
 
@@ -19,11 +24,11 @@ The chat model must supply a positive integer `maxResults` with each new search.
 
 Saved search records without a count remain readable. For compatibility with callers that invoke the tool directly without a count, RiA checks the selected route's query limit before asking an internal agent to choose a count. The agent receives the query and any provider result limit. It uses the configured internal model or the chat model. If a separate internal model fails, the chat model can try once within the same ten-minute deadline. These planning attempts use normal [model admission and usage accounting](model-usage.md). If planning fails or is cancelled, the search does not start. The planning model never changes which provider performs the search.
 
-RiA caps the count at 50 for independent DeepSeek Search and 25 for OpenRouter gateway search. The native DeepSeek request puts the target in its prompt, so the returned count may differ. The model can make further focused searches within the run's step, time and failure limits.
+RiA caps the count at 50 for independent DeepSeek Search and 25 for OpenRouter gateway search. Native DeepSeek, OpenAI and Anthropic requests include the target in the prompt. RiA also limits the returned list locally. The model can make further focused searches within the run's step, time and failure limits.
 
 Each provider search request has a 60-second transport deadline and a 2 MiB response limit. RiA keeps up to 1,000 characters per snippet. OpenRouter receives `max_tool_calls: 1` and `max_uses: 1` per invocation. These controls do not bound every search a provider might perform internally.
 
-Native searches run as a tool subrequest, then pass citations, excerpts and any evidence summary to the conversation model. Requests use existing model-library leases, admission and usage accounting. Provider-reported OpenRouter cost is recorded; unreported charges remain unknown. Search fees may be additional to token costs. These limits are not a guaranteed total-spend cap.
+Native searches run as a tool subrequest, then pass citations, excerpts and any evidence summary to the conversation model. Requests use existing model-library leases, admission and usage accounting. RiA records provider-reported costs and keeps unreported search fees unknown. Search fees may be additional to token costs. These limits are not a guaranteed total-spend cap.
 
 No matches, no search executed and provider failure remain distinct. A provider search route that is unavailable (HTTP 404/501), and permission, balance, quota, timeout and ambiguous upstream failures, are reported after one request; they never trigger a second paid search on another engine or bypass provider policies. The actual engine remains in the result. Cancellation reaches the HTTP transport. Provider results are deduplicated and bounded by the requested count and response-size limits; source links are restricted to HTTP(S). Retrieved material is untrusted reference data.
 

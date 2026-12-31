@@ -162,8 +162,10 @@ exceeds 10% of the model's context window or 6,000 tokens, whichever is smaller.
 If the window is unknown, RiA uses 6,000 tokens. More than 32 external tools
 also triggers on-demand loading, regardless of size.
 
+With a configured backup that supports tools, RiA uses the smaller window to decide when to defer tool definitions. The main model keeps its own message budget. If even the required tools exceed the backup’s input limit, RiA stops before sending that request.
+
 - The model gets one line per tool in `findExtensionTools`, with its name and a short summary. When the list exceeds 8 KiB or the initial tools still exceed their budget, the catalog can switch to names only. Entries with ambiguous or oversized names show a callable ID. Search still matches the full description.
-- It calls `findExtensionTools` with exact names, or with words to look for, to load at most five tools at a time. From its next step those tools are sent in full and can be called; the others stay a line each.
+- It calls `findExtensionTools` with exact names, or with words to look for, to load at most five tools at a time. The results contain short summaries. From its next step those tools are sent in full and can be called; the others stay a line each.
 - What was loaded is read back from the conversation's own `findExtensionTools` results, so it carries over to later turns. Once a summary replaces those results, the model looks the tool up again.
 - **Always load**, in a connection's **Manage tools** sheet, sends a tool in full every time, for a tool used in most conversations. It is off by default, only shown for selected tools, and not on the extension list. Saving it alone does not change the connection's revision, so approvals waiting for that connection and calls under way are unaffected.
 
