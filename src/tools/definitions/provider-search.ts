@@ -4,6 +4,7 @@ import { anthropic, createAnthropic } from "@ai-sdk/anthropic";
 import type { LanguageModelV3GenerateResult, LanguageModelV3Prompt, LanguageModelV3ProviderTool } from "@ai-sdk/provider";
 import { ApiError } from "@/lib/server/api-error";
 import { readLimitedJson } from "@/lib/models/catalog-read";
+import { providerAccessFailure, type ProviderAccessFailure } from "@/lib/models/providers/access-failure";
 import { deepSeekBaseURL } from "@/lib/models/providers/deepseek-chat";
 import { openAIBaseURL } from "@/lib/models/providers/openai";
 import { anthropicBaseURL } from "@/lib/models/providers/anthropic";
@@ -11,7 +12,7 @@ import type { ModelRef } from "@/lib/models/preferences-schema";
 import { modelProviders } from "../../../electron/model-providers";
 import type { WebSearchInput, WebSearchOutput, WebSearchResultItem } from "./web-search";
 
-import { resolveSearchRoute, searchResultLimit, type SearchRoute } from "./search-route";
+import { resolveSearchRoute, searchResultLimit, type SearchProviderId, type SearchRoute } from "./search-route";
 export { resolveSearchRoute, searchResultLimit, searchConfigured, type SearchRoute } from "./search-route";
 
 const record = z.record(z.string(), z.unknown());
@@ -19,6 +20,10 @@ const obj = (value: unknown): Record<string, unknown> => record.safeParse(value)
 const array = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 const str = (value: unknown, limit: number): string => typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, limit) : "";
 const number = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+
+function unfinished(item: Record<string, unknown>) {
+  return item.error != null || item.status != null && item.status !== "completed" || item.incomplete_details != null;
+}
 
 function resultsFrom(rows: unknown[], route: SearchRoute, max?: number): WebSearchResultItem[] {
   const seen = new Set<string>();
@@ -48,20 +53,31 @@ function searchEvidence(route: SearchRoute, searched: boolean, blocks: CitedBloc
 export type ProviderSearchResult = {
   output: WebSearchOutput;
   usage: { inputTokens?: number; outputTokens?: number; inputTokenDetails?: { cacheReadTokens?: number; cacheWriteTokens?: number } };
-  metadata?: Partial<Record<"openrouter" | "deepseek" | "openai" | "anthropic", { cost?: number }>>;
+  metadata?: Partial<Record<SearchProviderId, { cost?: number }>>;
 };
 
 /** A provider may return usage alongside an unsuccessful server tool result. */
 export class SearchResponseError extends ApiError {
-  constructor(code: ApiError["code"], message: string, readonly receipt: Omit<ProviderSearchResult, "output">) {
-    super({ code, message });
+  constructor(code: ApiError["code"], message: string, readonly receipt: Omit<ProviderSearchResult, "output">,
+    readonly accessFailure?: ProviderAccessFailure) {
+    super({ code, message, details: accessFailure && { fix: accessFailure === "key" ? "apiKeys" : "models" } });
   }
+}
+
+function searchProvider(route: SearchRoute): SearchProviderId {
+  return route === "deepseek-native" || route === "deepseek-search" ? "deepseek" : route;
+}
+
+function searchApiKey(route: SearchRoute, ref: ModelRef) {
+  const apiKey = resolveSearchRoute(ref) === route && process.env[modelProviders[searchProvider(route)].apiKeyEnv]?.trim();
+  if (!apiKey) throw new ApiError({ code: "CONFIGURATION_ERROR", message: "Search is unavailable for the selected model." });
+  return apiKey;
 }
 
 /** Legacy search endpoints return raw usage. It is also available when the
  * SDK rejects a malformed response before producing a normalized result. */
 function rawReceipt(route: SearchRoute, usage: Record<string, unknown>): Omit<ProviderSearchResult, "output"> {
-  const provider = route === "deepseek-native" || route === "deepseek-search" ? "deepseek" : route;
+  const provider = searchProvider(route);
   const cost = number(usage.cost);
   const input = number(usage.input_tokens ?? usage.prompt_tokens);
   const details = obj(usage.input_tokens_details ?? usage.prompt_tokens_details);
@@ -99,8 +115,7 @@ export function prepareProviderSearch(route: SearchRoute, input: WebSearchInput,
     return {
       admission,
       execute: (signal?: AbortSignal, fetcher: typeof fetch = fetch) => singleSearch(route, signal, fetcher, async (post, abortSignal) => {
-        const apiKey = process.env[modelProviders[route].apiKeyEnv]?.trim();
-        if (!apiKey || resolveSearchRoute(ref) !== route) throw new ApiError({ code: "CONFIGURATION_ERROR", message: "Search is unavailable for the selected model." });
+        const apiKey = searchApiKey(route, ref);
         // Use the SDK's single-request provider API, outside the chat retry,
         // continuation and fallback loop. The search is already admitted.
         const options = { apiKey, fetch: async (url: RequestInfo | URL, init?: RequestInit) => Response.json(await post(url, init)) };
@@ -113,22 +128,37 @@ export function prepareProviderSearch(route: SearchRoute, input: WebSearchInput,
       }),
     };
   }
-  const body = route === "deepseek-search" ? { query, count: max, need_content: false }
-    : route === "deepseek-native" ? { model: ref.modelId, input: prompt, tools: [{ type: "web_search" }], tool_choice: "required", max_output_tokens: searchOutputTokens, stream: false }
-    : { model: ref.modelId, messages: [{ role: "user", content: prompt }], tools: [{ type: "openrouter:web_search", parameters: { engine: "auto", max_results: max, max_total_results: max, max_uses: 1, max_characters: 1000 } }], max_tool_calls: 1, max_tokens: searchOutputTokens, stream: false };
+  // Bind each raw request shape to its own destination. A newly registered
+  // route cannot inherit a different provider's URL or tools.
+  const endpoints = {
+    "deepseek-search": () => ({
+      url: () => deepSeekBaseURL().replace(/\/v1$/, "") + "/v1/tools/search",
+      body: { query, count: max, need_content: false },
+    }),
+    "deepseek-native": () => ({
+      url: () => deepSeekBaseURL().replace(/\/v1$/, "") + "/responses",
+      body: { model: ref.modelId, input: prompt, tools: [{ type: "web_search" }], tool_choice: "required", max_output_tokens: searchOutputTokens, stream: false },
+    }),
+    openrouter: () => ({
+      url: () => "https://openrouter.ai/api/v1/chat/completions",
+      body: { model: ref.modelId, messages: [{ role: "user", content: prompt }],
+        tools: [{ type: "openrouter:web_search", parameters: { engine: "auto", max_results: max, max_total_results: max, max_uses: 1, max_characters: 1000 } }],
+        max_tool_calls: 1, max_tokens: searchOutputTokens, stream: false },
+    }),
+  } satisfies Record<typeof route, () => { url: () => string; body: object }>;
+  if (!Object.hasOwn(endpoints, route)) throw new ApiError({ code: "CONFIGURATION_ERROR", message: "Unknown search route." });
+  const { body, url } = endpoints[route]();
   return {
     admission: {
-      prompt: body.messages ?? body.input ?? body.query,
-      tools: body.tools,
+      prompt: "messages" in body ? body.messages : "input" in body ? body.input : body.query,
+      tools: "tools" in body ? body.tools : undefined,
       // The standalone Search API has no token cap. Keep the same search
       // allowance for budgeting only, without sending or reporting token usage.
-      maxOutputTokens: body.max_tokens ?? body.max_output_tokens ?? searchOutputTokens,
+      maxOutputTokens: searchOutputTokens,
     },
     execute: (signal?: AbortSignal, fetcher: typeof fetch = fetch) => singleSearch(route, signal, fetcher, async post => {
-      const base = deepSeekBaseURL().replace(/\/v1$/, "");
-      const url = route === "deepseek-search" ? `${base}/v1/tools/search` : route === "deepseek-native" ? `${base}/responses` : "https://openrouter.ai/api/v1/chat/completions";
-      const key = route === "openrouter" ? process.env.OPENROUTER_API_KEY : process.env.DEEPSEEK_API_KEY;
-      const payload = obj(await post(url, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key?.trim() ?? ""}` }, body: JSON.stringify(body) }));
+      const apiKey = searchApiKey(route, ref);
+      const payload = obj(await post(url(), { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` }, body: JSON.stringify(body) }));
       return searchResult(route, query, max, payload);
     }),
   };
@@ -149,13 +179,27 @@ async function singleSearch(route: SearchRoute, signal: AbortSignal | undefined,
   const post: SearchPost = async (url, init) => {
     abortSignal.throwIfAborted();
     const response = await fetcher(url, { ...init, redirect: "error", cache: "no-store", signal: abortSignal });
+    const payload = response.ok ? await readLimitedJson(response, 2 * 1024 * 1024)
+      : await readLimitedJson(response, 64 * 1024).catch(() => null);
+    const body = obj(payload);
+    rawUsage = body.usage;
+    abortSignal.throwIfAborted();
+    const choices = route === "openrouter" ? array(body.choices) : [];
+    const choiceError = choices.length === 1 ? obj(choices[0]).error : undefined;
+    if (!response.ok || body.error != null || choiceError != null) {
+      const data = body.error == null && choiceError != null ? { error: choiceError } : body;
+      const access = providerAccessFailure({ statusCode: response.status, data });
+      if (access === "key" || access === "model" && route !== "deepseek-search") {
+        const target = access === "key" ? "API key" : "model";
+        throw new SearchResponseError("CONFIGURATION_ERROR",
+          `${route} rejected this ${target}${response.ok ? "" : ` (HTTP ${response.status})`}.`, rawReceipt(route, obj(rawUsage)), access);
+      }
+      if (response.ok) throw new ApiError({ code: "UPSTREAM_FAILED", message: `${route} returned an invalid search response.` });
+    }
     if (!response.ok) {
-      await response.body?.cancel();
       if (response.status === 404 || response.status === 501) throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: `${route} search endpoint is unavailable (HTTP ${response.status}).` });
       throw new ApiError({ code: response.status === 401 || response.status === 402 || response.status === 403 ? "CONFIGURATION_ERROR" : response.status === 429 ? "RATE_LIMITED" : "UPSTREAM_FAILED", message: `${route} search failed (HTTP ${response.status}). Check provider search access and balance.` });
     }
-    const payload = await readLimitedJson(response, 2 * 1024 * 1024);
-    rawUsage = obj(payload).usage;
     return payload;
   };
   try {
@@ -188,13 +232,13 @@ function hostedSearchResult(route: "openai" | "anthropic", query: string, max: n
   const returned = new Set(outputs.map(part => part.toolCallId));
   const failure = outputs.find(part => part.isError);
   const reason = obj(failure?.result).errorCode;
-  const unfinishedMessage = route === "openai" && array(body.output).some(item => {
+  const unfinishedOutput = route === "openai" && array(body.output).some(item => {
     const row = obj(item);
-    return row.type === "message" && row.status != null && row.status !== "completed";
+    return (row.type === "message" || row.type === "web_search_call") && unfinished(row);
   });
   if (failure || body.error || result.finishReason.unified !== "stop"
     || (route === "openai" ? body.status !== "completed" || body.incomplete_details != null : body.stop_reason !== "end_turn")
-    || unfinishedMessage || calls.length !== outputs.length || returned.size !== outputs.length || new Set(calls).size !== calls.length
+    || unfinishedOutput || calls.length !== outputs.length || returned.size !== outputs.length || new Set(calls).size !== calls.length
     || calls.some(id => !id.trim() || !returned.has(id))) {
     throw new SearchResponseError(reason === "too_many_requests" ? "RATE_LIMITED" : reason === "unavailable" ? "SERVICE_UNAVAILABLE" : "UPSTREAM_FAILED",
       `${route} did not complete the search.`, receipt);
@@ -229,8 +273,10 @@ function hostedSearchResult(route: "openai" | "anthropic", query: string, max: n
   };
 }
 
-function searchResult(route: Exclude<SearchRoute, "openai" | "anthropic">, query: string, max: number | undefined, payload: Record<string, unknown>): ProviderSearchResult {
-  if (payload.error || payload.status === "failed" || payload.status === "incomplete") throw new ApiError({ code: "UPSTREAM_FAILED", message: `${route} did not complete the search.` });
+function searchResult(route: "openrouter" | "deepseek-native" | "deepseek-search", query: string, max: number | undefined, payload: Record<string, unknown>): ProviderSearchResult {
+  if (unfinished(payload)) {
+    throw new ApiError({ code: "UPSTREAM_FAILED", message: `${route} did not complete the search.` });
+  }
   const usage = obj(payload.usage);
   const counts = obj(usage.server_tool_use);
   const count = number(route === "deepseek-native" ? counts.tool_search ?? counts.web_search_requests : counts.web_search_requests);
@@ -242,14 +288,15 @@ function searchResult(route: Exclude<SearchRoute, "openai" | "anthropic">, query
     searched = true;
     rows = payload.results;
   } else if (route === "deepseek-native") {
-    if (!Array.isArray(payload.output) || payload.status != null && payload.status !== "completed" || payload.incomplete_details != null) {
+    if (!Array.isArray(payload.output)) {
       throw new ApiError({ code: "UPSTREAM_FAILED", message: "DeepSeek returned invalid search output." });
     }
     const ids = new Set<string>();
     for (const value of payload.output) {
       const item = obj(value);
       if (item.type !== "web_search_call" && item.type !== "message") continue;
-      if (item.status != null && item.status !== "completed" || typeof item.id === "string" && ids.has(item.id)) {
+      if (unfinished(item) || typeof item.id === "string" && ids.has(item.id)
+        || item.type === "message" && item.role != null && item.role !== "assistant") {
         throw new ApiError({ code: "UPSTREAM_FAILED", message: "DeepSeek did not complete the search." });
       }
       if (typeof item.id === "string") ids.add(item.id);
@@ -266,9 +313,12 @@ function searchResult(route: Exclude<SearchRoute, "openai" | "anthropic">, query
       }
     }
   } else {
-    const choice = obj(array(payload.choices)[0]);
+    const choices = array(payload.choices);
+    const choice = obj(choices[0]);
     const message = obj(choice.message);
-    if (!Object.keys(message).length || choice.error || choice.finish_reason != null && choice.finish_reason !== "stop") {
+    if (choices.length !== 1 || choice.index !== undefined && choice.index !== 0 || !Object.keys(message).length
+      || unfinished(choice) || unfinished(message) || message.role != null && message.role !== "assistant"
+      || choice.finish_reason !== undefined && choice.finish_reason !== "stop") {
       throw new ApiError({ code: "UPSTREAM_FAILED", message: "OpenRouter returned invalid search output." });
     }
     const citations = array(message.annotations).filter(value => obj(value).type === "url_citation").map(value => obj(obj(value).url_citation));
@@ -276,12 +326,16 @@ function searchResult(route: Exclude<SearchRoute, "openai" | "anthropic">, query
     // Citations are provider evidence even when a gateway omits its usage counter.
     searched = count === undefined ? resultsFrom(citations, route, 1).length > 0 : count > 0;
   }
+  const evidence = searchEvidence(route, searched && count !== 0, blocks, rows, max);
+  if (route === "deepseek-search" && rows.length && !evidence.results.length && !evidence.skipped) {
+    throw new ApiError({ code: "UPSTREAM_FAILED", message: "DeepSeek returned invalid search results." });
+  }
   return {
     ...rawReceipt(route, usage),
     output: {
       query, provider: route,
       ...(typeof payload.id === "string" ? { requestId: payload.id } : {}),
-      ...searchEvidence(route, searched, blocks, rows, max),
+      ...evidence,
       usage: { searchRequests: count ?? (route === "deepseek-search" ? 1 : null), costUsd: number(usage.cost) ?? null },
     },
   };

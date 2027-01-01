@@ -50,7 +50,7 @@ async function resolveWebSearchInput(params: {
   // Older callers can omit the count. Only plan a search the selected
   // provider can run, leaving an unavailable route to the usual tool receipt.
   const model = params.modelRef && await modelInLibrary("chat", params.modelRef);
-  const route = resolveSearchRoute(model ?? params.modelRef);
+  const route = resolveSearchRoute(model);
   if (!route) return params.input;
   const query = checkedSearchQuery(route, params.input.query);
   const selectedModel = await preferredModel("chat", params.modelRef);

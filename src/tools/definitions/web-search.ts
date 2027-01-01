@@ -1,6 +1,6 @@
 import { resolveSearchRoute, prepareProviderSearch, SearchResponseError, type SearchRoute } from "./provider-search";
 import type { ModelRef } from "@/lib/models/preferences-schema";
-import { modelInLibrary, withModelLease } from "@/lib/models/preferences";
+import { beforeLibrarySubmission, withModelLease } from "@/lib/models/preferences";
 import { t } from "@/lib/locale";
 import { beginModelAttempt } from "@/lib/models/call-controls";
 import { recordModelAttempt } from "@/lib/models/usage";
@@ -45,19 +45,23 @@ export async function runWebSearch(input: WebSearchInput, signal?: AbortSignal, 
   return withModelLease("chat", ref, async model => {
     if (resolveSearchRoute(model) !== route) throw unavailable();
     const request = prepareProviderSearch(route, input, ref);
-    const admission = await beginModelAttempt({ mode: "chat", ref, source: "tool", ...request.admission, background: options.scheduled, signal });
+    // Only the standalone DeepSeek Search API omits the selected model.
+    const admission = await beginModelAttempt({ mode: "chat", ref, source: "tool", ...request.admission,
+      background: options.scheduled, signal, intent: route === "deepseek-search" ? "search" : "call" });
     try {
       await options.beforeSubmit?.();
       // A lease keeps the entry in the library. A catalog refresh can still
       // revoke hosted search while this request waits for admission.
-      if (resolveSearchRoute(await modelInLibrary("chat", ref) ?? undefined) !== route) throw unavailable();
+      await beforeLibrarySubmission(admission.access, signal, current => {
+        if (resolveSearchRoute(current) !== route) throw unavailable();
+      });
       signal?.throwIfAborted();
       const result = await request.execute(signal);
-      await recordModelAttempt({ attemptId: admission.id, source: "tool", mode: "chat", modelId: ref.modelId, modelProvider: ref.providerId, started, usage: result.usage, metadata: result.metadata, rate: admission.rate });
+      await recordModelAttempt({ attemptId: admission.id, access: admission.access, source: "tool", mode: "chat", modelId: ref.modelId, modelProvider: ref.providerId, started, usage: result.usage, metadata: result.metadata, rate: admission.rate });
       return result.output;
     } catch (error) {
       const receipt = error instanceof SearchResponseError ? error.receipt : undefined;
-      await recordModelAttempt({ attemptId: admission.id, source: "tool", mode: "chat", modelId: ref.modelId, modelProvider: ref.providerId, started, error, ...receipt });
+      await recordModelAttempt({ attemptId: admission.id, access: admission.access, source: "tool", mode: "chat", modelId: ref.modelId, modelProvider: ref.providerId, started, error, ...receipt });
       throw error;
     }
   });

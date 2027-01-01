@@ -1,4 +1,4 @@
-import { isModelModeAvailable, libraryModel, type ModelRef } from "@/lib/models/preferences-schema";
+import { isModelModeAvailable, libraryModel, modelAccessIssue, savedLibraryModel, type ModelRef } from "@/lib/models/preferences-schema";
 import type { Extension } from "@prisma/client";
 import { db } from "@/db";
 import { t } from "@/lib/locale";
@@ -12,7 +12,7 @@ import { terminalRuntimeAllowed } from "@/lib/terminal/schema";
 import { localProcessConnectionsAllowed } from "@/lib/extensions/connection-config";
 import { credentialEncryptionAvailable, decryptCredentials } from "@/lib/extensions/secrets";
 import { extensionCallSchema, extensionToolsSchema, externalToolId, extensionIdFromTool, EXTENSION_LIMITS, matchesExtensionBinding, type ExtensionTool } from "@/lib/extensions/schema";
-import { searchConfigured } from "./definitions/search-route";
+import { resolveSearchRoute, searchConfigured } from "./definitions/search-route";
 import { builtinIds, builtinSpecs, getBuiltinSpec } from "./specs";
 import { EXTERNAL_FILE_DISCOVERY, EXTERNAL_FILE_TOOLS, TERMINAL_COMPANION_TOOLS } from "./terminal-companions";
 import type { AnyToolDescriptor, PublicToolCatalogItem, ToolAvailability, ToolAvailabilityReason, ToolMode, ToolSpec } from "./types";
@@ -68,9 +68,10 @@ export async function builtinToolAvailability(toolId: string, modelRef?: ModelRe
     return ready ? { available: true, reason: null, configEntry: null } : { available: false, reason: "notConfigured", configEntry: settingsHref("models") };
   }
   if (toolId === "webSearch") {
-    const model = modelRef && await modelInLibrary("chat", modelRef);
-    if (!searchConfigured(model ?? modelRef)) {
-      const configured = modelRef && getModelProvider(modelRef.providerId).isConfigured();
+    // Only the unscoped catalog may advertise search based on credentials alone.
+    const model = modelRef && savedLibraryModel(await getModelPreferences(), "chat", modelRef);
+    if (modelRef ? !resolveSearchRoute(model) : !searchConfigured()) {
+      const configured = modelRef && modelAccessIssue(model, "chat") !== "key" && getModelProvider(modelRef.providerId).isConfigured();
       return { available: false, reason: "notConfigured", configEntry: settingsHref(configured ? "models" : "services") };
     }
   }

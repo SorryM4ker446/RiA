@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, beforeEach, test } from "node:test";
 import { createTestDatabase } from "../helpers/database";
 import { seedTestModelPreferences } from "../helpers/model-library";
-import { executeProviderSearch, resolveSearchRoute, searchConfigured } from "@/tools/definitions/provider-search";
+import { executeProviderSearch, resolveSearchRoute, searchConfigured, SearchResponseError } from "@/tools/definitions/provider-search";
 import { modelRefKey } from "@/lib/models/preferences-schema";
 import type { WebSearchOutput } from "@/tools/definitions/web-search";
 
@@ -124,6 +124,22 @@ test("OpenAI search needs a completed message and preserves usage when the SDK r
   const receipts = await db.modelRequest.findMany();
   assert.equal(receipts.length, 2);
   assert.ok(receipts.every(row => row.status === "error" && row.inputTokens === 23 && row.outputTokens === 4 && row.costUsd === 0.04));
+});
+
+test("a completed OpenAI search item cannot supply evidence alongside an explicit item error", async () => {
+  process.env.OPENAI_API_KEY = "offline";
+  const payload = reply("openai", "cited");
+  for (const type of ["web_search_call", "message"]) {
+    const output = payload.output!.map(part => part.type === type ? { ...part, error: { code: "failed" } } : part);
+    await assert.rejects(executeProviderSearch("openai", query, openAI, undefined, async () => Response.json({ ...payload, output })), error => {
+      assert.ok(error instanceof SearchResponseError);
+      assert.equal(error.code, "UPSTREAM_FAILED");
+      assert.deepEqual(error.receipt.metadata, { openai: { cost: 0.04 } });
+      assert.equal(error.receipt.usage.inputTokens, 23);
+      assert.equal(error.receipt.usage.outputTokens, 4);
+      return true;
+    });
+  }
 });
 
 for (const ref of [openAI, anthropic]) {

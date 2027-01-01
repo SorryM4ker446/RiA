@@ -4,14 +4,16 @@ import { generateText } from "ai";
 import { createTestDatabase } from "../helpers/database";
 import { seedTestModelPreferences, CHAT_MODEL_REF, SEARCH_MODEL_REF } from "../helpers/model-library";
 import { modelRefKey } from "@/lib/models/preferences-schema";
-import { executeProviderSearch, resolveSearchRoute, searchConfigured } from "@/tools/definitions/provider-search";
+import { settingsHref } from "@/lib/settings/sections";
+import { executeProviderSearch, resolveSearchRoute, searchConfigured, SearchResponseError } from "@/tools/definitions/provider-search";
+import { providerAccessFailure } from "@/lib/models/providers/access-failure";
 
 
 const cleanup = createTestDatabase();
 const { db } = await import("@/db");
 const { getChatModel } = await import("@/lib/ai/client");
 const { buildSystemPrompt } = await import("@/lib/chat/model-context");
-const { createChatToolSet, toolAvailability, getToolDescriptor, executeRegisteredTool } = await import("@/tools/catalog");
+const { createChatToolSet, listPublicToolCatalog, toolAvailability, getToolDescriptor, executeRegisteredTool } = await import("@/tools/catalog");
 const { assistantConfigSchema } = await import("@/lib/assistants/schema");
 const deepseek = { providerId: "deepseek" as const, modelId: "deepseek-v4-pro" };
 const input = { query: "current release", maxResults: 2 };
@@ -44,6 +46,53 @@ test("search routes only through the selected chat model's provider", async () =
   assert.equal(searchConfigured(CHAT_MODEL_REF), false);
   assert.equal((await toolAvailability("webSearch", CHAT_MODEL_REF)).available, false);
   assert.equal(searchConfigured(deepseek), true);
+});
+
+test("search requires a callable library selection even when the provider has a key", async () => {
+  assert.equal((await toolAvailability("webSearch")).available, true);
+  assert.equal((await toolAvailability("webSearch", deepseek)).available, false);
+  assert.equal((await createChatToolSet({ modelRef: deepseek, toolIds: ["webSearch"] })).webSearch, undefined);
+  assert.equal((await toolAvailability("webSearch", CHAT_MODEL_REF)).available, true);
+});
+
+for (const denied of ["model", "key"] as const) {
+  test(`a rejected ${denied} withdraws search from both the catalog and tool offers until credentials change`, async t => {
+    const { runWebSearch } = await import("@/tools/definitions/web-search");
+    const { getModelPreferences } = await import("@/lib/models/preferences");
+    process.env.OPENROUTER_API_KEY = "offline-denied-" + denied;
+    const selected = CHAT_MODEL_REF;
+    const offer = () => createChatToolSet({ modelRef: selected, toolIds: ["webSearch"] });
+    const before = await offer();
+    assert.ok(before.webSearch);
+    const calls = t.mock.method(globalThis, "fetch", async () => Response.json({
+      error: { code: denied === "key" ? "invalid_api_key" : "model_not_found" },
+    }, { status: denied === "key" ? 401 : 404 }));
+    await assert.rejects(runWebSearch(input, undefined, selected));
+    const saved = (await getModelPreferences()).library.find(item => modelRefKey(item) === modelRefKey(selected));
+    assert.equal(saved?.accessDenied?.chat, denied);
+    assert.equal(resolveSearchRoute(saved), null);
+    const entry = (await listPublicToolCatalog("chat", selected)).find(tool => tool.id === "webSearch");
+    assert.equal(entry?.available, false);
+    assert.equal(entry?.configEntry, settingsHref(denied === "key" ? "services" : "models"));
+    assert.equal((await offer()).webSearch, undefined);
+    assert.deepEqual(await before.webSearch.execute!({ query: input.query }, {} as never),
+      { query: input.query, results: [], skipped: "notConfigured" });
+    assert.equal(calls.mock.callCount(), 1);
+    assert.equal(await db.modelRequest.count(), 1);
+    process.env.OPENROUTER_API_KEY = "offline-new-credential";
+    assert.ok((await offer()).webSearch);
+  });
+}
+
+test("a search transport cannot submit a query for a different provider or model route", async () => {
+  let submissions = 0;
+  const submit = async () => { submissions++; return Response.json({ results: [] }); };
+  await assert.rejects(executeProviderSearch("deepseek-search", input, CHAT_MODEL_REF, undefined, submit), { code: "CONFIGURATION_ERROR" });
+  await assert.rejects(executeProviderSearch("openrouter", input, deepseek, undefined, submit), { code: "CONFIGURATION_ERROR" });
+  await assert.rejects(executeProviderSearch("deepseek-search", input, deepseek, undefined, submit), { code: "CONFIGURATION_ERROR" });
+  await assert.rejects(executeProviderSearch("deepseek-native", input, SEARCH_MODEL_REF, undefined, submit), { code: "CONFIGURATION_ERROR" });
+  await assert.rejects(executeProviderSearch("unregistered" as never, input, CHAT_MODEL_REF, undefined, submit), { code: "CONFIGURATION_ERROR" });
+  assert.equal(submissions, 0);
 });
 
 test("search counts are positive model choices without the former ten-result schema or catalog quota", () => {
@@ -206,7 +255,7 @@ test("count planning cancellation reaches the model transport and cannot start a
 
 test("provider transports preserve model counts above ten and apply only their documented ceilings", async () => {
   for (const [requested, expected] of [[37, 37], [80, 50]]) {
-    const output = await executeProviderSearch("deepseek-search", { query: "Compare", maxResults: requested }, deepseek, undefined, fixture({ results: Array.from({ length: 60 }, (_, i) => ({ ...row, url: `https://example.com/${i}` })) }, (_url, body) => assert.equal(body.count, expected)));
+    const output = await executeProviderSearch("deepseek-search", { query: "Compare", maxResults: requested }, SEARCH_MODEL_REF, undefined, fixture({ results: Array.from({ length: 60 }, (_, i) => ({ ...row, url: `https://example.com/${i}` })) }, (_url, body) => assert.equal(body.count, expected)));
     assert.equal(output.output.results.length, expected);
   }
   for (const [requested, expected] of [[18, 18], [80, 25]]) await executeProviderSearch("openrouter", { query: "Compare", maxResults: requested }, CHAT_MODEL_REF, undefined, fixture({ choices: [{ message: { content: "" } }] }, (_url, body) => assert.equal(body.tools[0].parameters.max_results, expected)));
@@ -222,8 +271,8 @@ test("DeepSeek Flash uses the independent official Search API with bounded evide
   assert.equal(output.output.results[0].snippet, "Verified excerpt");
   assert.equal(output.output.results[0].score, 2.4);
   assert.equal(output.output.usage?.costUsd, null);
-  await assert.rejects(executeProviderSearch("deepseek-search", { query: "x".repeat(129) }, deepseek, undefined, fixture({ results: [] })), /128 characters/);
-  await executeProviderSearch("deepseek-search", { query: "🧪".repeat(128) }, deepseek, undefined, fixture({ results: [] }));
+  await assert.rejects(executeProviderSearch("deepseek-search", { query: "x".repeat(129) }, SEARCH_MODEL_REF, undefined, fixture({ results: [] })), /128 characters/);
+  await executeProviderSearch("deepseek-search", { query: "🧪".repeat(128) }, SEARCH_MODEL_REF, undefined, fixture({ results: [] }));
 });
 
 test("DeepSeek Pro uses native Responses web_search and preserves actual citations and token usage", async () => {
@@ -249,10 +298,85 @@ test("DeepSeek search counts successful queries, preserves cached tokens and sep
   assert.equal(result.usage.inputTokenDetails?.cacheReadTokens, 10);
   assert.equal(result.output.results[0].url, row.url);
   assert.equal(result.output.evidenceSummary, undefined);
-  for (const output of [[{ ...search, status: "failed" }, text], [search, search, text], [search, { ...text, status: "in_progress" }]]) {
+  const zero = await executeProviderSearch("deepseek-native", input, deepseek, undefined, fixture({
+    output: [search, text], usage: { ...usage, server_tool_use: { tool_search: 0 } },
+  }));
+  assert.equal(zero.output.skipped, "temporarilyUnavailable");
+  assert.deepEqual(zero.output.results, []);
+  for (const output of [[{ ...search, status: "failed" }, text], [search, search, text], [search, { ...text, status: "in_progress" }],
+    [{ ...search, error: { code: "service_unavailable" } }, text], [search, { ...text, role: "user" }]]) {
     await assert.rejects(executeProviderSearch("deepseek-native", input, deepseek, undefined, fixture({ output, usage })),
       { code: "UPSTREAM_FAILED", receipt: { usage: result.usage } });
   }
+});
+
+test("failed search responses keep usage and distinguish a rejected model from a rejected key", async () => {
+  process.env.ANTHROPIC_API_KEY = process.env.OPENAI_API_KEY = "offline";
+  const refs = [CHAT_MODEL_REF, SEARCH_MODEL_REF, deepseek, { providerId: "openai", modelId: "gpt-5.4" },
+    { providerId: "anthropic", modelId: "claude-sonnet-4-6" }] as const;
+  for (const ref of refs) {
+    const route = resolveSearchRoute(ref)!;
+    const usage = { input_tokens: 17, output_tokens: 9, cost: 0.025 };
+    for (const [status, code, rejected] of [[200, "invalid_api_key", "key"], [401, "", "key"],
+      [403, "model_access_denied", "model"], [404, "model_not_found", "model"], [429, "rate_limit", undefined]] as const) {
+      let submissions = 0;
+      await assert.rejects(executeProviderSearch(route, input, ref, undefined, async () => {
+        submissions++;
+        return Response.json({ usage, error: { code, message: "private diagnostic" } }, { status });
+      }), error => {
+        assert.ok(error instanceof SearchResponseError);
+        assert.equal(providerAccessFailure(error), route === "deepseek-search" && rejected === "model" ? undefined : rejected);
+        assert.deepEqual(error.receipt.usage, { inputTokens: 17, outputTokens: 9 });
+        assert.deepEqual(error.receipt.metadata, { [ref.providerId]: { cost: 0.025 } });
+        assert.doesNotMatch(error.message, /private diagnostic/);
+        return true;
+      });
+      assert.equal(submissions, 1);
+    }
+  }
+});
+
+test("only model-backed searches can deny the selected chat model", async t => {
+  const { runWebSearch } = await import("@/tools/definitions/web-search");
+  const { getModelPreferences } = await import("@/lib/models/preferences");
+  process.env.OPENROUTER_API_KEY = process.env.DEEPSEEK_API_KEY = "offline-search-refusals";
+  const prefs = await seedTestModelPreferences(db);
+  prefs.library = [...prefs.library, { ...prefs.library[0], ...SEARCH_MODEL_REF, modes: ["chat"] }];
+  await db.workspacePreference.update({ where: { id: "local" }, data: { settings: prefs } });
+  const calls = t.mock.method(globalThis, "fetch", async () => Response.json({
+    error: { code: "model_not_found" }, usage: { prompt_tokens: 7, cost: 0.01 },
+  }, { status: 404 }));
+  for (const ref of [CHAT_MODEL_REF, SEARCH_MODEL_REF]) {
+    await assert.rejects(runWebSearch(input, undefined, ref));
+    const model = (await getModelPreferences()).library.find(item => modelRefKey(item) === modelRefKey(ref));
+    assert.equal(model?.accessDenied?.chat, ref === CHAT_MODEL_REF ? "model" : undefined);
+  }
+  await assert.rejects(runWebSearch(input, undefined, CHAT_MODEL_REF));
+  assert.equal(calls.mock.callCount(), 2);
+  assert.equal(await db.modelRequest.count({ where: { status: "error", inputTokens: 7, costUsd: 0.01 } }), 2);
+});
+
+test("ambiguous and incomplete search responses cannot support citations or empty results", async () => {
+  const message = { content: "Claim", annotations: [{ type: "url_citation", url_citation: row }] };
+  const choices = [{ message, finish_reason: "stop" }];
+  for (const payload of [
+    { choices, status: "in_progress" }, { choices: [...choices, ...choices] },
+    { choices: [{ message, index: 1 }] }, { choices: [{ message, status: "in_progress" }] },
+    { choices: [{ message, finish_reason: null }] },
+    { choices: [{ message: { ...message, role: "user" } }] },
+    { choices: [{ message: { ...message, error: { code: "failed" } } }] },
+  ]) await assert.rejects(executeProviderSearch("openrouter", input, CHAT_MODEL_REF, undefined, fixture(payload)), { code: "UPSTREAM_FAILED" });
+  for (const payload of [{ results: [null, {}] }, { results: [row], status: "cancelled" }]) {
+    await assert.rejects(executeProviderSearch("deepseek-search", input, SEARCH_MODEL_REF, undefined, fixture(payload)), { code: "UPSTREAM_FAILED" });
+  }
+  const content = '{"error":{"code":"invalid_api_key"}}';
+  await assert.rejects(executeProviderSearch("openrouter", input, CHAT_MODEL_REF, undefined,
+    fixture({ choices: [{ message, error: { code: "model_access_denied" } }], usage: { cost: 0.003 } })),
+  error => error instanceof SearchResponseError && providerAccessFailure(error) === "model"
+    && error.receipt.metadata?.openrouter?.cost === 0.003);
+  const { output } = await executeProviderSearch("openrouter", input, CHAT_MODEL_REF, undefined,
+    fixture({ choices: [{ message: { ...message, content } }] }));
+  assert.equal(output.evidenceSummary, content);
 });
 
 test("OpenRouter citations cannot override an explicit zero search count or an unfinished choice", async t => {
@@ -334,7 +458,7 @@ test("no search call, empty results and malformed or failed output remain distin
   const noSearch = await executeProviderSearch("openrouter", input, CHAT_MODEL_REF, undefined, fixture({ choices: [{ message: { content: "I know this already" } }] }));
   assert.equal(noSearch.output.skipped, "temporarilyUnavailable");
   assert.equal(noSearch.output.evidenceSummary, undefined);
-  const empty = await executeProviderSearch("deepseek-search", input, deepseek, undefined, fixture({ results: [] }));
+  const empty = await executeProviderSearch("deepseek-search", input, SEARCH_MODEL_REF, undefined, fixture({ results: [] }));
   assert.equal(empty.output.skipped, undefined);
   assert.deepEqual(empty.output.results, []);
   for (const payload of [{}, { error: { message: "secret upstream diagnostic" } }, { status: "incomplete", output: [] }]) {
@@ -358,7 +482,7 @@ test("provider errors do not silently perform another paid search and cancellati
   await assert.rejects(executeProviderSearch("openrouter", input, CHAT_MODEL_REF, undefined, async () => { calls++; return new Response("private diagnostic", { status: 403 }); }), /HTTP 403/);
   assert.equal(calls, 1);
   const controller = new AbortController();
-  const pending = executeProviderSearch("deepseek-search", input, deepseek, controller.signal, async (_url, init) => {
+  const pending = executeProviderSearch("deepseek-search", input, SEARCH_MODEL_REF, controller.signal, async (_url, init) => {
     controller.abort();
     init!.signal!.throwIfAborted();
     throw new Error("unreachable");
@@ -392,6 +516,11 @@ test("provider permission, balance, quota and ambiguous failures are reported af
     const before = calls;
     await assert.rejects(runWebSearch(input, undefined, CHAT_MODEL_REF), new RegExp(`HTTP ${status}`));
     assert.equal(calls - before, 1);
+    if (status === 401) {
+      await assert.rejects(runWebSearch(input, undefined, CHAT_MODEL_REF), { code: "CONFIGURATION_ERROR" });
+      assert.equal(calls - before, 1);
+      process.env.OPENROUTER_API_KEY = "offline-replacement";
+    }
   }
 });
 
