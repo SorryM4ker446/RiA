@@ -7,6 +7,8 @@ import { settleAnsweredApprovals } from "@/lib/scheduler/approvals";
 import { deliverSubagentReports, settleHeldSubagentReports } from "@/lib/agents/subagents";
 import { t } from "@/lib/locale";
 import {
+  answerModelMetadata,
+  chatModelLabel,
   dynamicToolFailure,
   encodePersistedAssistantToolMessage,
   encodePersistedUserMessage,
@@ -16,7 +18,7 @@ import {
   type PersistedAssistantToolItem
 } from "@/lib/ai/ui-message";
 import { approvalIsScheduled, claimToolApproval, createChat, getChat, getRegenerationSnapshot, isMatchingSavedSubmission, saveChatMessage, saveRegeneratedResponse } from "@/lib/chat/store";
-import { ApiError, normalizeApiError } from "@/lib/server/api-error";
+import { ApiError, databaseErrorCode, normalizeApiError } from "@/lib/server/api-error";
 import { type UIMessage } from "ai";
 import type { ChatRequest, ChatSubmission } from "@/lib/chat/request";
 import { contextReportSchema } from "./context-report";
@@ -190,7 +192,7 @@ export async function persistChatResponse(params: { steering?: SteeringRecord[];
     // The run itself records an interruption. A start/step marker alone would
     // otherwise turn into an invented tool reply when the conversation reloads.
     if ((isAborted || generationFailed) && !assistantText && !reasoning && !toolItems.length && !params.steering?.length) return;
-    const steps = stepsOfMessage(responseMessage.parts);
+    const steps = stepsOfMessage(responseMessage.parts, isAborted || generationFailed || params.completion?.delivery === "incomplete");
     // Supplied directly because a stream that ends in an error emits no finish
     // metadata, and those are the turns whose context accounting matters most.
     const contextReport = contextReportSchema.safeParse(params.contextReport ?? (responseMessage.metadata as { contextBudget?: unknown } | undefined)?.contextBudget);
@@ -211,8 +213,8 @@ export async function persistChatResponse(params: { steering?: SteeringRecord[];
           ...(params.usageId ? { usageId: params.usageId } : {}),
           ...(params.runId ? { runId: params.runId } : {}),
           ...(params.runId ? { runIds: [...new Set([...(conversation.previousRunIds ?? []), params.runId])] } : {}),
-          modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}`,
-          ...(!isAborted && !generationFailed && params.answeredBy ? { answeredBy: params.answeredBy } : {}),
+          ...(!isAborted && !generationFailed && params.answeredBy
+            ? answerModelMetadata(params.answeredBy) : { modelLabel: chatModelLabel(modelRef) }),
           ...(unavailableTools.length ? { unavailableTools } : {}),
           ...storedToolPositions(responseMessage.parts, toolItems, params.steering,
             params.completion?.delivery === "waiting_approval" ? params.progressBoundary : undefined),
@@ -258,8 +260,7 @@ export async function persistChatResponse(params: { steering?: SteeringRecord[];
       });
     }
   } catch (persistError) {
-    const code = persistError instanceof Error && "code" in persistError && typeof persistError.code === "string" && /^P\d{4}$/.test(persistError.code)
-      ? persistError.code : normalizeApiError(persistError).code;
+    const code = databaseErrorCode(persistError) ?? normalizeApiError(persistError).code;
     console.error("chat.persist.failed", { code });
     throw normalizeApiError(persistError, t("lib.chat.saveFailed"));
   }

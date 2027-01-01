@@ -6,6 +6,7 @@ import { replayRequestChoices } from "./invocation";
 import { historicalToolText } from "./tool-history";
 import { decodePersistedAssistantToolMessage, getLatestUserMessage } from "@/lib/ai/ui-message";
 import { withoutReasoningReplay } from "@/lib/models/reasoning-replay";
+import { replayForCurrentCredentials } from "@/lib/models/replay-credentials";
 import { terminalInputSchema } from "@/lib/terminal/schema";
 import { checkTerminalCommandInputSchema, stopTerminalCommandInputSchema } from "@/lib/terminal/tool-inputs";
 import { terminalModelOutput } from "@/lib/terminal/model-output";
@@ -26,7 +27,7 @@ import { getModelPreferences } from "@/lib/models/preferences";
 import { modelRefKey } from "@/lib/models/preferences-schema";
 import { COMPACTED_TAIL, contextBudget } from "@/lib/models/context-budget";
 import { db } from "@/db";
-import { conversationCalibration } from "@/lib/models/context-calibration";
+import { conversationCalibration } from "./context-calibration";
 import { readSummaryState, workspaceFileObservation, writtenBatchFiles } from "./compaction-state";
 import { REQUEST_CONTEXT_HEADER } from "./context-report";
 import { readMemoryDocument, withoutWithheldMemory } from "@/lib/memory/document";
@@ -412,7 +413,7 @@ export async function prepareModelContext(input: ChatRequest, signal?: AbortSign
       }
       return historyPart(part, true);
     }) as UIMessage["parts"] }) : effectiveMessages;
-  const context = buildChatContext(replay, {
+  const context = buildChatContext(replayForCurrentCredentials(replay), {
     ...await conversationWindow(model, input.modelRef, messages),
     maxMessages: effectiveMessages.length,
     projectInstructions,

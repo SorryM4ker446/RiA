@@ -25,6 +25,9 @@ const { mapStoredMessagesToUI } = await import("@/features/chat/page-utils");
 const { contextBudget, estimateContextTokens, MIN_CALIBRATION } = await import("@/lib/models/context-budget");
 const { CALIBRATION_SAMPLES, contextCalibration, recordContextCalibration } = await import("@/lib/models/context-calibration");
 const { getModelPreferences, saveModelPreferences } = await import("@/lib/models/preferences");
+const { credentialRevision } = await import("@/lib/models/catalog-snapshot");
+const { reasoningOrigin } = await import("@/lib/models/reasoning-replay");
+const { replayTag } = await import("@/lib/models/replay-credentials");
 const roots: string[] = [];
 // Folder tools act only in the conversation's chosen workspace.
 // These conversations run their folder's commands without asking.
@@ -186,9 +189,12 @@ test("over-budget approval preflight leaves the stored decision pending and exec
   await db.message.create({ data: { chatId: chat.id, role: "user", clientMessageId: "approval-user", content: "Create one task" } });
   const reasoning = "0".repeat(60_000);
   // Compatible native reasoning is still mandatory input on approval continuation.
+  const id = crypto.randomUUID();
+  const origin = reasoningOrigin(CHAT_MODEL_REF, CHAT_MODEL_REF.modelId, id, replayTag(credentialRevision(CHAT_MODEL_REF.providerId), id));
+  assert.ok(origin?.connectionTag);
   const original = encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "", reasoning, tools: [tool], steps: [{
     calls: [tool.toolCallId], reasoning, reasoningParts: [{ text: reasoning, replay: {
-      origin: { ...CHAT_MODEL_REF, protocol: "openrouter-chat-completions-v1", responseId: "01234567-89ab-4def-8123-456789abcdef" },
+      origin,
       details: [{ type: "reasoning.text", text: reasoning, format: "anthropic-claude-v1", signature: "fixture" }],
     } }],
   }] });
@@ -203,6 +209,7 @@ test("over-budget approval preflight leaves the stored decision pending and exec
   await capacity(200_000);
   const retried = await route.POST(request({ chatId: chat.id, messages }));
   assert.equal(retried.status, 200); await wireText(retried);
+  await compactionsSettled();
   assert.equal(await db.scheduledJob.count({ where: { title: "Do not duplicate" } }), 1);
 });
 

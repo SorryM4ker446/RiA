@@ -4,6 +4,7 @@ import { z } from "zod";
 import { requireLocalWorkspace } from "@/lib/local/workspace";
 import { ApiError, createApiErrorResponse, normalizeApiError } from "@/lib/server/api-error";
 import { getChat, listChatMessagePage, saveChatMessage } from "@/lib/chat/store";
+import { messageForDisplay, submittedMessageContent } from "@/lib/conversations/message-view";
 import { readJsonBody } from "@/lib/server/request-body";
 import { readPageOptions } from "@/lib/server/pagination";
 import { waitForTurnSettlement } from "@/lib/chat/live-turns";
@@ -35,7 +36,7 @@ async function GETHandler(req: NextRequest, context: Params) {
       throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.notFound") });
     }
 
-    return Response.json(page, { headers: { "Cache-Control": "no-store" } });
+    return Response.json({ ...page, data: page.data.map(messageForDisplay) }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.error("/api/conversations/[id]/messages GET error", normalizeApiError(error).code);
     return createApiErrorResponse(error, "Failed to fetch messages");
@@ -55,12 +56,12 @@ async function POSTHandler(req: NextRequest, context: Params) {
     const message = await saveChatMessage({
       chatId: chat.id,
       role: parsed.data.role,
-      content: parsed.data.content,
+      content: submittedMessageContent(parsed.data.role, parsed.data.content),
       clientMessageId: parsed.data.clientMessageId,
       status: parsed.data.status ?? "success",
     });
 
-    return Response.json({ data: message }, { status: 201 });
+    return Response.json({ data: messageForDisplay(message) }, { status: 201 });
   } catch (error) {
     console.error("/api/conversations/[id]/messages POST error", normalizeApiError(error).code);
     return createApiErrorResponse(error, "Failed to create message");

@@ -4,8 +4,8 @@ import { appliedInstructions, type SteeringRecord } from "./steering";
 import { currentTurn } from "@/lib/agent/turn-context";
 import { withModelCallSource, type CallSource } from "@/lib/models/call-context";
 import { getChatModel } from "@/lib/ai/client";
-import { getModelProvider } from "@/lib/models/providers";
-import { getLatestUserMessage, getTextFromUIMessage, interruptedApprovalError, partsInCallOrder } from "@/lib/ai/ui-message";
+import { providerNameOf } from "@/lib/models/provider-errors";
+import { answerModelMetadata, chatModelLabel, getLatestUserMessage, getTextFromUIMessage, interruptedApprovalError, partsInCallOrder } from "@/lib/ai/ui-message";
 import { readMessageNotice } from "@/lib/chat/invocation-schema";
 import { selectedConversionSchema } from "./invocation";
 import { t } from "@/lib/locale";
@@ -43,7 +43,8 @@ import { EMPTY_SUMMARY_STATE, foldIntoState, recordedFacts, toolCallsIn } from "
 import { restoredContext } from "./compaction-restore";
 import { conversationWorkspace, requireConversationWorkspace } from "@/lib/local-files/workspace";
 import { instructionReadLimit, type ProjectInstructions } from "@/lib/local-files/project-instructions";
-import { conversationCalibration, recordContextCalibration } from "@/lib/models/context-calibration";
+import { recordContextCalibration } from "@/lib/models/context-calibration";
+import { conversationCalibration } from "./context-calibration";
 import { compactAfterTurn } from "./compaction";
 import { hasUnseenGeneratedImage } from "@/tools/definitions/generate-image";
 import { UNSEEN_IMAGE_REPLY_INSTRUCTION } from "@/lib/prompts";
@@ -52,14 +53,9 @@ import type { ReportEvidence } from "@/lib/agents/report-status";
 import { approvalProgress, approvalReportIds, createAnswerHarness, checkedReports } from "./answer-harness";
 import { createTurnFailureReader } from "./tool-failure";
 import { projectReasoning } from "@/lib/models/reasoning-replay";
+import { reasoningDisplay } from "@/lib/models/reasoning-display";
 import { classifyAnswer } from "./finish-reason";
 import type { TurnResult, TurnExecution } from "./turn-result";
-/** OpenRouter passes along reasoning it cannot show as encrypted details. */
-function hasEncryptedReasoning(metadata: unknown) {
-  const details = (metadata as { openrouter?: { reasoning_details?: unknown } } | undefined)?.openrouter?.reasoning_details;
-  return Array.isArray(details) && details.some(detail => (detail as { type?: unknown })?.type === "reasoning.encrypted");
-}
-
 /** Whether the answer ends asking the user to decide something first (an approval or a question). */
 const awaitsDecision = (message: UIMessage) => message.parts.some(part => part.type.startsWith("tool-") && "state" in part && part.state === "approval-requested");
 
@@ -106,6 +102,7 @@ type ChatAnswer = { reportEvidence?: ReportEvidence; unattended: boolean; usageI
   foldHistory?: { messages: UIMessage[]; complete: () => boolean; revision: number; selection: ContextReport["history"] };
   /** Whose calls these are: a turn the user is waiting on, or a task that started on its own and is held to the background limits. */
   callSource?: CallSource };
+type SavedReply = { order?: string[]; answeredBy?: ChatRequest["modelRef"] };
 const LOOKUP_HINT = "Original messages, pictures and tool results stay saved. For an exact quotation or diagnostic line, verify it against the original saved record using readConversationHistory. Copy the source text and punctuation verbatim, keeping exit codes and other metadata outside the quotation unless they were in the line itself. When asked for the current state of an earlier approval, check the saved tool record for its decision. Also consult the original when an earlier constraint is unclear. Use a recorded messageId or toolCallId when available, or search a short literal phrase, identifier or command. For saved media, use imageIds. Inspect local files with the applicable file tool.";
 const streamError = (error: unknown) => JSON.stringify(apiErrorPayload(normalizeApiError(error, t("lib.chat.generateFailed"))));
 
@@ -116,8 +113,8 @@ const streamError = (error: unknown) => JSON.stringify(apiErrorPayload(normalize
  */
 export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages"> & ({ modelMessages: ModelMessage[]; settleContext?: undefined } | { modelMessages?: undefined; settleContext: () => Promise<Pick<ChatAnswer, "modelMessages" | "partialHistory" | "historyGap">> })): Promise<TurnExecution> {
   let settled: TurnResult | undefined;
-  let reordered: string[] | undefined;
-  const onSettled = (result: TurnResult, order?: string[]) => { settled = result; reordered = order; };
+  let saved: SavedReply | undefined;
+  const onSettled = (result: TurnResult, reply?: SavedReply) => { settled = result; saved = reply; };
   // A fold may be what opens the response, or happen between tool steps
   // or on a provider retry. All use the same transient channel for this turn.
   let announce: (() => void) | undefined;
@@ -216,7 +213,7 @@ export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages
           writer.write(item.value);
         }
       }
-      if (reordered) writer.write({ type: "message-metadata", messageMetadata: { toolCallOrder: reordered } });
+      if (saved?.order) writer.write({ type: "message-metadata", messageMetadata: { toolCallOrder: saved.order } });
       publishApprovals(!failure && settled?.outcome === "waiting_approval");
       // Like finish, the SDK's error ends the client reader immediately.
       // Only publish it after persistence has settled the partial answer.
@@ -224,7 +221,8 @@ export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages
       else if (settled?.completion?.reason === "empty-report") {
         writer.write({ type: "error", errorText: streamError(new ApiError({ code: "UPSTREAM_FAILED", message: t("chat.delivery.empty") })) });
       } else if (finish && settled) {
-        const metadata = { ...finish.messageMetadata as object, completion: settled.completion };
+        const metadata = { ...finish.messageMetadata as object, completion: settled.completion,
+          ...(saved?.answeredBy ? answerModelMetadata(saved.answeredBy) : {}) };
         // Some adapters signal failure only in finishReason. The SDK treats
         // a finish chunk as a normal close, even when no answer survived.
         if (settled.completion?.reason === "provider-error") {
@@ -279,7 +277,7 @@ function endsWhenStopped(signal: AbortSignal) {
   };
 }
 
-async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnResult, order?: string[]) => void; organize: (work: () => Promise<string>) => Promise<string> }) {
+async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnResult, reply?: SavedReply) => void; organize: (work: () => Promise<string>) => Promise<string> }) {
   const callOrder: string[] = [];
   const { input, conversation, toolsEnabled, signal } = params;
   const turn = currentTurn();
@@ -394,7 +392,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
   // Explicit-history clients opt into conversation-specific usage samples by
   // including them. Additional rows restored for review must not change that scale.
   const calibration = await conversationCalibration(modelRef, body.storedHistory ? messages : input.messages);
-  const contextReport = () => ({ ...stepContext.report, modelLabel: `${target.ref.providerId}/${target.ref.modelId}`, history: params.foldHistory?.selection,
+  const contextReport = () => ({ ...stepContext.report, modelLabel: chatModelLabel(target.ref), history: params.foldHistory?.selection,
     ...(projectInstructions?.status === "unreadable" ? { projectInstructionsStatus: projectInstructions.status } : {}),
     ...(params.compactionAllowance?.exhausted ? { compactionAllowanceExhausted: true } : {}) });
   // The conversation's one summary. A fold during this turn updates it, so the next
@@ -697,7 +695,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       // whitespace between steps. Only the start of the turn is trimmed.
       for (const part of reasoning) reasoningOffset += (reasoningOffset ? part.text : part.text.trimStart()).length;
       stepContext.observeUsage(usage.inputTokens);
-      thinkingClock.stepFinished({ reasoning, hiddenReasoning: (usage.outputTokenDetails?.reasoningTokens ?? 0) > 0 || hasEncryptedReasoning(providerMetadata) });
+      thinkingClock.stepFinished({ reasoning, hiddenReasoning: (usage.outputTokenDetails?.reasoningTokens ?? 0) > 0 || reasoningDisplay(providerMetadata).hidden });
       if (first && !fittedInstructions && stepNumber === 0 && params.chosenTool && !toolCalls.some(call => call.toolName === params.chosenTool)) skippedTool = params.chosenTool;
     },
     abortSignal: signal,
@@ -736,7 +734,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
   // keeps the time of the message it continues, as its stored row does.
   const answeredAt = () => input.isApprovalResume ? {} : { createdAt: new Date().toISOString() };
   const usageLink = !runId && params.usageId ? { usageId: params.usageId } : {};
-  const readFailure = createTurnFailureReader(() => { try { return getModelProvider(target.ref.providerId).displayName; } catch { return undefined; } });
+  const readFailure = createTurnFailureReader(() => providerNameOf(target.ref.providerId));
   // One UI message, one persistence boundary. A text-only finish has no
   // automatic SDK tool loop. If an update arrived during that answer,
   // continue with its response in context, without replaying a submission.
@@ -762,9 +760,9 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
         const stream = result.toUIMessageStream({
           sendStart: runtime.completedSteps === 0,
           onError: error => streamError(readFailure(error)),
-          messageMetadata: ({ part }) => part.type === "start" ? { ...answeredAt(), ...usageLink, ...(input.regenerationSnapshot && resumedRecords.length ? { steering: resumedRecords } : {}), runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}` }
+          messageMetadata: ({ part }) => part.type === "start" ? { ...answeredAt(), ...usageLink, ...(input.regenerationSnapshot && resumedRecords.length ? { steering: resumedRecords } : {}), runId: params.runId ?? undefined, runIds, modelLabel: chatModelLabel(input.modelRef) }
             : part.type === "reasoning-end" ? { reasoningElapsedMs: thinkingClock.elapsedMs() }
-            : part.type === "finish" ? { ...answeredAt(), ...usageLink, runId: params.runId ?? undefined, runIds, modelLabel: `${input.modelRef.providerId}/${input.modelRef.modelId}`, contextBudget: contextReport(), ...(skippedTool ? { skippedTool } : {}), ...(thinkingClock.report() ? { thinking: thinkingClock.report() } : {}) } : undefined,
+            : part.type === "finish" ? { ...answeredAt(), ...usageLink, runId: params.runId ?? undefined, runIds, modelLabel: chatModelLabel(input.modelRef), contextBudget: contextReport(), ...(skippedTool ? { skippedTool } : {}), ...(thinkingClock.report() ? { thinking: thinkingClock.report() } : {}) } : undefined,
         });
         let finish: Extract<UIMessageChunk, { type: "finish" }> | undefined;
         for await (const chunk of stream) {
@@ -810,11 +808,20 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       if (result.completion && offeredTools.size) result.completion.offeredTools = [...offeredTools];
       if (result.outcome === "waiting_approval") modelTools?.recordActionModels(toolItems);
       const success = result.outcome === "succeeded";
+      const answeredBy = success ? target.ref : undefined;
       const failed = result.outcome === "failed";
+      // Cancellation can end a visible reasoning stream without an SDK
+      // step-finish event. Only the in-flight step still needs accounting.
+      if (aborted || failed) {
+        let start = responseMessage.parts.length;
+        while (start && responseMessage.parts[start - 1].type !== "step-start") start--;
+        thinkingClock.stepFinished({ interrupted: true, hiddenReasoning: false,
+          reasoning: responseMessage.parts.slice(start).filter(part => part.type === "reasoning") });
+      }
       try {
         await persistChatResponse({
           input, conversation, responseMessage, steering: records(), isAborted: aborted, generationFailed: failed, skippedTool, thinking: thinkingClock.report(),
-          answeredBy: success ? target.ref : undefined, completion: result.completion,
+          answeredBy, completion: result.completion,
           unavailableTools: params.unavailableTools, scheduled, runId: params.runId, ...usageLink,
           toolItems,
           contextReport: contextReport(), heldReports: success ? heldReports : [],
@@ -826,7 +833,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
         await closeRun("failed", "persistence-error").catch(() => console.error("chat.run.close_failed"));
         throw error;
       }
-      params.onSettled(result, reordered ? callOrder : undefined);
+      params.onSettled(result, { order: reordered ? callOrder : undefined, answeredBy });
       await recordContextCalibration(target.ref, stepContext.observedRatio()).catch(() => console.error("chat.calibration.record.failed"));
       await foldWrites;
       if (success && (body.mode ?? "chat") === "chat") {

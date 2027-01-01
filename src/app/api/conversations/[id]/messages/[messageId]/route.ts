@@ -8,6 +8,7 @@ import { ApiError, createApiErrorResponse, normalizeApiError } from "@/lib/serve
 import { readJsonBody } from "@/lib/server/request-body";
 import { identifierSchema } from "@/lib/server/identifier";
 import { decodePersistedUserMessage } from "@/lib/ai/ui-message";
+import { messageForDisplay, submittedMessageContent } from "@/lib/conversations/message-view";
 import { migrateMessageMedia, prepareMessageMedia, replaceMessageMedia } from "@/lib/media/messages";
 import { directMediaFailure } from "@/lib/media/message-codec";
 
@@ -53,7 +54,7 @@ async function GETHandler(req: NextRequest, context: Params) {
       throw new ApiError({ code: "NOT_FOUND", message: t("server.message.notFound") });
     }
 
-    return Response.json({ data: await migrateMessageMedia(message) });
+    return Response.json({ data: messageForDisplay(await migrateMessageMedia(message)) });
   } catch (error) {
     console.error("/api/conversations/[id]/messages/[messageId] GET error", normalizeApiError(error).code);
     return createApiErrorResponse(error, "Failed to fetch message");
@@ -74,7 +75,7 @@ async function PATCHHandler(req: NextRequest, context: Params) {
       throw new ApiError({ code: "NOT_FOUND", message: t("server.message.notFound") });
     }
 
-    const prepared = parsed.data.content ? await prepareMessageMedia(parsed.data.content) : null;
+    const prepared = parsed.data.content ? await prepareMessageMedia(submittedMessageContent(existing.role, parsed.data.content)) : null;
     const result = await db.$transaction(async (tx) => {
       await invalidateChatSummary(tx, conversationId);
       // The composer edits the last question in place. A later turn means
@@ -113,7 +114,7 @@ async function PATCHHandler(req: NextRequest, context: Params) {
       const chat = await tx.chat.findUniqueOrThrow({ where: { id: conversationId }, select: { historyRevision: true } });
       return { data: message, historyRevision: chat.historyRevision };
     });
-    return Response.json(result);
+    return Response.json({ ...result, data: messageForDisplay(result.data) });
   } catch (error) {
     console.error("/api/conversations/[id]/messages/[messageId] PATCH error", normalizeApiError(error).code);
     return createApiErrorResponse(error, "Failed to update message");

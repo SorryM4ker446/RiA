@@ -1,5 +1,6 @@
 import { db } from "@/db";
 import { resolveRunMessage } from "@/lib/agent/run-messages";
+import { messageForDisplay } from "@/lib/conversations/message-view";
 import { NextRequest } from "next/server";
 import { z } from "zod";
 import { requireLocalWorkspace } from "@/lib/local/workspace";
@@ -27,7 +28,8 @@ async function GETHandler(req: NextRequest, context: Params) {
       if (!runIdSchema.safeParse(runId).success) throw new ApiError({ code: "VALIDATION_ERROR", message: t("server.run.invalidId") });
       const run = await db.agentRun.findFirst({ where: { id: runId, chatId: id }, select: { id: true, startedAt: true } });
       if (!run) throw new ApiError({ code: "NOT_FOUND", message: t("server.run.recordNotFound") });
-      return Response.json({ data: await resolveRunMessage(id, run) }, { headers: { "Cache-Control": "private, no-store" } });
+      const message = await resolveRunMessage(id, run);
+      return Response.json({ data: message && messageForDisplay(message) }, { headers: { "Cache-Control": "private, no-store" } });
     }
     const limit = Math.min(50, Math.max(1, Number(req.nextUrl.searchParams.get("limit") ?? 20) || 20));
     return Response.json({ data: await listRuns(id, limit) }, { headers: { "Cache-Control": "private, no-store" } });

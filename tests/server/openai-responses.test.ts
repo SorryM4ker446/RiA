@@ -11,14 +11,17 @@ const cleanup = createTestDatabase();
 delete process.env.RIA_TEST_PROVIDER;
 process.env.OPENAI_API_KEY = "offline-responses";
 const { db } = await import("@/db");
+const { MODEL_ACCESS_ID } = await import("@/lib/models/access");
 const { getCatalog } = await import("@/lib/models/catalog");
 const { addModel, getModelPreferences, saveModelPreferences } = await import("@/lib/models/preferences");
 const { getChatModel } = await import("@/lib/ai/client");
+const { credentialRevision } = await import("@/lib/models/catalog-snapshot");
+const { replayTag } = await import("@/lib/models/replay-credentials");
 const { projectReasoning, reasoningOrigin } = await import("@/lib/models/reasoning-replay");
 after(async () => { await db.$disconnect(); cleanup(); });
 
 const ref = { providerId: "openai", modelId: "gpt-5.4" } as const;
-const reasoning = { type: "reasoning", id: "rs_1", encrypted_content: "opaque-reasoning", summary: [] };
+const reasoning = { type: "reasoning", id: "rs_1", encrypted_content: "opaque-reasoning", summary: [] as { type: string; text: string }[] };
 const call = { type: "function_call", id: "fc_1", call_id: "call_1", name: "inspect", arguments: '{"page":3}', status: "completed" };
 const preamble = { type: "message", id: "msg_1", role: "assistant", status: "completed", phase: "commentary",
   content: [{ type: "output_text", text: "I'll inspect the image.", annotations: [] }] };
@@ -46,7 +49,7 @@ function textEvents(item: typeof preamble, output_index: number) {
   ];
 }
 
-function eventStream(step: number, ending: Ending = "completed") {
+function eventStream(step: number, ending: Ending = "completed", summary = reasoning.summary) {
   const result = response(step, "gpt-5.4-2026-03-05");
   const events: { type: string; [key: string]: unknown }[] = [
     { type: "response.created", response: { ...result, output: [], status: "in_progress", usage: null } },
@@ -55,10 +58,19 @@ function eventStream(step: number, ending: Ending = "completed") {
     const args = ending === "broken-json" ? '{"page":' : call.arguments;
     const item = { ...call, id: ending === "conflicting-item-id" ? "fc_other" : call.id,
       arguments: ending === "conflicting-arguments" ? '{"page":8}' : args };
-    result.output = [reasoning, preamble, item];
+    const thought = { ...reasoning, summary };
+    result.output = [thought, preamble, item];
     events.push(
       { type: "response.output_item.added", output_index: 0, item: { ...reasoning, encrypted_content: null } },
-      { type: "response.output_item.done", output_index: 0, item: reasoning },
+      ...summary.flatMap((part, summary_index) => {
+        const slot = { item_id: thought.id, output_index: 0, summary_index };
+        return [
+          { type: "response.reasoning_summary_part.added", ...slot },
+          { type: "response.reasoning_summary_text.delta", ...slot, delta: part.text },
+          { type: "response.reasoning_summary_part.done", ...slot, part },
+        ];
+      }),
+      { type: "response.output_item.done", output_index: 0, item: thought },
       ...textEvents(preamble, 1),
       { type: "response.output_item.added", output_index: 2, item: { ...call, arguments: "", status: "in_progress" } },
       { type: "response.function_call_arguments.delta", output_index: 2, item_id: call.id, delta: '{"page":' },
@@ -85,6 +97,8 @@ function eventStream(step: number, ending: Ending = "completed") {
 }
 
 async function configure(t: TestContext, reply: (step: number) => Response) {
+  // Independent fake responses reuse one model and credential.
+  await db.workspacePreference.deleteMany({ where: { id: MODEL_ACCESS_ID } });
   await db.modelRequest.deleteMany();
   const requests: string[] = [];
   t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -168,6 +182,39 @@ for (const mode of ["generate", "stream"] as const) {
   });
 }
 
+test("Responses groups all streamed summaries with the cipher received on the last part", async t => {
+  const summary = ["First", "Second", "Third"].map(text => ({ type: "summary_text", text }));
+  const requests = await configure(t, step => eventStream(step, "completed", summary));
+  const result = streamText({
+    model: getChatModel(ref), prompt: "Read", maxRetries: 0, stopWhen: stepCountIs(2),
+    tools: { inspect: tool({ inputSchema: z.object({ page: z.number() }), execute: async () => "clear" }) },
+    prepareStep: ({ messages }) => ({ messages: projectReasoning(messages, ref) }),
+  });
+  assert.equal(await result.text, "All clear.");
+  assert.deepEqual((await result.steps)[0].reasoning.map(part => part.text), summary.map(part => part.text));
+  assert.deepEqual(JSON.parse(requests[1]).input[1], { ...reasoning, summary });
+});
+
+test("Responses omits a previous key's ciphertext and private phases but retains ordinary history", async t => {
+  const prior = process.env.OPENAI_API_KEY!;
+  t.after(() => { process.env.OPENAI_API_KEY = prior; });
+  const requests = await configure(t, step => Response.json(response(step, ref.modelId)));
+  const tools = { inspect: tool({
+    inputSchema: z.object({ page: z.number() }), execute: async () => "earlier result",
+  }) };
+  const first = await generateText({ model: getChatModel(ref), prompt: "Inspect.", tools, maxRetries: 0 });
+  assert.match(JSON.stringify(first.response.messages), /opaque-reasoning/);
+  process.env.OPENAI_API_KEY = "replacement-responses";
+  const second = await generateText({ model: getChatModel(ref), tools, maxRetries: 0, messages: [
+    ...first.response.messages, { role: "user", content: "Continue." },
+  ] });
+  assert.equal(second.text, "All clear.");
+  assert.equal(requests.length, 2);
+  assert.doesNotMatch(requests[1], /opaque-reasoning|rs_1|commentary|riaReasoning|connectionTag/);
+  assert.match(requests[1], /earlier result/);
+  assert.match(requests[1], /inspect the image/);
+});
+
 for (const ending of brokenEndings) {
   test(`OpenAI ${ending} cannot release or retry a streamed tool call`, async t => {
     const requests = await configure(t, step => eventStream(step, ending));
@@ -189,6 +236,40 @@ for (const ending of brokenEndings) {
       [ending === "incomplete" ? "length" : "error"]);
   });
 }
+
+for (const [status, itemStatus, reason, expected] of [
+  ["incomplete", "incomplete", null, "error"],
+  ["in_progress", "completed", null, "error"],
+  ["queued", "completed", null, "error"],
+  ["cancelled", "completed", null, "error"],
+  ["failed", "completed", "max_output_tokens", "error"],
+  ["completed", "incomplete", null, "error"],
+  ["incomplete", "incomplete", "max_output_tokens", "length"],
+  ["incomplete", "incomplete", "content_filter", "content-filter"],
+  [undefined, undefined, null, "stop"],
+] as const) {
+  test(`Responses non-streaming status ${status} with message ${itemStatus} and reason ${reason}`, async t => {
+    const requests = await configure(t, () => Response.json({
+      ...response(2, ref.modelId), status, output: [{ ...answer, status: itemStatus }],
+      incomplete_details: reason ? { reason } : null,
+    }));
+    const result = await getChatModel(ref).doGenerate({ prompt: [] });
+    assert.equal(result.finishReason.unified, expected);
+    assert.equal(requests.length, 1);
+    assert.deepEqual(await db.modelRequest.findMany({ select: { status: true, inputTokens: true, outputTokens: true } }),
+      [{ status: expected === "error" ? "error" : "success", inputTokens: 40, outputTokens: 8 }]);
+  });
+}
+
+test("Responses does not release a generated tool alongside an unfinished reasoning item", async t => {
+  const requests = await configure(t, () => Response.json({
+    ...response(1, ref.modelId), output: [{ ...reasoning, status: "in_progress" }, preamble, call],
+  }));
+  const result = await getChatModel(ref).doGenerate({ prompt: [] });
+  assert.equal(result.finishReason.unified, "error");
+  assert.equal(result.content.some(part => part.type === "tool-call"), false);
+  assert.equal(requests.length, 1);
+});
 
 for (const phase of ["early", "late", "mismatched stream", "generate", "no error details"] as const) {
   test("Responses records only the failed chat attempt's own usage: " + phase, async t => {
@@ -269,6 +350,146 @@ test("a Responses key refusal after a text start is still an authorization error
   assert.equal(requests.length, 1);
   assert.deepEqual(await db.modelRequest.findMany({ select: { status: true, inputTokens: true, outputTokens: true } }),
     [{ status: "error", inputTokens: 8, outputTokens: 0 }]);
+});
+
+test("a reply without tools keeps commentary and answer phases on the next request", async t => {
+  const { stepsOfMessage, encodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+  const { mapStoredMessagesToUI } = await import("@/features/chat/page-utils");
+  const { prepareModelContext } = await import("@/lib/chat/model-context");
+  const { parseChatRequest } = await import("@/lib/chat/request");
+  const requests = await configure(t, () => Response.json(response(2, ref.modelId)));
+  const origin = reasoningOrigin(ref, ref.modelId, randomUUID())!;
+  const parts = [preamble, answer].map(item => ({ type: "text" as const, text: item.content[0].text,
+    providerMetadata: { riaReasoning: origin, openai: { phase: item.phase } } }));
+  const steps = stepsOfMessage(parts);
+  assert.ok(steps);
+  const chat = await db.chat.create({ data: { title: "Phase without tools" } });
+  const row = await db.message.create({ data: { chatId: chat.id, role: "assistant",
+    content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: steps[0].text!, steps, tools: [] }),
+  } });
+  const [display] = mapStoredMessagesToUI([row]).uiMessages;
+  assert.doesNotMatch(JSON.stringify(display), /textPhases|riaReasoning|openai-responses|commentary|final_answer/);
+  const { modelMessages } = await prepareModelContext(await parseChatRequest({ chatId: chat.id, model: ref, messages: [
+    { id: "q", role: "user", parts: [{ type: "text", text: "Check." }] }, display,
+    { id: "next", role: "user", parts: [{ type: "text", text: "Continue." }] },
+  ] }));
+  await generateText({ model: getChatModel(ref), messages: modelMessages, maxRetries: 0 });
+  const input: { role?: string; content?: { text: string }[]; phase?: string }[] = JSON.parse(requests[0]).input;
+  assert.deepEqual(input.filter(item => item.role === "assistant").map(item => [item.content?.[0].text, item.phase]),
+    [preamble, answer].map(item => [item.content[0].text, item.phase]));
+});
+
+test("replay keeps the order of interleaved reasoning, text and calls within one step", async () => {
+  const { stepsOfMessage } = await import("@/lib/ai/ui-message");
+  const { withSteps } = await import("@/lib/chat/context");
+  const origin = reasoningOrigin(ref, ref.modelId, randomUUID())!;
+  const text = (value: string, phase: string) => ({ type: "text" as const, text: value,
+    providerMetadata: { riaReasoning: origin, openai: { phase } } });
+  const thought = (id: string) => ({ type: "reasoning" as const, text: "", providerMetadata: {
+    riaReasoning: origin, openai: { itemId: id, reasoningEncryptedContent: "offline-" + id },
+  } });
+  const tool = { type: "tool-searchKnowledge" as const, toolCallId: "query", state: "output-available" as const, input: {}, output: {} };
+  const prefix = [text("Checking.", "commentary"), thought("rs_first"), { type: "text" as const, text: "\n" }];
+  for (const parts of [
+    [...prefix, thought("rs_second"), text("All clear.", "final_answer")],
+    [...prefix, tool, text("Progress.", "commentary"), thought("rs_second"), { ...tool, toolCallId: "query2" }],
+  ]) {
+    const steps = stepsOfMessage(parts)!;
+    const restored = withSteps({ id: "a", role: "assistant", parts }, steps);
+    assert.deepEqual(restored.parts, [{ type: "step-start" }, ...parts]);
+  }
+});
+
+test("an interrupted answer keeps prior tool steps but never replays unfinished native items", async t => {
+  const { prepareChatPersistence, persistChatResponse } = await import("@/lib/chat/persistence");
+  const { parseChatRequest } = await import("@/lib/chat/request");
+  const { decodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+  const { mapStoredMessagesToUI } = await import("@/features/chat/page-utils");
+  const { prepareModelContext } = await import("@/lib/chat/model-context");
+  await configure(t, () => Response.json(response(2, ref.modelId)));
+  const { id: chatId } = await db.chat.create({ data: { title: "Interrupted step" } });
+  const question = { role: "user", id: "q", parts: [{ type: "text", text: "Check." }] };
+  const input = await parseChatRequest({ chatId, model: ref, messages: [question] });
+  const conversation = await prepareChatPersistence(input);
+  const step = (name: string, phase: string): UIMessage["parts"] => {
+    const id = randomUUID();
+    const origin = reasoningOrigin(ref, ref.modelId, id, replayTag(credentialRevision(ref.providerId), id))!;
+    return [
+      { type: "step-start" },
+      { type: "reasoning", text: name, providerMetadata: { riaReasoning: origin,
+        openai: { itemId: "rs_" + name, reasoningEncryptedContent: "opaque-" + name } } },
+      { type: "text", text: name + " output.", providerMetadata: { riaReasoning: origin, openai: { phase } } },
+    ];
+  };
+  await persistChatResponse({ input, conversation, isAborted: true, generationFailed: false,
+    completion: { delivery: "stopped" }, thinking: { kind: "summary" },
+    responseMessage: { id: "reply", role: "assistant", parts: [
+      ...step("first", "commentary"),
+      { type: "tool-searchKnowledge", toolCallId: "query", state: "output-available", input: { query: "test" }, output: {} },
+      ...step("partial", "final_answer"),
+    ] },
+  });
+  const row = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+  const payload = decodePersistedAssistantToolMessage(row.content)!;
+  assert.equal(row.status, "error");
+  assert.equal(payload.steps?.length, 2);
+  assert.equal(payload.steps[0].reasoningParts?.[0].replay?.openai?.reasoningEncryptedContent, "opaque-first");
+  assert.equal(payload.steps[0].textPhases?.[0].phase, "commentary");
+  assert.doesNotMatch(row.content, /opaque-partial|rs_partial|final_answer/);
+  const [display] = mapStoredMessagesToUI([row]).uiMessages;
+  assert.match(JSON.stringify(display), /partial output/);
+  assert.doesNotMatch(JSON.stringify(display), /opaque-first|rs_first|commentary/);
+  const { modelMessages } = await prepareModelContext(await parseChatRequest({ chatId, model: ref, messages: [
+    question, display, { id: "next", role: "user", parts: [{ type: "text", text: "Continue." }] },
+  ] }));
+  const projected = JSON.stringify(projectReasoning(modelMessages, ref, true));
+  assert.match(projected, /opaque-first/);
+  assert.match(projected, /partial output/);
+  assert.doesNotMatch(projected, /opaque-partial|rs_partial|final_answer/);
+});
+
+test("the context window counts only replay bound to the current credential, retaining legacy text phases", async t => {
+  const { stepsOfMessage, encodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+  const { prepareModelContext } = await import("@/lib/chat/model-context");
+  const { parseChatRequest } = await import("@/lib/chat/request");
+  await configure(t, () => assert.fail("planning must not call the model"));
+  const original = process.env.OPENAI_API_KEY!;
+  t.after(() => { process.env.OPENAI_API_KEY = original; });
+  const id = randomUUID();
+  const bound = reasoningOrigin(ref, ref.modelId, id, replayTag(credentialRevision(ref.providerId), id))!;
+  const legacy = reasoningOrigin(ref, ref.modelId, randomUUID())!;
+  const steps = stepsOfMessage([
+    { type: "reasoning", text: "Past summary", providerMetadata: { riaReasoning: legacy,
+      openai: { itemId: "rs_old", reasoningEncryptedContent: "unbound-cipher" } } },
+    { type: "text", text: "Checking. ", providerMetadata: { riaReasoning: legacy, openai: { phase: "commentary" } } },
+    { type: "reasoning", text: "New summary", providerMetadata: { riaReasoning: bound,
+      openai: { itemId: "rs_new", reasoningEncryptedContent: "bound-cipher-" + "A".repeat(64_000) } } },
+    { type: "text", text: "Done.", providerMetadata: { riaReasoning: bound, openai: { phase: "final_answer" } } },
+  ]);
+  const { id: chatId } = await db.chat.create({ data: { title: "Replay window" } });
+  await db.message.create({ data: { chatId, role: "user", content: "Keep this.", createdAt: new Date(1000) } });
+  await db.message.create({ data: { chatId, role: "assistant", createdAt: new Date(2000),
+    content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "Checking. Done.", tools: [], steps }) } });
+  const input = await parseChatRequest({ chatId, model: ref, storedHistory: true,
+    messages: [{ id: "next", role: "user", parts: [{ type: "text", text: "Continue." }] }] });
+  const small = { ...input, model: { ...input.model!, contextLength: 4096 } };
+  assert.equal((await prepareModelContext(small)).context.omittedMessages, 2);
+  for (const key of ["offline-other", ""]) {
+    process.env.OPENAI_API_KEY = key;
+    const { historyMessages, modelMessages, context } = await prepareModelContext(small);
+    assert.equal(context.omittedMessages, 0, "unusable ciphertext cannot evict the visible reply");
+    assert.match(JSON.stringify(historyMessages), /bound-cipher-/);
+    const planned = JSON.stringify(modelMessages);
+    assert.match(planned, /Checking\./);
+    assert.match(planned, /Done\./);
+    assert.match(planned, /commentary/);
+    assert.doesNotMatch(planned, /cipher|rs_old|rs_new|final_answer/);
+  }
+  process.env.OPENAI_API_KEY = original;
+  const restored = JSON.stringify((await prepareModelContext(input)).modelMessages);
+  assert.match(restored, /bound-cipher-/);
+  assert.match(restored, /final_answer/);
+  assert.doesNotMatch(restored, /unbound-cipher|rs_old/);
 });
 
 test("stored tool steps keep exact text phases for the same model and exclude replay metadata from display", async t => {

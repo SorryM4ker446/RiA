@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test, beforeEach, after, type TestContext } from "node:test";
 import { NextRequest } from "next/server";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
 import { seedTestModelPreferences, CHAT_MODEL_REF } from "../helpers/model-library";
@@ -29,6 +31,9 @@ const { startRun } = await import("@/lib/agent/runs");
 const { listRuns } = await import("@/lib/agent/run-history");
 const { executionEntries } = await import("@/features/chat/execution-entries");
 const { executionCalls } = await import("@/features/chat/execution-calls");
+const { getLocalFileUses } = await import("@/features/chat/message-presentation");
+const { LocalFileUses } = await import("@/features/settings/local-file-uses");
+const { tf } = await import("@/lib/locale");
 const request = (url: string, method = "GET", body?: unknown, auth = localAccessCookie()) => new NextRequest(`http://localhost${url}`, { method, headers: { cookie: auth, "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) });
 beforeEach(async (t: TestContext) => {
   t.mock.method(console, "error", () => {}); t.mock.method(console, "info", () => {});
@@ -54,10 +59,123 @@ test("execution details use the persisted server run identity after reload and r
   const restored = mapStoredMessagesToUI([(await details.json()).data]).uiMessages[0];
   assert.equal((restored.metadata as any).runId, run.id);
   assert.equal((restored.metadata as any).modelLabel, `${CHAT_MODEL_REF.providerId}/${CHAT_MODEL_REF.modelId}`);
+  assert.deepEqual((restored.metadata as any).answeredBy, CHAT_MODEL_REF);
   const other = await createChat({ title: "Another" });
   assert.equal((await get(other.id, run.id)).status, 404);
   assert.equal((await get(conversation.id, run.id, "")).status, 401);
   assert.equal((await get(conversation.id, "invalid%22id")).status, 400);
+});
+
+test("message pages, individual receipts and run links expose the same display steps without changing saved replay", async () => {
+  const messages = await import("@/app/api/conversations/[id]/messages/route");
+  const detail = await import("@/app/api/conversations/[id]/messages/[messageId]/route");
+  const { id } = await createChat({ title: "History boundaries" });
+  const run = await startRun({ chatId: id, goal: "Read a record" });
+  const route = { params: Promise.resolve({ id }) };
+  const answer = { params: Promise.resolve({ id, messageId: "reply" }) };
+  const path = `/api/conversations/${id}/messages`;
+  const output = { steps: [{ replay: "tool output", textPhases: ["application data"] }] };
+  const step = { reasoning: "Summary", text: "Read.", calls: ["lookup"] };
+  const origin = { providerId: "openai", modelId: "gpt-5.4", protocol: "openai-responses-v1",
+    responseId: "e6d622d8-4f37-4c5c-ab6a-d9db73e87b57", connectionTag: "t".repeat(43) } as const;
+  const replay = { origin, openai: { itemId: "rs_saved", reasoningEncryptedContent: "opaque-saved" } };
+  const content = encodePersistedAssistantToolMessage({
+    type: "assistant-tool-message", text: step.text, reasoning: step.reasoning, runId: run.id,
+    steps: [{ ...step, reasoningParts: [{ text: step.reasoning, replay }], toolReasoning: [{ id: "lookup", replay }],
+      textPhases: [{ origin, phase: "commentary", start: 0, end: 5 }] }],
+    tools: [{ toolName: "searchKnowledge", toolCallId: "lookup", state: "output-available", input: {}, output }],
+  });
+  const user = await db.message.create({ data: { chatId: id, role: "user", content: "Find a note", requestContext: "context for future requests" } });
+  const saved = await db.message.create({ data: { chatId: id, clientMessageId: "reply", role: "assistant", content } });
+  const data = async (pending: Promise<Response>, status = 200) => {
+    const response = await pending;
+    assert.equal(response.status, status);
+    return (await response.json()).data;
+  };
+  const rows = await data(messages.GET(request(path), route));
+  const receipts = [
+    rows.find((row: { id: string }) => row.id === saved.id),
+    await data(detail.GET(request(path + "/reply"), answer)),
+    await data(runRoute.GET(request(`/api/conversations/${id}/runs?runId=${run.id}`), route)),
+    await data(messages.POST(request(path, "POST", { clientMessageId: "reply", role: "assistant", content: "duplicate" }), route), 201),
+    await data(detail.PATCH(request(path + "/reply", "PATCH", { status: "success" }), answer)),
+  ];
+  for (const row of receipts) {
+    assert.equal(row.id, saved.id);
+    assert.doesNotMatch(row.content, /opaque-saved|connectionTag|rs_saved|openai-responses-v1|commentary/);
+    const visible = decodePersistedAssistantToolMessage(row.content)!;
+    assert.deepEqual(visible.steps, [step]);
+    assert.deepEqual(visible.tools[0].output, output);
+    assert.equal(visible.runId, run.id);
+    assert.deepEqual(mapStoredMessagesToUI([row]), mapStoredMessagesToUI([saved]));
+  }
+  assert.equal(rows.find((row: { id: string }) => row.id === user.id).requestContext, undefined);
+  assert.equal((await db.message.findUniqueOrThrow({ where: { id: user.id } })).requestContext, user.requestContext);
+  assert.equal((await db.message.findUniqueOrThrow({ where: { id: saved.id } })).content, content);
+});
+
+test("direct history writes accept display data and preserve exact tool receipts and literal user messages", async () => {
+  const messages = await import("@/app/api/conversations/[id]/messages/route");
+  const detail = await import("@/app/api/conversations/[id]/messages/[messageId]/route");
+  const { ASSISTANT_TOOL_MESSAGE_PREFIX: prefix } = await import("@/lib/ai/ui-message");
+  const { t } = await import("@/lib/locale");
+  const { id } = await createChat({ title: "History edits" });
+  const route = { params: Promise.resolve({ id }) };
+  const path = `/api/conversations/${id}/messages`;
+  const post = (content: string, role = "assistant") => messages.POST(request(path, "POST", { role, content }), route);
+  const tool = { toolName: "convertDocument", toolCallId: "doc", input: { name: "doc" }, state: "output-available", output: { pages: 1 } };
+  const record = { type: "assistant-tool-message", text: "Converted.", tools: [tool] };
+  const direct = prefix + JSON.stringify(record);
+  assert.equal((await (await post(direct)).json()).data.content, direct);
+  const submitted = prefix + JSON.stringify({ ...record, steps: [{ calls: ["doc"], text: record.text,
+    reasoningParts: [{ text: "", replay: { data: "opaque" } }], futurePrivateField: "private snapshot" }] });
+  const received = await post(submitted);
+  assert.equal(received.status, 201);
+  const row = (await received.json()).data;
+  assert.doesNotMatch(row.content, /opaque|futurePrivateField/);
+  assert.deepEqual(decodePersistedAssistantToolMessage(row.content)?.steps, [{ text: record.text, calls: ["doc"] }]);
+  const stored = () => db.message.findUniqueOrThrow({ where: { id: row.id } });
+  assert.equal((await stored()).content, row.content);
+  const target = { params: Promise.resolve({ id, messageId: row.id }) };
+  const url = path + "/" + row.id;
+  const malformed = prefix + JSON.stringify({ ...record, steps: [{ calls: null, toolReasoning: "opaque" }] });
+  const edit = await detail.PATCH(request(url, "PATCH", { content: malformed }), target);
+  assert.equal(edit.status, 200);
+  assert.equal((await edit.json()).data.content, direct);
+  assert.equal((await stored()).content, direct);
+  const incomplete = submitted.slice(0, -1);
+  assert.equal((await post(incomplete)).status, 400);
+  assert.equal((await (await post(incomplete, "user")).json()).data.content, incomplete);
+  await db.message.update({ where: { id: row.id }, data: { content: incomplete } });
+  const unreadable = await detail.GET(request(url), target);
+  assert.equal((await unreadable.json()).data.content, t("server.message.unreadable"));
+  assert.equal((await stored()).content, incomplete);
+});
+
+test("model labels retain the complete gateway id and only a confirmed answer names a model beside local files", () => {
+  const gateway = { providerId: "gateway-11111111-1111-1111-1111-111111111111", modelId: "x".repeat(199) + "Z" } as const;
+  const label = `${gateway.providerId}/${gateway.modelId}`;
+  const selected = `${CHAT_MODEL_REF.providerId}/${CHAT_MODEL_REF.modelId}`;
+  const restore = (modelLabel: string, answeredBy?: typeof CHAT_MODEL_REF, status: "success" | "error" = "success") => {
+    const content = encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "Result", modelLabel, answeredBy,
+      tools: [{ toolCallId: "local", toolName: "readLocalFile", state: "output-available", input: { grantId: "docs", path: "notes.txt" }, output: { path: "notes.txt" } }] });
+    const [message] = mapStoredMessagesToUI([{ id: "a", clientMessageId: null, role: "assistant", status, content }]).uiMessages;
+    const metadata = message.metadata as { modelLabel: string; answeredBy?: typeof CHAT_MODEL_REF };
+    const html = renderToStaticMarkup(createElement(LocalFileUses, { uses: getLocalFileUses(message), answeredBy: metadata.answeredBy }));
+    assert.match(html, /notes\.txt/);
+    return { metadata, html };
+  };
+  const legacy = restore(label);
+  assert.equal(legacy.metadata.modelLabel, label);
+  assert.ok(!legacy.html.includes(label), "an old model label does not prove delivery");
+  const fallback = restore(selected, gateway);
+  assert.equal(fallback.metadata.modelLabel, label);
+  assert.deepEqual(fallback.metadata.answeredBy, gateway);
+  assert.ok(fallback.html.includes(tf("localFiles.answeredBy", { model: label })));
+  assert.ok(!fallback.html.includes(selected));
+  const interrupted = restore(selected, gateway, "error");
+  assert.equal(interrupted.metadata.answeredBy, undefined);
+  assert.ok(!interrupted.html.includes(label) && !interrupted.html.includes(selected));
 });
 
 test("a template with no tools is described as template-disabled, while configured provider search is never reported as missing", async () => {
@@ -295,7 +413,7 @@ test("failed message persistence closes the run instead of leaving it running", 
   db.$transaction = (async () => { throw new Error("synthetic-save-failure"); }) as typeof db.$transaction;
   try {
     const { response, result } = await fixture.start();
-    assert.doesNotMatch(await response.text(), /"type":"finish"/);
+    assert.doesNotMatch(await response.text(), /"type":"finish"|"answeredBy"/);
     assert.equal((await result).outcome, "failed");
     const run = await db.agentRun.findUniqueOrThrow({ where: { id: fixture.runId } });
     assert.equal(run.status, "failed");

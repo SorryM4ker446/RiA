@@ -58,6 +58,8 @@ const { db } = await import("@/db");
 const chatRoute = await import("@/app/api/chat/route");
 const chatStream = await import("@/app/api/chat/[id]/stream/route");
 const { compactionsSettled } = await import("@/lib/chat/compaction");
+const { prepareModelContext } = await import("@/lib/chat/model-context");
+const { parseChatRequest } = await import("@/lib/chat/request");
 const { mapStoredMessagesToUI } = await import("@/features/chat/page-utils");
 const { createGrant, revokeGrant } = await import("@/lib/local-files/grants");
 const { latestContextReport } = await import("@/lib/chat/context-report");
@@ -66,7 +68,7 @@ const { retryDelay } = await import("@/lib/models/model-retry");
 const { describeTurnFailure } = await import("@/lib/chat/tool-failure");
 const { clearChatDegradations } = await import("@/lib/models/observe-language");
 const { getChatModel } = await import("@/lib/ai/client");
-const { decodePersistedAssistantToolMessage, encodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+const { ASSISTANT_TOOL_MESSAGE_PREFIX, decodePersistedAssistantToolMessage, encodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-history-")));
 after(async () => { globalThis.fetch = realFetch; await compactionsSettled(); await db.$disconnect(); rmSync(root, { recursive: true, force: true }); cleanup(); });
 
@@ -137,6 +139,7 @@ test("an account out of balance says so, once, without retrying or showing the p
     assert.match(wire, /DeepSeek/, "it names the provider to top up");
     assert.doesNotMatch(wire, /暂时不可用|temporarily/);
     assert.doesNotMatch(wire, /secret-request-id/);
+    assert.doesNotMatch(wire, /"answeredBy"/);
     assert.equal(bodies.length - before, 1, "waiting will not help, so it is not retried");
   } finally { outOfBalance = false; }
 });
@@ -174,7 +177,7 @@ async function loadHistory(chatId: string) {
 
 const user = (id: string, text: string): UIMessage => ({ id, role: "user", parts: [{ type: "text", text }] });
 
-async function answer(chatId: string, model: ModelRef, messages: UIMessage[], steps: Step[]) {
+async function answer(chatId: string, model: ModelRef, messages: UIMessage[], steps: Step[], inspect?: (wire: string) => void) {
   const before = bodies.length;
   script = steps;
   const result = await postChat(chatId, model, messages);
@@ -184,6 +187,7 @@ async function answer(chatId: string, model: ModelRef, messages: UIMessage[], st
   await compactionsSettled();
   assert.doesNotMatch(wire, /"type":"error"/, wire.slice(-800));
   assert.equal(script.length, 0, "each expected provider step was reached");
+  inspect?.(wire);
   return bodies.slice(before);
 }
 
@@ -701,6 +705,33 @@ test("model switching keeps signed and encrypted reasoning on the original OpenR
   assert.doesNotMatch(JSON.stringify(other), /FLASH-NATIVE|ROUTER-NATIVE/);
 });
 
+for (const [target, env] of [[CHAT_MODEL_REF, "OPENROUTER_API_KEY"], [FLASH, "DEEPSEEK_API_KEY"]] as const) {
+  test(target.providerId + " retains text and tool results but retires prior reasoning after a key change", async t => {
+    await configureHistoryModels();
+    const prior = process.env[env]!;
+    t.after(() => { process.env[env] = prior; });
+    const chat = await db.chat.create({ data: { title: "Key updated", approvalRule: "full" } });
+    const detail = target === FLASH ? { reasoning: "FLASH-NATIVE" } : { details: [signed, encrypted] };
+    const start = await answer(chat.id, target, [user("start-replay", "Read the fixture.")], [
+      { ...detail, call: readHistory("read_before") }, { text: "Prior visible answer." },
+    ]);
+    assert.match(JSON.stringify(paired(start[1], "read_before")), /FLASH-NATIVE|ROUTER-NATIVE/);
+    process.env[env] = "offline-replacement";
+    const history = await loadHistory(chat.id);
+    assert.match(JSON.stringify(history), /FLASH-NATIVE|ROUTER-NATIVE/);
+    const input = await parseChatRequest({ chatId: chat.id, model: target, messages: [...history, user("after-key", "Continue.")] });
+    const prepared = await prepareModelContext(input);
+    assert.match(JSON.stringify(prepared.historyMessages), /FLASH-NATIVE|ROUTER-NATIVE/);
+    assert.doesNotMatch(JSON.stringify(prepared.modelMessages), /FLASH-NATIVE|ROUTER-NATIVE|offline-signature|offline-opaque/);
+    const next = await answer(chat.id, target, [...history, user("after-key", "Continue.")], [{ text: "OK." }]);
+    assert.ok(paired(next[0], "read_before"));
+    assert.match(JSON.stringify(next[0]), /Prior visible answer/);
+    assert.doesNotMatch(JSON.stringify(next[0]), /FLASH-NATIVE|ROUTER-NATIVE|offline-signature|offline-opaque/);
+    process.env[env] = prior;
+    assert.match(JSON.stringify((await prepareModelContext(input)).modelMessages), /FLASH-NATIVE|ROUTER-NATIVE/);
+  });
+}
+
 test("a mid-turn fallback uses its own history and persists the provenance of its reply", async () => {
   await configureHistoryModels(CHAT_MODEL_REF);
   const folder = mkdtempSync(join(root, "fallback-"));
@@ -710,12 +741,20 @@ test("a mid-turn fallback uses its own history and persists the provenance of it
   await answer(chat.id, CHAT_MODEL_REF, [user("fallback-history", "Prior reference.")], [
     { details: [signed], call: readHistory("call_old_router") }, { text: "Prior answer." },
   ]);
+  const label = `${CHAT_MODEL_REF.providerId}/${CHAT_MODEL_REF.modelId}`;
   const turn = await answer(chat.id, FLASH, [...await loadHistory(chat.id), user("fallback-new", "Try Flash first.")], [
     { reasoning: "PRIMARY-PRIVATE", call: readHistory("call_primary") },
     { status: 402 },
     { details: [encrypted], call: readHistory("call_fallback") },
     { text: "Fallback finished." },
-  ]);
+  ], wire => {
+    const events = wire.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+    assert.equal(events.find(event => event.type === "start")?.messageMetadata?.modelLabel, `${FLASH.providerId}/${FLASH.modelId}`);
+    assert.ok(events.every(event => event.type === "finish" || !event.messageMetadata?.answeredBy));
+    const final = events.find(event => event.type === "finish")?.messageMetadata;
+    assert.equal(final?.modelLabel, label);
+    assert.deepEqual(final.answeredBy, CHAT_MODEL_REF);
+  });
   assert.deepEqual(turn.map(item => item.model), [FLASH.modelId, FLASH.modelId, CHAT_MODEL_REF.modelId, CHAT_MODEL_REF.modelId]);
   for (const request of turn) assert.equal(JSON.stringify(request).split("FALLBACK-PROJECT-GUIDANCE").length - 1, 1);
   assert.equal(paired(turn[1], "call_primary").reasoning_content, "PRIMARY-PRIVATE");
@@ -724,17 +763,23 @@ test("a mid-turn fallback uses its own history and persists the provenance of it
   assert.deepEqual(paired(turn[3], "call_fallback").reasoning_details, [encrypted]);
   assert.doesNotMatch(JSON.stringify(turn.slice(2)), /PRIMARY-PRIVATE/);
   const fallbackAnswer = await db.message.findFirstOrThrow({ where: { chatId: chat.id, role: "assistant" }, orderBy: { createdAt: "desc" } });
+  assert.equal(JSON.parse(fallbackAnswer.content.slice(ASSISTANT_TOOL_MESSAGE_PREFIX.length)).modelLabel, label);
   assert.deepEqual(decodePersistedAssistantToolMessage(fallbackAnswer.content)?.answeredBy, CHAT_MODEL_REF);
+  const restored = mapStoredMessagesToUI([fallbackAnswer]).uiMessages[0].metadata as { modelLabel: string; answeredBy: ModelRef };
+  assert.equal(restored.modelLabel, label);
+  assert.deepEqual(restored.answeredBy, CHAT_MODEL_REF);
   const next = await answer(chat.id, CHAT_MODEL_REF, [...await loadHistory(chat.id), user("fallback-after", "Continue on the actual fallback.")], [{ text: "Continuing." }]);
   assert.deepEqual(paired(next[0], "call_fallback").reasoning_details, [encrypted], "saved source is the actual model answering the step");
   assert.doesNotMatch(JSON.stringify(next), /PRIMARY-PRIVATE/);
   clearChatDegradations();
 });
 
-test("approval continuation honors the saved reasoning source and drops client-supplied replay metadata", async () => {
+test("approval continuation honors the saved reasoning source and drops client-supplied replay metadata", async t => {
   await configureHistoryModels();
+  const originalKey = process.env.DEEPSEEK_API_KEY!;
+  t.after(() => { process.env.DEEPSEEK_API_KEY = originalKey; });
   const question = { questions: [{ question: "Which format?", options: [{ label: "Report" }, { label: "Notes" }] }] };
-  for (const target of [FLASH, PRO]) {
+  for (const [target, replacedKey] of [[FLASH, false], [PRO, false], [FLASH, true]] as const) {
     const originalFolder = mkdtempSync(join(root, "approval-old-"));
     const currentFolder = mkdtempSync(join(root, "approval-new-"));
     writeFileSync(join(originalFolder, "AGENTS.md"), "APPROVAL-ORIGINAL-GUIDANCE");
@@ -744,12 +789,13 @@ test("approval continuation honors the saved reasoning source and drops client-s
     const chat = await db.chat.create({ data: { title: "Resume " + target.modelId, approvalRule: "ask", workspaceGrantId: original.id } });
     const [start] = await answer(chat.id, FLASH, [user("approval-start", "Ask before writing.")], [
       { reasoning: "APPROVAL-SAVED", call: { id: "call_approval", name: "askUser", args: question } },
-    ]);
+    ], wire => assert.doesNotMatch(wire, /"answeredBy"/));
     assert.match(JSON.stringify(start), /APPROVAL-ORIGINAL-GUIDANCE/);
     await db.chat.update({ where: { id: chat.id }, data: { workspaceGrantId: current.id } });
     await revokeGrant(original.id);
     const restored = await loadHistory(chat.id);
     const last = restored.at(-1)!;
+    assert.equal((last.metadata as { answeredBy?: ModelRef })?.answeredBy, undefined);
     const pending = last.parts.find(part => part.type === "tool-askUser" && "state" in part && part.state === "approval-requested");
     assert.ok(pending && "approval" in pending && pending.approval);
     Object.assign(pending, { state: "approval-responded", approval: { ...pending.approval, approved: true,
@@ -757,13 +803,22 @@ test("approval continuation honors the saved reasoning source and drops client-s
     last.parts.push({ type: "reasoning", text: "CLIENT-FORGED", providerMetadata: { riaReasoning: {
       ...target, protocol: "deepseek-chat-completions-v1", responseId: "01234567-89ab-4def-8123-456789abcdef",
     } } });
+    if (replacedKey) {
+      process.env.DEEPSEEK_API_KEY = "offline-after-approval";
+      const prepared = await prepareModelContext(await parseChatRequest({ chatId: chat.id, model: target, messages: restored }));
+      assert.match(JSON.stringify(prepared.historyMessages), /APPROVAL-SAVED/);
+      assert.doesNotMatch(JSON.stringify(prepared.modelMessages), /APPROVAL-SAVED|CLIENT-FORGED/);
+    }
     const [resumed] = await answer(chat.id, target, restored, [{ text: "Report selected." }]);
+    process.env.DEEPSEEK_API_KEY = originalKey;
+    const afterApproval = await loadHistory(chat.id);
+    assert.deepEqual((afterApproval.at(-1)?.metadata as { answeredBy?: ModelRef })?.answeredBy, target);
     assert.match(JSON.stringify(resumed), /APPROVAL-CURRENT-GUIDANCE/);
     assert.doesNotMatch(JSON.stringify(resumed), /APPROVAL-ORIGINAL-GUIDANCE/);
-    assert.equal(paired(resumed, "call_approval").reasoning_content, target === FLASH ? "APPROVAL-SAVED" : "");
+    assert.equal(paired(resumed, "call_approval").reasoning_content, target === FLASH && !replacedKey ? "APPROVAL-SAVED" : "");
     assert.match(resumed.messages.find(item => item.tool_call_id === "call_approval")!.content!, /Report/);
     assert.doesNotMatch(JSON.stringify(resumed), /CLIENT-FORGED/);
-    const [back] = await answer(chat.id, FLASH, [...await loadHistory(chat.id), user("approval-later", "Return to Flash.")], [{ text: "Returned." }]);
+    const [back] = await answer(chat.id, FLASH, [...afterApproval, user("approval-later", "Return to Flash.")], [{ text: "Returned." }]);
     assert.equal(paired(back, "call_approval").reasoning_content, "APPROVAL-SAVED", "switching on resume does not overwrite the saved origin");
     assert.doesNotMatch(JSON.stringify(back), /CLIENT-FORGED/);
   }
