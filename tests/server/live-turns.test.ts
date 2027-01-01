@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 const { attachTurn, holdTurn, isTurnLive, isTurnQueued, onTurnEvent, stopTurn, trackIncomingTurn, waitForTurnEnd, waitForTurnSettlement } = await import("@/lib/chat/live-turns");
-const { acquireSlot, currentTurn, setSlotCapacity, slotForCall, slotUsage } = await import("@/lib/models/call-slots");
+const { currentTurn, runInTurn } = await import("@/lib/agent/turn-context");
+const { modelCallSource, withModelCallSource } = await import("@/lib/models/call-context");
+const { acquireSlot, setSlotCapacity, slotForCall, slotUsage } = await import("@/lib/models/call-slots");
 let capacity = 8;
 setSlotCapacity(async () => capacity);
 
@@ -264,6 +266,43 @@ test("a turn holds no place while it is not calling a model, so another turn sta
   assert.equal(slotUsage().inUse, 0, "neither turn holds a place of its own");
   busy.end(); other.end(); await busyReading; await otherReading;
   capacity = 8;
+});
+
+test("nested model calls report queue positions only to the owning turn until its last wait ends", async t => {
+  capacity = 1;
+  const busy = await slotForCall("foreground");
+  const cancel = new AbortController();
+  t.after(() => { capacity = 8; cancel.abort(); busy.release(); });
+  let ready!: () => void;
+  const queued = new Promise<void>(resolve => { ready = resolve; });
+  const states: string[] = [];
+  const owner: NonNullable<ReturnType<typeof currentTurn>> = {
+    ended: false, notify(notice) {
+      states.push(notice.state);
+      if (notice.state === "queued" && notice.ahead === 1) ready();
+    },
+  };
+  const [first, second] = withModelCallSource("chat", () => runInTurn(owner, () => {
+    assert.equal(modelCallSource(), "chat");
+    const first = withModelCallSource("summary", () => slotForCall("background", cancel.signal));
+    const second = withModelCallSource("tool", () => slotForCall("background"));
+    return [first, second];
+  }));
+  await queued;
+  assert.equal(owner.waiting, 2);
+  // Cancellation reorders the queue in another turn's async context.
+  const other: string[] = [];
+  runInTurn({ ended: false, notify: event => other.push(event.state) }, () => cancel.abort());
+  await assert.rejects(first, { name: "AbortError" });
+  assert.equal(owner.waiting, 1);
+  assert.deepEqual(other, []);
+  assert.ok(!states.includes("running"));
+  busy.release();
+  (await second).release();
+  assert.equal(owner.waiting, 0);
+  assert.equal(states.at(-1), "running");
+  assert.equal(states.filter(state => state === "running").length, 1);
+  assert.deepEqual(slotUsage(), { inUse: 0, waiting: 0 });
 });
 
 test("a call waits for a place another call holds; its turn says it is queued, then running, and gives the place back", async () => {

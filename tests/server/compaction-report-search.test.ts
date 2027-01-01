@@ -7,6 +7,7 @@ import { languageModel } from "../helpers/model-provider";
 
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
+process.env.OPENROUTER_API_KEY = "offline-summary";
 const { db } = await import("@/db");
 const { visibleReportIds } = await import("@/lib/agents/subagents");
 const { searchReport, prepareReportNotice, reportPreview } = await import("@/lib/agents/report-context");
@@ -18,7 +19,7 @@ const { storedSummary } = await import("@/lib/chat/model-context");
 const { encodePersistedAssistantToolMessage, decodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
 const { createStepContext } = await import("@/lib/chat/step-context");
 const { contextBudget, estimateContextTokens, estimateTextTokens } = await import("@/lib/models/context-budget");
-const { runInTurn } = await import("@/lib/models/call-slots");
+const { runInTurn } = await import("@/lib/agent/turn-context");
 after(async () => { await db.$disconnect(); cleanup(); });
 
 const search = "发票 [Q]";

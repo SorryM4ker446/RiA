@@ -13,7 +13,7 @@ import { bindSearchRoute } from "./definitions/search-route";
 import { ToolRunError } from "@/lib/chat/tool-failure";
 import { ApiError } from "@/lib/server/api-error";
 import { beginToolStep, StepRefused } from "@/lib/agent/tool-runtime";
-import { notifyObserver } from "@/lib/agent/observer";
+import { notifyObserver } from "@/lib/observer";
 import { isBudgetRefusal } from "@/lib/agent/run-budget";
 import { createModelRuntime } from "@/lib/agent/model-runtime";
 import { logToolExecution } from "@/lib/server/tool-log";

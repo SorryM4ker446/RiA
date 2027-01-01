@@ -86,7 +86,7 @@ const verdicts = (...items: { decision: string; reason: string }[]) => JSON.stri
 const base = { workspace: "C:/work", messages: conversation, modelRef: CHAT_MODEL_REF };
 
 test("a failed progress notification cannot change an automatic review decision", async t => {
-  const { runInTurn } = await import("@/lib/models/call-slots");
+  const { runInTurn } = await import("@/lib/agent/turn-context");
   const { id: chatId } = await db.chat.create({ data: { title: "Review", approvalRule: "auto" } });
   const tools = await createChatToolSet({ toolIds: ["generateImage"], chatId, modelRef: CHAT_MODEL_REF });
   const generate = t.mock.method(languageModel, "doGenerate", async () => reply(verdicts({ decision: "allow", reason: "ok" })));
@@ -106,7 +106,8 @@ test("a failed progress notification cannot change an automatic review decision"
 
 for (const change of ["revoke", "revoke child", "revoke image only", "cancel", "cost limit", "settled run"] as const) {
   test(`a queued auto review checks access again before sending tool inputs (${change})`, async t => {
-    const { runInTurn, setSlotCapacity, slotForCall, slotUsage } = await import("@/lib/models/call-slots");
+    const { runInTurn } = await import("@/lib/agent/turn-context");
+    const { setSlotCapacity, slotForCall, slotUsage } = await import("@/lib/models/call-slots");
     const { getModelPreferences } = await import("@/lib/models/preferences");
     const { prepareDelegation } = await import("@/lib/agents/task-runtime");
     const { observeLanguageModel } = await import("@/lib/models/observe-language");

@@ -920,7 +920,7 @@ for (const approvalRule of ["full", "ask"] as const) test(`updated instructions 
 });
 
 test("an update takes precedence over automatically continuing a truncated answer", async t => {
-  const { currentTurn } = await import("@/lib/models/call-slots");
+  const { currentTurn } = await import("@/lib/agent/turn-context");
   const { observeLanguageModel } = await import("@/lib/models/observe-language");
   const { CONTINUE_INSTRUCTION } = await import("@/lib/models/continuation");
   providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
@@ -989,7 +989,7 @@ test("an update takes precedence over automatically continuing a truncated answe
 });
 
 test("an update after approval keeps the first write and requires a fresh decision on the revised target", async t => {
-  const { currentTurn } = await import("@/lib/models/call-slots");
+  const { currentTurn } = await import("@/lib/agent/turn-context");
   const { observeLanguageModel } = await import("@/lib/models/observe-language");
   providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);
@@ -1091,7 +1091,7 @@ test("an update after approval keeps the first write and requires a fresh decisi
 });
 
 test("file discovery uses the original request and all applied instructions in the current turn", async t => {
-  const { currentTurn } = await import("@/lib/models/call-slots");
+  const { currentTurn } = await import("@/lib/agent/turn-context");
   const { observeLanguageModel } = await import("@/lib/models/observe-language");
   providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "ria-edit-chat-"))); roots.push(root);

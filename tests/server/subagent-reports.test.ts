@@ -97,7 +97,7 @@ test("a blocked handoff publishes the same reason as its stored record without i
 });
 
 test("a task cannot claim a manual background report through a follow-up before delivery", async () => {
-  const { runInTurn } = await import("@/lib/models/call-slots");
+  const { runInTurn } = await import("@/lib/agent/turn-context");
   const { settleHeldSubagentReports } = await import("@/lib/agents/subagents");
   const { id: chatId } = await db.chat.create({ data: { title: "Background" } });
   const params = { chatId, title: "Review", task: "Check", background: true,
@@ -271,7 +271,7 @@ test("background delivery and explicit reads agree on the same child's outstandi
 });
 
 test("a task follow-up owns a child's held action even when it reads the report without a launch or notice", async t => {
-  const { runInTurn } = await import("@/lib/models/call-slots");
+  const { runInTurn } = await import("@/lib/agent/turn-context");
   const { releaseTaskReports } = await import("@/lib/agents/subagents");
   const { runUnattendedTurn } = await import("@/lib/chat/unattended");
   const { compactionsSettled } = await import("@/lib/chat/compaction");
@@ -316,7 +316,7 @@ test("a task follow-up owns a child's held action even when it reads the report 
 
 test("a cancelled task keeps its report isolated when retirement fails", async t => {
   t.mock.method(console, "error", () => {});
-  const { runInTurn } = await import("@/lib/models/call-slots");
+  const { runInTurn } = await import("@/lib/agent/turn-context");
   const { releaseTaskReports, hasReportToContinue, pendingSubagentReports } = await import("@/lib/agents/subagents");
   const { id: chatId } = await db.chat.create({ data: { title: "Cancelled report" } });
   const taskRunId = "retiring-task";

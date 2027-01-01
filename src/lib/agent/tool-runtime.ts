@@ -1,7 +1,7 @@
 import type { Prisma } from "@prisma/client";
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
-import { notifyObserver } from "./observer";
+import { notifyObserver } from "@/lib/observer";
 import { isBudgetRefusal } from "./run-budget";
 import { executionRefusal, type ExecutionScope, type RunExecution } from "./run-permission";
 import { finishToolStep, reserveRunStep, updateStep } from "./runs";

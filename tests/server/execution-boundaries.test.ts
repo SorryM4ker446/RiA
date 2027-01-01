@@ -222,10 +222,10 @@ test("model and tool permission share the run ledger without loading prompts or 
   assert.deepEqual([...loaded].filter(id => planning.includes(id)), []);
 });
 
-test("the execution loop can use policy without a runtime cycle or loading a service from policy", async t => {
+test("runtime, policy and provider adapters keep separate execution dependencies", async t => {
+  const execution = ["lib/agent/model-runtime", "lib/agent/tool-runtime", "lib/agent/run-permission", "lib/agent/turn-context"];
   const runtime = [
-    "lib/agent/model-runtime", "lib/agent/tool-runtime", "lib/agent/run-permission", "lib/agent/run-budget",
-    "lib/agent/runs", "lib/agent/run-history", "lib/agent/turn-context", "lib/agent/tool-schedule", "lib/agent/observer",
+    ...execution, "lib/agent/run-budget", "lib/agent/runs", "lib/agent/run-history", "lib/agent/tool-schedule", "lib/observer",
     "lib/models/call-slots", "lib/models/call-controls", "lib/models/attempt-access", "lib/chat/live-turns",
     "lib/agents/task-runtime", "db/checked-write",
   ];
@@ -240,8 +240,18 @@ test("the execution loop can use policy without a runtime cycle or loading a ser
     "lib/agent/model-runtime", "lib/agent/tool-runtime", "lib/agents/task-runtime", "lib/chat/stream",
     "lib/project-files/service", "lib/terminal/runtime", "lib/terminal/tool-resolution", "lib/terminal/environment",
   ];
-  for (const id of [...harness, ...runtime]) await import("@/" + id);
-  const { failures, review } = dependencies.check({ runtime, harness, services });
+  const providers = ["lib/models/providers/index", "lib/models/providers/tool-stream"];
+  const modelCalls = ["lib/models/observe-language", "lib/models/call-slots", "lib/models/connection-probe"];
+  for (const id of [...harness, ...runtime, ...providers, ...modelCalls]) await import("@/" + id);
+  const { failures, review } = dependencies.check({
+    runtime, harness, services: [...services, ...providers, ...modelCalls],
+    forbiddenLoads: [
+      { from: providers, to: [...new Set([...runtime, ...harness, ...services, ...modelCalls, "@prisma/client", "node:sqlite"])],
+        reason: "Provider loaded execution, policy or storage" },
+      { from: execution, to: providers, reason: "Runtime loaded provider implementation" },
+      { from: modelCalls, to: [...execution, "lib/chat/stream"], reason: "Model calls loaded turn execution" },
+    ],
+  });
   for (const path of review) t.diagnostic(path);
   assert.deepEqual(failures, []);
 });

@@ -3,7 +3,7 @@ import { getEventListeners } from "node:events";
 import { after, beforeEach, test, type TestContext } from "node:test";
 import { MockLanguageModelV3 } from "ai/test";
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
-import { generateText } from "ai";
+import { generateText, readUIMessageStream, streamText, type UIMessage } from "ai";
 import { phonePhoto } from "../helpers/photo-fixture";
 import { createTestDatabase } from "../helpers/database";
 import { skipRetryWaits } from "../helpers/retry-waits";
@@ -162,7 +162,8 @@ test("a cancelled settings read cannot admit work from a later queue", async t =
 
 for (const outcome of ["granted", "cancelled"]) {
   test(`failing queue observers preserve a ${outcome} call and the position of the next waiter`, async t => {
-    const { acquireSlot, runInTurn, setSlotCapacity, slotForCall, slotUsage } = await import("@/lib/models/call-slots");
+    const { runInTurn } = await import("@/lib/agent/turn-context");
+    const { acquireSlot, setSlotCapacity, slotForCall, slotUsage } = await import("@/lib/models/call-slots");
     setSlotCapacity(async () => 1);
     t.after(() => setSlotCapacity(async () => (await getModelPreferences()).callLimits.maxConcurrent));
     const diagnostics: unknown[][] = [];
@@ -264,6 +265,30 @@ test("chat-driven summaries are attributed but never consume or wait on the back
   assert.equal(admitted, false);
   await settle(held.id);
   await settle((await waiting).id);
+});
+
+test("an unsent attempt releases only its own daily estimate, once and in the original time zone", async () => {
+  const { beforeModelSubmission } = await import("@/lib/models/access");
+  const preferences = await getModelPreferences();
+  await saveModelPreferences({ ...preferences, callLimits: { ...preferences.callLimits, timeZone: "Asia/Shanghai" },
+    rates: { ["openrouter:" + CHAT_MODEL_REF.modelId]: { inputPerMillion: 1, outputPerMillion: 10, perRequest: null } } });
+  const held = await beginModelAttempt({ ...request, source: "scheduled" });
+  const settleAttempt = (attempt: typeof held) => recordModelAttempt({ attemptId: attempt.id, access: attempt.access,
+    mode: "chat", modelProvider: request.ref.providerId, modelId: request.ref.modelId, started: Date.now(), error: new Error("Stopped") });
+  const booked = async (zone: string) => (await db.modelCallDay.findFirstOrThrow({ where: { day: { endsWith: zone } } })).estimatedUsd;
+  const original = await booked("Asia/Shanghai");
+  assert.ok(original > 0);
+  const submitted = await beginModelAttempt({ ...request, source: "scheduled" });
+  await beforeModelSubmission(submitted.access);
+  await settleAttempt(submitted);
+  assert.equal(await booked("Asia/Shanghai"), 2 * original);
+  await limits({ timeZone: "America/New_York" });
+  const elsewhere = await beginModelAttempt({ ...request, source: "scheduled" });
+  await beforeModelSubmission(elsewhere.access);
+  await settleAttempt(elsewhere);
+  await Promise.all([settleAttempt(held), settleAttempt(held)]);
+  assert.equal(await booked("Asia/Shanghai"), original);
+  assert.equal(await booked("America/New_York"), original);
 });
 
 test("unknown pricing and per-call or daily estimates reject before admission; failures cannot reset budgets", async () => {
@@ -519,8 +544,75 @@ function streamOf(parts: unknown[]) { return { stream: new ReadableStream({ star
 const userPrompt = [{ role: "user" as const, content: [{ type: "text" as const, text: "Write the whole solution" }] }];
 type SeenPart = { type: string; id?: string; delta?: string; finishReason?: { unified: string }; usage?: ReturnType<typeof usage> };
 
+test("provider setup frames are internal and cannot suppress failover when the SDK changes its name", async t => {
+  const { clearChatDegradations } = await import("@/lib/models/observe-language");
+  t.after(clearChatDegradations);
+  const settings = await getModelPreferences();
+  settings.chat.fallback = { providerId: "openrouter", modelId: "google/gemini-3-flash-preview" };
+  await saveModelPreferences(settings);
+  for (const provider of ["compatible.chat", "renamed"]) {
+    clearChatDegradations();
+    const setup = { type: "raw", rawValue: { choices: [{ index: 0, delta: { role: "assistant" } }] } };
+    const primary = new MockLanguageModelV3({ provider, doStream: async () => streamOf([setup,
+      { type: "error", error: Object.assign(new Error("Unavailable"), { statusCode: 404 }) }]) });
+    const backup = new MockLanguageModelV3({ provider, doStream: async () => streamOf([
+      { type: "text-start", id: "t" }, { type: "text-delta", id: "t", delta: "Answer" }, { type: "text-end", id: "t" },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: usage(8, 2) },
+    ]) });
+    const model = observeLanguageModel(primary, CHAT_MODEL_REF, () => backup);
+    const seen: LanguageModelV3StreamPart[] = [];
+    for await (const part of (await model.doStream({ prompt: userPrompt })).stream) seen.push(part);
+    assert.deepEqual(seen.map(part => part.type), ["text-start", "text-delta", "text-end", "finish"], provider);
+  }
+});
+
+for (const method of ["doGenerate", "doStream"] as const) {
+  test(method + " never reroutes a fallback's tool result after the fallback selection changes", async t => {
+    const { clearChatDegradations } = await import("@/lib/models/observe-language");
+    clearChatDegradations();
+    t.after(clearChatDegradations);
+    const settings = await getModelPreferences();
+    const fallback = { providerId: "deepseek" as const, modelId: "deepseek-v4-pro" };
+    settings.library.push({ ...settings.library[0], ...fallback, modes: ["chat"] });
+    settings.chat.fallback = fallback;
+    await db.workspacePreference.update({ where: { id: "local" }, data: { settings } });
+    const recipients: string[] = [];
+    const unavailable = async () => {
+      recipients.push("primary");
+      throw Object.assign(new Error("Unavailable"), { statusCode: 404 });
+    };
+    const primary = new MockLanguageModelV3({ doGenerate: unavailable, doStream: unavailable });
+    const call = { type: "tool-call" as const, toolCallId: "step", toolName: "inspect", input: "{}" };
+    const finish = { finishReason: { unified: "tool-calls" as const, raw: "tool_calls" }, usage: usage(10, 5) };
+    const model = observeLanguageModel(primary, CHAT_MODEL_REF, ref => {
+      recipients.push(ref.modelId);
+      return new MockLanguageModelV3({
+        doGenerate: async () => ({ content: [call], ...finish, warnings: [] }),
+        doStream: async () => streamOf([call, { type: "finish", ...finish }]),
+      });
+    });
+    const next = async (withResult: boolean) => {
+      const params = { prompt: withResult ? [
+        ...userPrompt, { role: "assistant" as const, content: [{ ...call, input: {} }] },
+        { role: "tool" as const, content: [{ type: "tool-result" as const, toolCallId: "step", toolName: "inspect",
+          output: { type: "text" as const, value: "local result" } }] },
+      ] : userPrompt };
+      if (method === "doGenerate") return (await model.doGenerate(params)).content;
+      const parts: LanguageModelV3StreamPart[] = [];
+      for await (const part of (await model.doStream(params)).stream) parts.push(part);
+      return parts;
+    };
+    assert.ok((await next(false)).some(part => part.type === "tool-call"));
+    settings.chat.fallback = method === "doStream" ? null : { providerId: "openrouter", modelId: "google/gemini-3-flash-preview" };
+    await saveModelPreferences(settings);
+    await assert.rejects(next(true), { code: "CONFLICT" });
+    assert.deepEqual(recipients, ["primary", fallback.modelId]);
+    assert.equal(await db.modelRequest.count(), 2);
+  });
+}
+
 test("a failed retry notification cannot prevent a fresh, accounted attempt", async t => {
-  const { runInTurn } = await import("@/lib/models/call-slots");
+  const { runInTurn } = await import("@/lib/agent/turn-context");
   skipRetryWaits(t);
   const diagnostics: unknown[][] = [];
   t.mock.method(console, "error", (...args: unknown[]) => { diagnostics.push(args); });
@@ -612,7 +704,7 @@ test("batched inputs and asynchronous provider results retain their own call ide
   }
 });
 
-test("a text answer cut off by the output limit is continued into the same text part", async () => {
+test("reasoning before continued text closes the earlier text part and keeps the answer intact", async () => {
   const { CONTINUE_INSTRUCTION } = await import("@/lib/models/continuation");
   const prompts: unknown[] = [];
   const provider = new MockLanguageModelV3({ doStream: async options => {
@@ -628,15 +720,93 @@ test("a text answer cut off by the output limit is continued into the same text 
   assert.equal(prompts.length, 2);
   const second = JSON.stringify(prompts[1]);
   assert.ok(second.includes("int main() {") && second.includes(CONTINUE_INSTRUCTION), "the continuation sees what was written");
-  assert.deepEqual(parts.filter(part => part.type === "text-delta").map(part => [part.id, part.delta]), [["t", "int main() {"], ["t", " return 0; }"]], "one text part carries the whole answer");
-  assert.equal(parts.filter(part => part.type === "text-start").length, 1);
-  assert.deepEqual(parts.filter(part => part.type === "text-end").map(part => part.id), ["t"]);
-  assert.ok(parts.findIndex(part => part.type === "reasoning-start") < parts.findIndex(part => part.type === "text-end"), "the text part stays open across the continuation's reasoning");
+  const content = parts.filter(part => part.type.startsWith("text-") || part.type.startsWith("reasoning-"));
+  assert.deepEqual(content.map(part => part.type), [
+    "text-start", "text-delta", "text-end", "reasoning-start", "reasoning-delta", "reasoning-end", "text-start", "text-delta", "text-end",
+  ]);
+  assert.deepEqual(content.filter(part => part.delta).map(part => part.delta), ["int main() {", "resume", " return 0; }"]);
+  assert.ok(content.slice(0, 3).every(part => part.id === "t"));
+  assert.notEqual(content[6].id, "t");
+  assert.ok(content.slice(6).every(part => part.id === content[6].id));
   const finish = parts.filter(part => part.type === "finish");
   assert.equal(finish.length, 1); assert.equal(finish[0].finishReason!.unified, "stop");
   assert.equal(finish[0].usage!.inputTokens.total, 100, "input stays the step's own prompt");
   assert.equal(finish[0].usage!.outputTokens.total, 70);
   assert.equal(await db.modelRequest.count(), 2, "each request is admitted and recorded");
+});
+
+for (const reasoning of [false, true]) test("continued Responses phases survive UI conversion and reload, reasoning=" + reasoning, async () => {
+  const { continueTruncated } = await import("@/lib/models/continuation");
+  const { reasoningOrigin, textPhaseMetadata, reasoningReplayMetadata } = await import("@/lib/models/reasoning-replay");
+  const { stepsOfMessage, getTextFromUIMessage } = await import("@/lib/ai/ui-message");
+  const { withSteps } = await import("@/lib/chat/context");
+  const { replyPresentation } = await import("@/features/chat/reply-presentation");
+  const ref = { providerId: "openai", modelId: "gpt-5.4" } as const;
+  const origin = () => reasoningOrigin(ref, ref.modelId, crypto.randomUUID())!;
+  const first = origin(), second = origin();
+  const phase = textPhaseMetadata({ origin: first, phase: "commentary" });
+  const resumed = textPhaseMetadata({ origin: second, phase: "final_answer" });
+  const block = (type: string, text: string, providerMetadata: typeof phase) => [
+    { type: type + "-start", id: type, providerMetadata },
+    { type: type + "-delta", id: type, delta: text },
+    { type: type + "-end", id: type, providerMetadata },
+  ];
+  const initial = streamOf([...block("text", "Before.", phase),
+    { type: "finish", finishReason: { unified: "length" }, usage: usage(10, 3) }]);
+  const pending: unknown[] = [];
+  const model = new MockLanguageModelV3({ doStream: async params => ({
+    stream: continueTruncated(initial.stream, params, async next => {
+      pending.push(next.prompt.at(-2));
+      return streamOf([
+        ...reasoning ? block("reasoning", "Check.", reasoningReplayMetadata({ origin: second,
+          openai: { itemId: "rs-1", reasoningEncryptedContent: "opaque" } })) : [],
+        ...block("text", " After.", resumed), { type: "finish", finishReason: { unified: "stop" }, usage: usage(15, 6) },
+      ]);
+    }),
+  }) });
+  const stream = streamText({ model, prompt: "Please answer.", maxRetries: 0 }).toUIMessageStream({ sendReasoning: true });
+  let reply: UIMessage | undefined;
+  for await (const item of readUIMessageStream({ stream })) reply = item;
+  assert.ok(reply);
+  assert.equal(getTextFromUIMessage(reply), "Before. After.");
+  assert.equal(replyPresentation(reply, "streaming").answering, true);
+  const restored = withSteps({ ...reply, parts: [] }, stepsOfMessage(reply.parts));
+  assert.deepEqual(restored.parts.flatMap(part => part.type === "text" || part.type === "reasoning"
+    ? [[part.type, part.text, part.providerMetadata?.openai?.phase, part.providerMetadata?.riaReasoning?.responseId]] : []), [
+    ["text", "Before.", "commentary", first.responseId],
+    ...reasoning ? [["reasoning", "Check.", undefined, second.responseId]] : [],
+    ["text", " After.", "final_answer", second.responseId],
+  ]);
+  assert.deepEqual(pending, [{ role: "assistant", content: [{ type: "text", text: "Before.", providerOptions: phase }] }]);
+});
+
+test("only the first continued text joins the cut-off block before further reasoning", async () => {
+  const block = (type: "text" | "reasoning", id: string, delta: string) => [
+    { type: type + "-start", id }, { type: type + "-delta", id, delta }, { type: type + "-end", id },
+  ];
+  let attempts = 0;
+  const provider = new MockLanguageModelV3({ doStream: async () => {
+    const first = ++attempts === 1;
+    return streamOf([
+      ...first ? block("text", "t", "abc") : [
+        ...block("text", "t", "de"), ...block("reasoning", "r", "check"), ...block("text", "u", "f"),
+      ],
+      { type: "finish", finishReason: { unified: first ? "length" : "stop" }, usage: usage(7, 4) },
+    ]) as never;
+  } });
+  const model = observeLanguageModel(provider, CHAT_MODEL_REF, () => provider);
+  const parts: SeenPart[] = [];
+  for await (const part of (await model.doStream({ prompt: userPrompt })).stream) parts.push(part as SeenPart);
+  assert.equal(attempts, 2);
+  assert.deepEqual(parts.filter(part => part.type !== "finish").map(part => part.type), [
+    "text-start", "text-delta", "text-delta", "text-end", "reasoning-start", "reasoning-delta", "reasoning-end",
+    "text-start", "text-delta", "text-end",
+  ]);
+  const text = parts.filter(part => part.type.startsWith("text-"));
+  assert.ok(text.slice(0, 4).every(part => part.id === "t"));
+  assert.notEqual(text[4].id, "t");
+  assert.ok(text.slice(4).every(part => part.id === text[4].id));
+  assert.deepEqual(text.map(part => part.delta).filter(Boolean), ["abc", "de", "f"]);
 });
 
 for (const timing of ["before the stream returns", "while waiting after headers", "during the first data read"]) {
@@ -782,7 +952,8 @@ const cutOffText: LanguageModelV3StreamPart[] = [
 ];
 
 test("a continuation drains the previous transport and settles its usage before reusing a single slot", async () => {
-  const { activeAttemptIds, runInTurn, slotUsage } = await import("@/lib/models/call-slots");
+  const { runInTurn } = await import("@/lib/agent/turn-context");
+  const { activeAttemptIds, slotUsage } = await import("@/lib/models/call-slots");
   await limits({ maxConcurrent: 1 });
   let calls = 0;
   let prior: string[] = [];
@@ -798,7 +969,7 @@ test("a continuation drains the previous transport and settles its usage before 
   await runInTurn({ ended: false, notify(notice) {
     if (notice.state === "queued") stop.abort(new Error("Continuation waited for its own previous call"));
   } }, async () => {
-    const result = await model.doStream({ prompt: userPrompt, abortSignal: stop.signal });
+    const result = await model.doStream({ prompt: userPrompt, abortSignal: stop.signal, includeRawChunks: true });
     for await (const part of result.stream) parts.push(part);
   });
   assert.deepEqual(prior, ["pending", "success"]);
@@ -1119,3 +1290,66 @@ test("a streamed call ends when the provider goes quiet, not after a fixed total
   const cancelled = new AbortController(), linked = streamDeadline(cancelled.signal, 1000, 10_000);
   cancelled.abort(); assert.equal(linked.signal.aborted, true); linked.dispose();
 });
+
+for (const partial of [true, false]) test("a transient failure only retries an unstarted completion, partial=" + partial, async t => {
+  skipRetryWaits(t);
+  const { getChatModel } = await import("@/lib/ai/client");
+  const header = { id: "first", model: CHAT_MODEL_REF.modelId, created: 123, object: "chat.completion" };
+  const choice = (content: string) => ({ index: 0, message: { role: "assistant", content }, finish_reason: "stop" });
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => Response.json(++calls === 1
+    ? { ...header, error: { code: 503, message: "Unavailable" }, choices: partial ? [choice("Partial")] : [] }
+    : { ...header, id: "next", choices: [choice("Recovered")] }));
+  const result = getChatModel(CHAT_MODEL_REF).doGenerate({ prompt: userPrompt });
+  if (partial) await assert.rejects(async () => result, { statusCode: 503 });
+  else assert.equal((await result).finishReason.unified, "stop");
+  assert.equal(calls, partial ? 1 : 2);
+  assert.equal(await db.modelRequest.count(), calls);
+});
+
+for (const [phase, delta, together] of [
+  ["setup", { role: "assistant" }],
+  ["encrypted reasoning", { reasoning_details: [{ type: "reasoning.encrypted", data: "opaque" }] }],
+  ["a partial tool", { tool_calls: [{ index: 0, id: "first", type: "function", function: { name: "rea", arguments: "{" } }] }],
+  ["text beside the error", { content: "partial" }, true],
+  ["a refusal beside the error", { refusal: "declined" }, true],
+  ["encrypted reasoning beside the error", { reasoning_details: [{ type: "reasoning.encrypted", data: "opaque" }] }, true],
+] as const) {
+  test("runtime overflow recovery after " + phase + " respects whether model output started", async t => {
+    const { createModelRuntime } = await import("@/lib/agent/model-runtime");
+    const { getChatModel } = await import("@/lib/ai/client");
+    const { isContextOverflow } = await import("@/lib/models/context-overflow");
+    const { providerStatusOf } = await import("@/lib/models/provider-errors");
+    const runtime = createModelRuntime({});
+    const outputTokens = phase === "setup" ? 0 : 3;
+    let requests = 0, refits = 0;
+    t.mock.method(globalThis, "fetch", async () => {
+      const header = { id: "response-" + ++requests, model: CHAT_MODEL_REF.modelId, object: "chat.completion.chunk", created: 123 };
+      const output = { choices: [{ index: 0, delta }] };
+      const failure = { error: { code: "context_length_exceeded" }, usage: { prompt_tokens: 21, completion_tokens: outputTokens, cost: 0.02 } };
+      const events = requests === 1 ? (together ? [{ ...output, ...failure }] : [output, failure])
+        : [{ choices: [{ index: 0, delta: { content: "Recovered" }, finish_reason: "stop" }] }];
+      return new Response(events.map(event => "data: " + JSON.stringify({ ...header, ...event }) + "\n\n").join("") + "data: [DONE]\n\n",
+        { headers: { "content-type": "text/event-stream" } });
+    });
+    const model = getChatModel(CHAT_MODEL_REF, { beforeSubmit: runtime.requirePermission });
+    const submit = (prompt: typeof userPrompt) => model.doStream({ prompt,
+      tools: [{ type: "function", name: "read", inputSchema: { type: "object" } }] });
+    const read = async () => {
+      const { stream } = await runtime.recover(() => submit(userPrompt), async () => {
+        refits++;
+        return [{ role: "user" as const, content: [{ type: "text" as const, text: "Shorter" }] }];
+      }, submit);
+      let text = "";
+      for await (const part of stream) if (part.type === "text-delta") text += part.delta;
+      return text;
+    };
+    if (phase === "setup") assert.equal(await read(), "Recovered");
+    else await assert.rejects(read, error => !isContextOverflow(error) && providerStatusOf(error) === 400);
+    assert.equal(refits, phase === "setup" ? 1 : 0);
+    assert.equal(requests, 1 + refits);
+    assert.equal(await db.modelRequest.count(), requests);
+    assert.equal(await db.modelRequest.count({ where: { status: "error", inputTokens: 21, outputTokens, costUsd: 0.02 } }), 1);
+    assert.equal(await db.modelRequest.count({ where: { status: "success" } }), refits);
+  });
+}

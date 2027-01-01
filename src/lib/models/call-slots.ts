@@ -1,8 +1,6 @@
-import { notifyObserver } from "@/lib/agent/observer";
-import { currentTurn } from "@/lib/agent/turn-context";
+import { notifyObserver } from "@/lib/observer";
+import { modelCallObserver, type QueueObserver } from "./call-context";
 import { DEFAULT_MAX_CONCURRENT } from "@/lib/models/preferences-schema";
-
-export { currentTurn, runInTurn, type SlotNotice, type TurnContext } from "@/lib/agent/turn-context";
 
 /*
  * Places for model calls in flight, shared by the whole service.
@@ -133,18 +131,16 @@ export function activeAttemptIds() { return new Set(attemptSlots.keys()); }
  * none of its calls wait any more.
  */
 export async function slotForCall(priority: SlotPriority, signal?: AbortSignal): Promise<{ release: () => void }> {
-  const turn = currentTurn();
-  let waited = false;
+  // Position updates can originate in a different caller's async context.
+  const observer = modelCallObserver();
+  let waiting: QueueObserver | undefined;
   try {
-    return { release: await acquireSlot({ priority, signal, ...(turn ? { onWait: (ahead: number) => {
-      if (turn.ended) return;
-      if (!waited) { waited = true; turn.waiting = (turn.waiting ?? 0) + 1; }
-      return turn.notify({ state: "queued", ahead });
-    } } : {}) }) };
+    const onWait = observer && ((ahead: number) => {
+      waiting ??= observer.waiting();
+      return waiting?.position(ahead);
+    });
+    return { release: await acquireSlot({ priority, signal, onWait }) };
   } finally {
-    if (turn && waited) {
-      turn.waiting = Math.max(0, (turn.waiting ?? 1) - 1);
-      if (turn.waiting === 0 && !turn.ended) void notifyObserver("model.slot.notify_failed", () => turn.notify({ state: "running" }));
-    }
+    if (waiting) void notifyObserver("model.slot.notify_failed", waiting.finished);
   }
 }

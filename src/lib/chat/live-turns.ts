@@ -1,4 +1,4 @@
-import { notifyObserver } from "@/lib/agent/observer";
+import { notifyObserver } from "@/lib/observer";
 import { TurnSteering } from "./steering";
 import { ApiError, normalizeApiError } from "@/lib/server/api-error";
 import { compactBacklog } from "@/lib/chat/stream-backlog";

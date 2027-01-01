@@ -139,7 +139,7 @@ test("stopping an approval continuation before it starts restores the decision w
 });
 
 test("updates expire on stop, cannot follow a reused client id, and cancel only children of the earlier plan", async () => {
-  const { currentTurn } = await import("@/lib/models/call-slots");
+  const { currentTurn } = await import("@/lib/agent/turn-context");
   const { steerTurn } = await import("@/lib/chat/live-turns");
   const chatId = "steer";
   const turnId = crypto.randomUUID();

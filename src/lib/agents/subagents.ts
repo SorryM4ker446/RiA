@@ -1,4 +1,4 @@
-import { notifyObserver } from "@/lib/agent/observer";
+import { notifyObserver } from "@/lib/observer";
 import { retainDataOperation } from "@/lib/server/data-operations";
 import { randomBytes } from "node:crypto";
 import { Prisma } from "@prisma/client";

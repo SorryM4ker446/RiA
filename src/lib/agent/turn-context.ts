@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { TurnSteering } from "@/lib/chat/steering";
+import { withModelCallObserver } from "@/lib/models/call-context";
 
 export type SlotNotice = { state: "queued"; ahead: number } | { state: "running" }
   | { state: "retrying"; attempt: number; seconds: number } | { state: "reviewing" };
@@ -23,7 +24,24 @@ export type TurnContext = {
 const shared = globalThis as typeof globalThis & { modelTurnContext?: AsyncLocalStorage<TurnContext> };
 const turns = shared.modelTurnContext ??= new AsyncLocalStorage<TurnContext>();
 
-export function runInTurn<T>(turn: TurnContext, work: () => T): T { return turns.run(turn, work); }
+export function runInTurn<T>(turn: TurnContext, work: () => T): T {
+  return turns.run(turn, () => withModelCallObserver({
+    waiting() {
+      if (turn.ended) return;
+      turn.waiting = (turn.waiting ?? 0) + 1;
+      return {
+        position(ahead) { if (!turn.ended) return turn.notify({ state: "queued", ahead }); },
+        finished() {
+          turn.waiting = Math.max(0, (turn.waiting ?? 1) - 1);
+          if (!turn.ended && !turn.waiting) return turn.notify({ state: "running" });
+        },
+      };
+    },
+    retry(attempt, delayMs) {
+      if (!turn.ended) return turn.notify({ state: "retrying", attempt, seconds: Math.max(1, Math.round(delayMs / 1000)) });
+    },
+  }, work));
+}
 
 export function currentTurn(): TurnContext | null {
   const turn = turns.getStore();

@@ -170,7 +170,7 @@ test("a scoped file handoff preserves the location and continuation of a partial
 });
 
 test("the handoff model sees scoped evidence and applied steering before a child loads its own nested instructions", async t => {
-  const { currentTurn } = await import("@/lib/models/call-slots");
+  const { currentTurn } = await import("@/lib/agent/turn-context");
   const { root, grantId, chatId } = await reviewWorkspace(t);
   await mkdir(join(root, "docs", "nested"), { recursive: true });
   await writeFile(join(root, "private.txt"), "excluded-file");
@@ -1414,7 +1414,7 @@ test("invalid input feedback tracks the schema problem across queries in both lo
 
 for (const response of ["text", "refused tool call"]) {
   test(`a revision during a tool-free final answer with ${response} gets a fresh tool offer in the same turn`, async t => {
-    const { currentTurn } = await import("@/lib/models/call-slots");
+    const { currentTurn } = await import("@/lib/agent/turn-context");
     const chat = await createChat({ title: "New instructions" });
     const tool = { name: "searchKnowledge", input: { query: "reviews" } };
     const seen = script(t, [
@@ -1486,7 +1486,7 @@ test("list and detail report completed calls while a child keeps using the same 
 
 for (const source of ["instruction", "background report"]) {
   test(`a new ${source} supersedes a pending final-only step, then repetition tracking resumes`, async t => {
-    const { currentTurn } = await import("@/lib/models/call-slots");
+    const { currentTurn } = await import("@/lib/agent/turn-context");
     const chat = await createChat({ title: "Reconsider the evidence" });
     const tool = { name: "searchKnowledge", input: { query: "shipment" } };
     const change = "Check inventory records too.";

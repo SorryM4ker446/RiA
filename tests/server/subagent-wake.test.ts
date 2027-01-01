@@ -229,7 +229,7 @@ test("deferred reports cannot fill the automatic notice or dilute a scheduled re
 });
 
 test("a task's live report ownership also applies to automatic notices", async t => {
-  const { runInTurn } = await import("@/lib/models/call-slots");
+  const { runInTurn } = await import("@/lib/agent/turn-context");
   const { id: chatId } = await db.chat.create({ data: { title: "Owned result" } });
   const taskRunId = "task-owner";
   const child = await runInTurn({ ended: false, taskRunId, notify() {} }, () => startSubagent({

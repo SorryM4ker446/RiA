@@ -5,7 +5,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 
 type Edge = { to: string; kind: string };
-type Boundaries = { runtime: string[]; harness: string[]; services: string[] };
+type Boundaries = {
+  runtime: string[]; harness: string[]; services: string[];
+  forbiddenLoads?: { from: string[]; to: string[]; reason: string }[];
+};
 const computed = "<computed module>";
 const resolveOnly = "path resolution";
 const clients = ["@prisma/client", "node:sqlite"];
@@ -109,7 +112,7 @@ export function observeExecutionDependencies(project = fileURLToPath(new URL("..
     },
   });
 
-  function check({ runtime, harness, services }: Boundaries) {
+  function check({ runtime, harness, services, forbiddenLoads = [] }: Boundaries) {
     const source = sourceReader(project, loaded);
     const observed = (from: string) => [...resolved.get(from) ?? []].flatMap(to => {
       if (!loaded.has(to)) return [];
@@ -126,6 +129,10 @@ export function observeExecutionDependencies(project = fileURLToPath(new URL("..
     const concrete = new Set([...services, ...clients]);
     for (const [to, path] of policyLoads) {
       if (concrete.has(to)) failures.push("Harness loaded an execution or storage service: " + path);
+    }
+    for (const { from, to, reason } of forbiddenLoads) {
+      const reachable = paths(from, observed);
+      for (const id of to) if (reachable.has(id)) failures.push(reason + ": " + reachable.get(id));
     }
     for (const entry of runtime) {
       const forward = paths([entry], observed);

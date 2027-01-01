@@ -41,7 +41,8 @@ test("type paths and deferred services prompt review until the policy actually l
   for (const [id, contents] of Object.entries(modules)) writeFileSync(join(src, id + ".ts"), contents);
   const observer = observeExecutionDependencies(root);
   t.after(observer.close);
-  const check = () => observer.check({ runtime: ["runtime"], harness: ["policy"], services: ["inspector", "database", "executor", "storage", "location"] });
+  const check = () => observer.check({ runtime: ["runtime"], harness: ["policy"], services: ["inspector", "database", "executor", "storage", "location"],
+    forbiddenLoads: [{ from: ["runtime"], to: ["executor", "inspector"], reason: "Execution crossed a boundary" }] });
   const load = (name: string) => import(pathToFileURL(join(src, name + ".ts")).href);
   assert.equal((await load("runtime")).run(), true);
   const policy = await load("policy");
@@ -65,6 +66,7 @@ test("type paths and deferred services prompt review until the policy actually l
   assert.match(check().review.join("\n"), /policy --path resolution--> location/);
   await policy.deferred();
   assert.match(check().failures.join("\n"), /Harness loaded.*policy --import\(\)--> executor/);
+  assert.match(check().failures.join("\n"), /Execution crossed a boundary: runtime --import--> policy --import\(\)--> executor/);
   policy.legacy();
   assert.match(check().failures.join("\n"), /Harness loaded.*policy --require\(\)--> storage/);
   await policy.lookup("node:sqlite");

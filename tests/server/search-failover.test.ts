@@ -7,7 +7,8 @@ import { seedTestModelPreferences, SEARCH_MODEL_REF } from "../helpers/model-lib
 const cleanup = createTestDatabase();
 const { db } = await import("@/db");
 const { createChatToolSet } = await import("@/tools/catalog");
-const { acquireSlot, runInTurn, setSlotCapacity, slotUsage } = await import("@/lib/models/call-slots");
+const { runInTurn } = await import("@/lib/agent/turn-context");
+const { acquireSlot, setSlotCapacity, slotUsage } = await import("@/lib/models/call-slots");
 const { getModelPreferences } = await import("@/lib/models/preferences");
 const { startRun } = await import("@/lib/agent/runs");
 const primary = { providerId: "deepseek", modelId: "deepseek-v4-pro" } as const;
