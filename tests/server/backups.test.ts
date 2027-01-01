@@ -63,6 +63,26 @@ test("portable restore revokes terminal permission without transporting director
   assert.equal(await db.directoryGrant.count({ where: { id: grant.id } }), 0, "no grant, and so no terminal permission, survives a restore");
 });
 
+test("restoring an editor never binds its imported capability to this machine's OpenRouter credential", async t => {
+  const { seedTestModelPreferences, IMAGE_MODEL_REF } = await import("../helpers/model-library");
+  const { credentialRevision } = await import("@/lib/models/catalog-snapshot");
+  const editing = async () => (await getModelPreferences()).library.find(item => item.modelId === IMAGE_MODEL_REF.modelId)?.endpointImageInput;
+  const previous = process.env.OPENROUTER_API_KEY;
+  t.after(() => { process.env.OPENROUTER_API_KEY = previous; });
+  process.env.OPENROUTER_API_KEY = "offline-backup";
+  await seedTestModelPreferences(db);
+  assert.equal(await editing(), true);
+  const backup = await exclusiveDataOperation(() => archive.createAccountBackup(false));
+  const bytes = await readFile(await files.backupFile(backup.id));
+  assert.equal(bytes.includes(credentialRevision("openrouter")!), false);
+  process.env.OPENROUTER_API_KEY = "offline-destination";
+  await seedTestModelPreferences(db);
+  assert.equal(await editing(), true);
+  await exclusiveDataOperation(() => restoreAccountBackup(backup.id));
+  assert.deepEqual((await getModelPreferences()).image.model, IMAGE_MODEL_REF);
+  assert.equal(await editing(), null);
+});
+
 test("portable backup restores PDF and Word chat attachment bytes and message references without knowledge documents", async () => {
   const chat = await db.chat.create({ data: { title: "Document attachments" } });
   const bytes = [textPdf("Portable attachment support hours."), await wordDocument("备份还原后保留附件正文。")];
@@ -541,6 +561,51 @@ test("checksummed but inconsistent backup relationships and media bytes are reje
   raw[raw.length-1]^=1;await writeFile(path,raw);
   assert.equal((await routes.item.POST(req(`/api/backups/${backup.id}`,"POST",{confirm:true}),context(backup.id))).status,400);
   assert.equal((await files.listBackupFiles()).filter(file=>file.extension === "riab").length,1);
+});
+
+test("portable restore keeps public reasoning and tool order without trusting imported provider items", async () => {
+  const { ASSISTANT_TOOL_MESSAGE_PREFIX, decodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
+  const { mapStoredMessagesToUI } = await import("@/features/chat/page-utils");
+  const { withSteps } = await import("@/lib/chat/context");
+  const { readThinking } = await import("@/lib/chat/thinking");
+  const origin = { providerId: "openai", modelId: "gpt-test", protocol: "openai-responses-v1", responseId: randomUUID() };
+  const replay = { origin, openai: { itemId: "rs_import", reasoningEncryptedContent: "private-cipher" } };
+  const output = { steps: [{ textPhases: ["tool data"], replay: "extension result" }] };
+  const item = { toolName: "searchKnowledge", toolCallId: "lookup", state: "output-available", input: {}, output };
+  const thinking = { kind: "summary", durationMs: 2400, marks: [{ at: 5, tools: ["searchKnowledge"] }] };
+  const payload = {
+    type: "assistant-tool-message", text: "Progress.Answer.", reasoning: "FirstSecond", thinking,
+    steps: [
+      { calls: ["lookup"], reasoning: "First", text: "Progress.", order: [9, "reasoning", "call"],
+        reasoningParts: [{ text: "First", replay }], toolReasoning: [{ id: "lookup", replay }],
+        textPhases: [{ start: 0, end: 9, phase: "commentary", origin }] },
+      { calls: [], reasoning: "Second", text: "Answer.", reasoningParts: [{ text: "Second", replay }] },
+    ],
+  };
+  const messages = [[item], [null, item]].map(tools => ({ role: "assistant" as const,
+    content: ASSISTANT_TOOL_MESSAGE_PREFIX + JSON.stringify({ ...payload, tools }),
+  }));
+  await db.chat.create({ data: { title: "Imported reasoning", messages: { create: messages } } });
+  const backup = await exclusiveDataOperation(() => archive.createAccountBackup(false));
+  const bytes = await readFile(await files.backupFile(backup.id));
+  assert.ok(bytes.includes("private-cipher"), "the source archive carries the original native records");
+  await exclusiveDataOperation(() => restoreAccountBackup(backup.id));
+  const restored = await db.message.findMany({ where: { role: "assistant" } });
+  assert.equal(restored.length, 2);
+  for (const row of restored) {
+    assert.doesNotMatch(row.content, /private-cipher|rs_import|openai-responses-v1|commentary/);
+    const saved = decodePersistedAssistantToolMessage(row.content)!;
+    assert.deepEqual(saved.tools[0].output, output);
+    assert.deepEqual(saved.thinking, thinking);
+    const [display] = mapStoredMessagesToUI([row]).uiMessages;
+    assert.deepEqual(readThinking(display)?.segments, [
+      { text: "First", tools: ["searchKnowledge"] }, { text: "Second", tools: [] },
+    ]);
+    const steps = withSteps(display, saved.steps);
+    assert.deepEqual(steps.parts.map(part => "text" in part ? part.text : part.type),
+      ["step-start", "Progress.", "First", "tool-searchKnowledge", "step-start", "Second", "Answer."]);
+    assert.doesNotMatch(JSON.stringify(steps), /riaReasoning|reasoningEncryptedContent/);
+  }
 });
 
 test("restored pending messages cannot replay approvals and cleanup cannot undo a completed backup",async()=>{

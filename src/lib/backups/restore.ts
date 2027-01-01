@@ -19,7 +19,7 @@ import { hashDocumentContent } from "@/lib/documents/chunks";
 import { documentEmbeddingText, documentSearchText, documentTerms } from "@/lib/documents/lexical";
 import { decodeDocumentVector } from "@/lib/documents/vectors";
 import { entryVector } from "@/lib/knowledge/entry-embedding";
-import { INHERITED_QUEUE_REVIEW_ID, PREFERENCE_ROW_ID, withModelSettingsLock } from "@/lib/models/preferences";
+import { INHERITED_QUEUE_REVIEW_ID, OPENROUTER_IMAGE_INPUT_ID, PREFERENCE_ROW_ID, portablePreferences, withModelSettingsLock } from "@/lib/models/preferences";
 import { upgradeModelPreferences } from "@/lib/models/preferences-schema";
 import { isDefaultAssistantId } from "@/lib/assistants/schema";
 import { defaultApprovalRule } from "@/lib/approvals/preferences";
@@ -107,12 +107,14 @@ export async function restoreAccountBackup(id: string, signal?: AbortSignal) {
       return value;
     }
     function content(text: string) {
+      let message: ReturnType<typeof parsePortableMessage> = null;
       try {
-        const message = parsePortableMessage(text);
+        message = parsePortableMessage(text, "archive");
         if (!message) return documentLinks(text);
         const { prefix, payload } = message;
         if (prefix === ASSISTANT_TOOL_MESSAGE_PREFIX && Array.isArray(payload?.tools)) {
           for (const tool of payload.tools) {
+            if (!tool || typeof tool !== "object") continue;
             if (!["output-available", "output-error", "output-denied"].includes(tool.state)) {
               tool.state = "output-denied"; tool.errorText = t("lib.backups.approvalNotReplayed");
             }
@@ -135,9 +137,12 @@ export async function restoreAccountBackup(id: string, signal?: AbortSignal) {
           }
         }
         return prefix + JSON.stringify(transform(payload));
-      } catch { return text; }
+      } catch {
+        // A damaged historical link must not restore rejected replay data.
+        return message ? message.prefix + JSON.stringify(message.payload) : text;
+      }
     }
-    const restoredPreferences = upgradeModelPreferences(manifest.preferences);
+    const restoredPreferences = portablePreferences(upgradeModelPreferences(manifest.preferences));
     // An archive from while knowledge topics existed: each finished result
     // comes back as a conversation of its own.
     const results = resultConversations(manifest.topics, manifest.artifacts, await defaultApprovalRule(), documentLinks);
@@ -243,7 +248,7 @@ export async function restoreAccountBackup(id: string, signal?: AbortSignal) {
         facts: { ...review.facts, sources: review.facts.sources.map(event => ({ ...event, entityId: mapped(event.entityId) })) },
       })) });
       await recordWorkspaceVersion(tx, safety.id);
-      await tx.workspacePreference.deleteMany({ where: { id: INHERITED_QUEUE_REVIEW_ID } });
+      await tx.workspacePreference.deleteMany({ where: { id: { in: [INHERITED_QUEUE_REVIEW_ID, OPENROUTER_IMAGE_INPUT_ID] } } });
       await tx.workspacePreference.upsert({ where: { id: PREFERENCE_ROW_ID }, create: { id: PREFERENCE_ROW_ID, settings: restoredPreferences as Prisma.InputJsonValue }, update: { settings: restoredPreferences as Prisma.InputJsonValue } });
       /*
        * Schedules and the folders the user granted are permissions on a

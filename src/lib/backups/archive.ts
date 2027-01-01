@@ -5,7 +5,7 @@ import { db } from "@/db";
 import { Prisma } from "@prisma/client";
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
-import { getModelPreferences, readPreferences } from "@/lib/models/preferences";
+import { getModelPreferences, portablePreferences, readPreferences } from "@/lib/models/preferences";
 import { upgradeModelPreferences } from "@/lib/models/preferences-schema";
 import { openMediaAsset } from "@/lib/media/storage";
 import { assetIdFromUrl, decodeMediaMessage, encodeMediaMessage } from "@/lib/media/message-codec";
@@ -73,7 +73,7 @@ async function copyAndHash(source: FileHandle, target?: FileHandle) {
 /** Runs and turn counters stay on this device. Strip their links from the
  * message envelope on export and when opening archives from older builds.
  * An extension's own output may legitimately use the same field names. */
-export function parsePortableMessage(content: string) {
+export function parsePortableMessage(content: string, source: "local" | "archive" = "local") {
   const match = /^__(USER_MESSAGE|ASSISTANT_TOOL_MESSAGE|IMAGE_RESULT|VIDEO_RESULT)__:/.exec(content);
   if (!match) return null;
   const [prefix, kind] = match;
@@ -82,6 +82,19 @@ export function parsePortableMessage(content: string) {
     delete payload.runId;
     delete payload.runIds;
     delete payload.usageId;
+    // Imported text and its ordering are historical evidence. An archive
+    // cannot attest which provider issued signed items or earlier phases.
+    if (source === "archive" && Array.isArray(payload.steps)) for (const step of payload.steps) {
+      if (!step || typeof step !== "object") continue;
+      delete step.toolReasoning;
+      delete step.textPhases;
+      const visible = [];
+      if (Array.isArray(step.reasoningParts)) for (const part of step.reasoningParts) {
+        if (typeof part?.text === "string") visible.push({ text: part.text });
+      }
+      if (visible.length && visible.length === step.reasoningParts.length) step.reasoningParts = visible;
+      else delete step.reasoningParts;
+    }
   }
   return { prefix, payload };
 }
@@ -118,7 +131,7 @@ async function readManifestRows(db: Prisma.TransactionClient) {
     // revision only tells the search index what to reload and is not workspace content.
     db.knowledgeDocument.findMany({ omit: { pages: true }, include: { _count: { select: { chunks: true } } }, orderBy: { id: "asc" } }),
     db.mediaAsset.findMany({ where: { deletedAt: null }, include: { references: true, inputs: true } }),
-    readPreferences(db), db.modelRequest.findMany({ omit: { usageId: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 5000 }),
+    readPreferences(db).then(portablePreferences), db.modelRequest.findMany({ omit: { usageId: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 5000 }),
     db.workspaceEvent.findMany({ orderBy: [{ occurredAt: "asc" }, { id: "asc" }] }),
     db.workspaceActivityState.findUnique({ where: { id: "local" } }),
     db.workspaceReview.findMany({ orderBy: [{ createdAt: "desc" }, { id: "desc" }] }),
