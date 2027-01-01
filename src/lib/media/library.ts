@@ -8,8 +8,10 @@ import { pageResult, readPageOptions } from "@/lib/server/pagination";
 import { getMediaAsset } from "@/lib/media/storage";
 import { mediaUrl } from "@/lib/media/message-codec";
 import { readGenerationRecipe, recipeModelRef } from "@/lib/media/generation-recipe";
-import { modelInLibrary } from "@/lib/models/preferences";
-import { providerNameOf } from "@/lib/models/provider-errors";
+import { getModelPreferences } from "@/lib/models/preferences";
+import { savedLibraryModel } from "@/lib/models/preferences-schema";
+import { modelAccessError, providerNameOf, type ProviderFix } from "@/lib/models/provider-errors";
+import { getModelProvider } from "@/lib/models/providers";
 import { imageConstraintError } from "./limits";
 
 const filters = z.strictObject({ type: z.enum(["all", "image", "video"]).default("all"), kind: z.enum(["all", "attachment", "generated-image", "generated-video"]).default("all"), usage: z.enum(["all", "referenced", "unused"]).default("all") });
@@ -45,12 +47,20 @@ export async function getMediaDetail(id: string) {
     tx.mediaAsset.findUniqueOrThrow({ where: { id }, select: { _count: { select: { references: true, usedByGenerations: true } } } }),
   ]));
   let regenerationUnavailable: string | null = null;
+  let regenerationFix: ProviderFix | undefined;
   if (asset.kind === "generated-video" || asset.mediaType.startsWith("video/") || recipe?.type === "video") {
     regenerationUnavailable = t("lib.media.videoGenerationRemoved");
   } else if (!recipe || asset.kind !== "generated-image" || !asset.mediaType.startsWith("image/")) regenerationUnavailable = t("lib.media.regenerateNoRecipe");
   else {
-    const model = await modelInLibrary(recipe.type, recipeModelRef(recipe));
+    const model = savedLibraryModel(await getModelPreferences(), recipe.type, recipeModelRef(recipe));
     if (!model) regenerationUnavailable = t("lib.media.regenerateModelGone");
+    else if (model.accessDenied?.image) {
+      regenerationUnavailable = modelAccessError(model.accessDenied.image, model).message;
+      regenerationFix = model.accessDenied.image === "key" ? "apiKeys" : "models";
+    } else if (!getModelProvider(model.providerId).isConfigured()) {
+      regenerationUnavailable = t("lib.models.providerNotConfigured");
+      regenerationFix = "apiKeys";
+    }
     else {
       const ids = [...new Set(recipe.inputImages.map(image => image.assetId))];
       if (await db.mediaAsset.count({ where: { id: { in: ids }, deletedAt: null } }) !== ids.length) regenerationUnavailable = t("lib.media.regenerateRefsGone");
@@ -62,5 +72,6 @@ export async function getMediaDetail(id: string) {
   return { id: asset.id, url: mediaUrl(id), mediaType: asset.mediaType, byteSize: asset.byteSize, kind: asset.kind, modelId: asset.modelId, description: asset.description, createdAt: asset.createdAt, generation: recipe,
     modelProvider, modelProviderName: providerNameOf(modelProvider ?? undefined) ?? modelProvider,
     sourceChat: source, references: references.map(ref => ({ messageId: ref.message.id, chat: ref.message.chat })), usedByGenerations: consumers.map(ref => ref.assetId),
-    messageReferenceCount: count._count.references, generationReferenceCount: count._count.usedByGenerations, regenerationUnavailable };
+    messageReferenceCount: count._count.references, generationReferenceCount: count._count.usedByGenerations,
+    regenerationUnavailable, ...(regenerationFix && { regenerationFix }) };
 }

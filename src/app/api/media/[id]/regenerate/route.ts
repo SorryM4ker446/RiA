@@ -14,6 +14,9 @@ async function POSTHandler(req: NextRequest, context: { params: Promise<{ id: st
     await requireLocalWorkspace(req);
     z.strictObject({ confirm: z.literal(true) }).parse(await readJsonBody(req, 16 * 1024));
     const detail = await getMediaDetail((await context.params).id);
+    if (detail.regenerationFix && detail.regenerationUnavailable) throw new ApiError({
+      code: "CONFIGURATION_ERROR", message: detail.regenerationUnavailable, details: { fix: detail.regenerationFix },
+    });
     if (detail.regenerationUnavailable || detail.generation?.type !== "image") throw new ApiError({ code: "CONFLICT", message: detail.regenerationUnavailable ?? t("api.media.regenerationParamsUnavailable") });
     const recipe = detail.generation;
     const inputs = recipe.inputImages.map(image => ({ url: mediaUrl(image.assetId), mediaType: image.mediaType }));

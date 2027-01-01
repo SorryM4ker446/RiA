@@ -174,6 +174,28 @@ test("OpenAI retains image usage and rejects ambiguous failures before fallback"
   assert.equal(responses.length, 0);
 });
 
+test("OpenAI does not store or repeat a billed image when its response also reports a failure", async t => {
+  await configureFallback(t);
+  const b64_json = (await png()).toString("base64");
+  const error = { type: "server_error", message: "Request failed" };
+  const usage = { cost: 0.029, input_tokens: 39, output_tokens: 24 };
+  const responses = [
+    Response.json({ error, data: [{ b64_json }], usage }),
+    Response.json({ data: [{ b64_json, error }], usage }),
+    Response.json({ status: "failed", data: [{ b64_json }], usage }),
+  ];
+  const calls = t.mock.method(globalThis, "fetch", async () => responses.shift()!);
+  const assets = await db.mediaAsset.count();
+  for (let i = 1; i <= 3; i++) {
+    await assert.rejects(generateStoredImage({ model, prompt: "sample" }, signal),
+      { code: "UPSTREAM_FAILED", message: translate("lib.media.chargedNoImage") });
+    assert.equal(calls.mock.callCount(), i);
+  }
+  assert.equal(await db.mediaAsset.count(), assets);
+  assert.equal(await db.modelRequest.count({ where: { status: "error", modelId: model.modelId,
+    inputTokens: 39, outputTokens: 24, costUsd: 0.029, costSource: "provider" } }), 3);
+});
+
 test("image receipts retain explicit prices for valid and undecodable outputs", async t => {
   await configureFallback(t);
   const b64_json = (await png()).toString("base64");

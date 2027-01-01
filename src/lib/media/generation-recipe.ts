@@ -15,6 +15,12 @@ export const openAIImageFields = {
 export const openAIImageOptions = z.strictObject({ ...openAIImageFields, aspectRatio: z.enum(["1:1", "3:2", "2:3"]).optional() });
 export type OpenAIImageOptions = z.infer<typeof openAIImageOptions>;
 
+/** These drafts bind a mask to a direct OpenAI model. A gateway with the
+ * same model ID can support ordinary image edits without these options. */
+export function supportsOpenAIImageOptions(model?: ModelRef | null): model is ModelRef & { providerId: "openai" } {
+  return model?.providerId === "openai";
+}
+
 const input = z.strictObject({ assetId: z.string().regex(ASSET_ID_PATTERN), mediaType: z.enum(["image/png", "image/jpeg", "image/webp", "image/gif"]) });
 
 // The provider is optional so recipes written before model references were

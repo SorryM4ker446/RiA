@@ -2,7 +2,7 @@ import { t } from "@/lib/locale";
 import { encodeImageMessage, type ModelMode, type UploadableFilePart } from "@/features/chat/page-utils";
 import { encodePersistedUserMessage } from "@/lib/ai/ui-message";
 import { attachmentValidationError, MEDIA_LIMITS } from "@/lib/media/limits";
-import type { OpenAIImageOptions } from "@/lib/media/generation-recipe";
+import { supportsOpenAIImageOptions, type OpenAIImageOptions } from "@/lib/media/generation-recipe";
 import { assetIdFromUrl } from "@/lib/media/message-codec";
 import type { UIMessage } from "ai";
 import type { ModelRef } from "@/lib/models/preferences-schema";
@@ -197,7 +197,7 @@ function useImageOptions(session: ConversationSession, model: ModelRef | null, a
       else session.setDraft({ ...draft, imageEdit: undefined });
       return;
     }
-    if (model?.providerId !== "openai") return;
+    if (!supportsOpenAIImageOptions(model)) return;
     if (options.maskIndex !== undefined && attachments[options.maskIndex]?.mediaType !== "image/png") return;
     session.setDraft({ ...draft, imageEdit: imageEditFor(model.modelId, attachments, options) });
   }

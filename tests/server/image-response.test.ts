@@ -111,6 +111,9 @@ test("a billed error or corrupt image records the charge without saving a broken
   const usage = { cost: 0.013 };
   const responses = [
     unavailable({ ...refusal, usage }),
+    Response.json({ ...refusal, data: [{ b64_json: testPng.toString("base64") }], usage }),
+    Response.json({ data: [{ b64_json: testPng.toString("base64"), ...refusal }], usage }),
+    Response.json({ status: "in_progress", data: [{ b64_json: testPng.toString("base64") }], usage }),
     Response.json({ data: [{ b64_json: testPng.subarray(0, 8).toString("base64") }], usage }),
     Response.json({ data: [{ b64_json: testPng.subarray(0, 50).toString("base64") }], usage }),
     Response.json({ data: [{ b64_json: testPng.toString("base64"), media_type: "image/jpeg" }], usage }),

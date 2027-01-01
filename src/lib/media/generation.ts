@@ -9,30 +9,25 @@ import { attemptAccess } from "@/lib/models/attempt-access";
 import { setupServerProxy } from "@/lib/server/proxy";
 import { resolveImageInputs } from "@/lib/media/messages";
 import { createMediaAsset, readMediaAsset, toMediaReference, validateMediaBytes } from "@/lib/media/storage";
-import type { GenerationRecipe } from "@/lib/media/generation-recipe";
-import { preferredModelFrom, getModelPreferences, withModelSettingsLock } from "@/lib/models/preferences";
+import { supportsOpenAIImageOptions, type GenerationRecipe } from "@/lib/media/generation-recipe";
+import { beforeLibrarySubmission, preferredModelFrom, getModelPreferences } from "@/lib/models/preferences";
 import { getModelProvider } from "@/lib/models/providers";
 import { ImageResponseError } from "@/lib/models/providers/types";
 import { libraryModel, modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
 import { beginModelAttempt } from "@/lib/models/call-controls";
+import { credentialRevision } from "@/lib/models/catalog-snapshot";
 import { MODEL_CALL_DEADLINE_MS } from "@/lib/models/call-deadlines";
-import { canFallback, recordModelAttempt, usageCost } from "@/lib/models/usage";
-import { enforceRateLimit } from "@/lib/server/rate-limit";
+import { canFallback, recordModelAttempt } from "@/lib/models/usage";
+import { admitImageRequest, imageBillingError } from "./image-attempt";
 import { imageConstraintError, MEDIA_LIMITS } from "./limits";
-
-function admitImageRequest(signal: AbortSignal) {
-  return withModelSettingsLock(async () => {
-    // A settings save cannot commit between reading the limit and charging the window.
-    const preferences = await getModelPreferences();
-    signal.throwIfAborted();
-    enforceRateLimit("image", preferences.callLimits.imageRequestsPerMinute);
-    return preferences;
-  });
-}
 
 export async function imageGenerationModels(referenceCount: number, requested?: ModelRef, allowFallback = true, settings?: Awaited<ReturnType<typeof getModelPreferences>>) {
   const preferences = settings ?? await getModelPreferences();
   const primary = preferredModelFrom(preferences, "image", requested);
+  // A missing credential is never permission to send the user's image to
+  // another connection, even if the old endpoint check is also unavailable.
+  if (!getModelProvider(primary.providerId).isConfigured()) throw new ApiError({
+    code: "CONFIGURATION_ERROR", message: t("lib.models.providerNotConfigured"), details: { fix: "apiKeys" } });
   const cached = libraryModel(preferences, "image", primary);
   if (!cached) throw new ApiError({ code: "CONFIGURATION_ERROR", message: `${t("lib.models.modelWord")} ${primary.modelId} ${t("lib.models.removedSuffix")}` });
   const incompatibility = (item: NonNullable<typeof cached>) =>
@@ -41,16 +36,11 @@ export async function imageGenerationModels(referenceCount: number, requested?: 
   const alternate = allowFallback ? preferences.image.fallback : null;
   const primaryKey = modelRefKey(primary);
   const alternateModel = alternate && modelRefKey(alternate) !== primaryKey ? libraryModel(preferences, "image", alternate) : null;
-  const fallback = alternateModel && !incompatibility(alternateModel) ? alternate : null;
+  const fallback = alternateModel && getModelProvider(alternateModel.providerId).isConfigured() && !incompatibility(alternateModel) ? alternate : null;
   const issue = incompatibility(cached);
   if (issue && !fallback) throw new ApiError({ code: "VALIDATION_ERROR", message: issue });
   const candidates: ModelRef[] = [...(issue ? [] : [primary]), ...(fallback ? [fallback] : [])];
-  // Credentials are the provider's own: a library entry from a provider this
-  // instance has no key for is a configuration problem, not a request to try
-  // some other provider's key against the same id.
-  const model = candidates[0];
-  if (!getModelProvider(model.providerId).isConfigured()) throw new ApiError({ code: "CONFIGURATION_ERROR", message: t("lib.models.providerNotConfigured") });
-  return { candidates, primaryKey, incompatibility };
+  return { candidates, primaryKey, incompatibility, primary };
 }
 
 export async function generateStoredImage(value: unknown, signal: AbortSignal, { allowFallback = true, background = false,
@@ -65,9 +55,11 @@ export async function generateStoredImage(value: unknown, signal: AbortSignal, {
   }
   const { quality, outputFormat, maskIndex } = body;
   const specific = Boolean(quality || outputFormat || maskIndex !== undefined);
-  const { candidates, primaryKey, incompatibility } = await imageGenerationModels(
+  const { candidates, primary, primaryKey, incompatibility } = await imageGenerationModels(
     assets.length + local.length - (maskIndex !== undefined ? 1 : 0), body.model, allowFallback && !specific, preferences);
-  if (specific && candidates[0].providerId !== "openai") {
+  const origin = { ref: primary, revision: credentialRevision(primary.providerId) };
+  const credentials = candidates.map(candidate => credentialRevision(candidate.providerId));
+  if (specific && !supportsOpenAIImageOptions(candidates[0])) {
     throw new ApiError({ code: "VALIDATION_ERROR", message: t("settings.gateway.unsupportedOptions") });
   }
   let model = candidates[0];
@@ -85,7 +77,8 @@ export async function generateStoredImage(value: unknown, signal: AbortSignal, {
     model = candidates[attempt];
     const usedFallback = modelRefKey(model) !== primaryKey;
     const started = Date.now();
-    const admission = await beginModelAttempt({ mode: "image", ref: model, prompt: body.prompt, fallback: usedFallback, source: "media", background, signal: callSignal });
+    const admission = await beginModelAttempt({ mode: "image", ref: model, prompt: body.prompt, fallback: usedFallback,
+      credential: credentials[attempt], fallbackFrom: usedFallback ? origin : undefined, source: "media", background, signal: callSignal });
     const rates = admission.rate;
     let measurement: ImageResponseError["measurement"] | undefined;
     try {
@@ -95,7 +88,10 @@ export async function generateStoredImage(value: unknown, signal: AbortSignal, {
       };
       callSignal.throwIfAborted();
       const generated = await generateImage({
-        model: getImageModel(model, validateModel, access.beforeSubmit), n: 1, abortSignal: callSignal, maxRetries: 0,
+        model: getImageModel(model, validateModel, async () => {
+          await access.beforeSubmit?.();
+          await beforeLibrarySubmission(admission.access, callSignal, validateModel);
+        }), n: 1, abortSignal: callSignal, maxRetries: 0,
         prompt: bytes.length ? { images: bytes, mask, ...(body.prompt ? { text: body.prompt } : {}) } : body.prompt,
         ...(specific ? { providerOptions: { openai: { ...(quality && { quality }), ...(outputFormat && { outputFormat }) } } } : {}),
         ...(body.aspectRatio ? { aspectRatio: body.aspectRatio } : {}),
@@ -110,21 +106,17 @@ export async function generateStoredImage(value: unknown, signal: AbortSignal, {
         throw new ImageResponseError(200, measurement, true);
       }
       output = generated.image;
-      await recordModelAttempt({ attemptId: admission.id, source: "media", mode: "image", modelId: model.modelId, modelProvider: model.providerId, started, usage: generated.usage, metadata: generated.providerMetadata, fallback: usedFallback, rate: rates });
+      await recordModelAttempt({ attemptId: admission.id, access: admission.access, source: "media", mode: "image", modelId: model.modelId, modelProvider: model.providerId, started, usage: generated.usage, metadata: generated.providerMetadata, fallback: usedFallback, rate: rates });
       break;
     } catch (error) {
       if (error instanceof ImageResponseError) measurement = error.measurement;
-      await recordModelAttempt({ attemptId: admission.id, source: "media", mode: "image", modelId: model.modelId, modelProvider: model.providerId,
+      await recordModelAttempt({ attemptId: admission.id, access: admission.access, source: "media", mode: "image", modelId: model.modelId, modelProvider: model.providerId,
         started, error: callSignal.aborted ? callSignal.reason : error, fallback: usedFallback,
         usage: measurement?.usage, metadata: measurement?.providerMetadata, rate: rates });
       callSignal.throwIfAborted();
       if (!access.canFallback()) throw error;
-      if (measurement && (usageCost("image", measurement.usage, measurement.providerMetadata).costUsd ?? 0) > 0) {
-        throw new ApiError({ code: "UPSTREAM_FAILED", message: t("lib.media.chargedNoImage") });
-      }
-      if (error instanceof ImageResponseError && error.billingUncertain) {
-        throw new ApiError({ code: "UPSTREAM_FAILED", message: t("lib.media.imageChargeUnknown") });
-      }
+      const billing = imageBillingError(error, measurement);
+      if (billing) throw billing;
       // A rejected key or a delisted model says so, and where to fix it, instead of "try again later".
       if (attempt + 1 === candidates.length || !canFallback(error, callSignal)) throw describeProviderFailure(error, providerNameOf(model.providerId));
     }

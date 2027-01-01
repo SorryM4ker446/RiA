@@ -28,7 +28,8 @@ test("restored masks require their original model and source, and never enter th
   const restored = snapshotDraft({ current: draftValue(session.getSnapshot().draft) })!;
   assert.deepEqual(imageDraftSelection(restored.imageEdit, restored.attachments, editor).options,
     { maskIndex: 1, aspectRatio: "3:2", quality: "high", outputFormat: "webp" });
-  for (const model of [null, { ...editor, modelId: "other" }, { ...editor, providerId: "openrouter" as const }]) {
+  for (const model of [null, { ...editor, modelId: "other" }, { ...editor, providerId: "openrouter" as const },
+    { ...editor, providerId: "gateway-10000000-0000-4000-8000-000000000001" as const }]) {
     assert.deepEqual(imageDraftSelection(restored.imageEdit, restored.attachments, model), { blocked: true, options: undefined });
   }
   assert.equal(session.queueDraft(), false);

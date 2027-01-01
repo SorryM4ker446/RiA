@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { openAIImageOptions, type OpenAIImageOptions } from "@/lib/media/generation-recipe";
+import { openAIImageOptions, supportsOpenAIImageOptions, type OpenAIImageOptions } from "@/lib/media/generation-recipe";
 import { MEDIA_LIMITS } from "@/lib/media/limits";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 import type { UploadableFilePart } from "./page-utils";
@@ -29,7 +29,7 @@ export function adjustImageEdit(edit: ImageEdit, before: UploadableFilePart[], a
 }
 
 export function imageDraftSelection(edit: ImageEdit | undefined, attachments: UploadableFilePart[], model: ModelRef | null) {
-  const modelId = model?.providerId === "openai" ? model.modelId : undefined;
+  const modelId = supportsOpenAIImageOptions(model) ? model.modelId : undefined;
   const mask = edit?.mask;
   const blocked = edit === null || !!mask && (modelId !== edit?.modelId || mask.index < 1 || mask.index >= MEDIA_LIMITS.referenceCount
     || !mask.original || mask.original !== attachments[0]?.url || attachments[mask.index]?.mediaType !== "image/png");
