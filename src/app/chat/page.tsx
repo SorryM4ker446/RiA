@@ -1,7 +1,7 @@
 "use client";
 import { useLocale } from "@/lib/locale/client";
 
-import { useRef, useState, useSyncExternalStore } from "react";
+import { Suspense, useRef, useState, useSyncExternalStore } from "react";
 import { useToastClearance } from "@/components/ui/toast";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -58,7 +58,7 @@ export default function ChatPage() {
   return (
     <SubagentsProvider chatId={chat.activeChatId} enabled={chat.messages.some(message => message.parts.some(part => part.type === "tool-runSubagent"))}>
     <main className="chat-workspace relative flex h-full min-h-0 w-full overflow-hidden" {...contextMenu.events}>
-      <ToolLessModelNotice {...chat} />
+      <Suspense fallback={null}><ToolLessModelNotice {...chat} /></Suspense>
       <section className="flex min-h-0 min-w-0 flex-1 flex-col">
         <Card className="chat-canvas relative flex h-full min-h-0 flex-col overflow-hidden rounded-none border-0 bg-transparent shadow-none">
           <ChatHeader {...chat} />

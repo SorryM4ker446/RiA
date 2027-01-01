@@ -9,8 +9,8 @@ import { LATE_AFTER_MS, pruneScheduledHistory } from "@/lib/scheduler/history";
 import { raiseNotice } from "@/lib/scheduler/notices";
 import { isTimeZone, nextCronOccurrence, parseCron, parseRunTime } from "@/lib/scheduler/cron";
 import { interfaceLocale, isWordedTemplate, wordTask, WORDED_TEMPLATES } from "@/lib/scheduler/task-wording";
-import { modelRefSchema, type ModelRef } from "@/lib/models/preferences-schema";
-import { modelInLibrary } from "@/lib/models/preferences";
+import { modelRefKey, modelRefSchema, type ModelRef } from "@/lib/models/preferences-schema";
+import { getModelPreferences, modelForCall } from "@/lib/models/preferences";
 import { assertSelectableWorkspace } from "@/lib/local-files/workspace";
 import { approvalRuleSchema, readApprovalRule, type ApprovalRule } from "@/lib/approvals/rules";
 import { readTaskEffort, readTaskNotify, taskEffortSchema, taskNotifySchema, taskNotifies, type TaskEffort, type TaskNotify } from "@/lib/scheduler/task-settings";
@@ -191,7 +191,7 @@ async function turnSettings(kind: string, patch: TurnSettings) {
   if (patch.reasoningEffort !== undefined) data.reasoningEffort = patch.reasoningEffort;
   if (patch.model !== undefined) {
     if (patch.model && kind !== "prompt") throw invalid("A built-in action uses no model");
-    if (patch.model && !(await modelInLibrary("chat", patch.model))?.modes.includes("chat")) throw invalid("Choose a model added for chat");
+    if (patch.model && !modelForCall(await getModelPreferences(), "chat", patch.model)) throw invalid("Choose a model added for chat");
     data.modelProvider = patch.model?.providerId ?? null;
     data.modelId = patch.model?.modelId ?? null;
   }
@@ -293,7 +293,9 @@ export async function updateTask(id: string, patch: TaskPatch, now = new Date())
   if (resumeTime && (resumeTime < now || (!movedInTime && usedOneTime(existing)))) {
     throw invalid("Choose a new time before switching this task on");
   }
-  const settings = await turnSettings(existing.kind, patch);
+  const previous = taskModel(existing);
+  const sameModel = previous && patch.model && modelRefKey(previous) === modelRefKey(patch.model);
+  const settings = await turnSettings(existing.kind, sameModel ? { ...patch, model: undefined } : patch);
   // A full form may echo the schedule while settlement advances the next
   // occurrence or disables a one-time task. Only persist actual changes.
   const toggled = patch.enabled !== undefined && patch.enabled !== existing.enabled;

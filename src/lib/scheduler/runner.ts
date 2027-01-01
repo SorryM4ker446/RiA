@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { settingsHref } from "@/lib/settings/sections";
 import { createAccountBackup } from "@/lib/backups/archive";
 import { isArchiveExtension, listBackupFiles } from "@/lib/backups/files";
-import { claimDueTask, claimTaskNow, completeTask, noteUnrecordedRun, releaseInterruptedTasks, taskNotice, TASK_LIMITS, withTaskOwnership, type ClaimedTask, type TaskOutcome } from "@/lib/scheduler/jobs";
+import { claimDueTask, claimTaskNow, completeTask, noteUnrecordedRun, releaseInterruptedTasks, taskModel, taskNotice, TASK_LIMITS, withTaskOwnership, type ClaimedTask, type TaskOutcome } from "@/lib/scheduler/jobs";
 import { raiseNotice } from "@/lib/scheduler/notices";
 import { runBackgroundDataOperation } from "@/lib/server/data-operations";
 import { ApiError } from "@/lib/server/api-error";
@@ -11,6 +11,7 @@ import { pruneScheduledHistory, scheduledErrorCode } from "@/lib/scheduler/histo
 import { isTaskTurnSettling } from "@/lib/chat/live-turns";
 import { reconcileTaskApproval, settleAnsweredApprovals } from "./approvals";
 import { admitBackgroundRun } from "@/lib/models/call-controls";
+import { preferredModelFrom, readPreferences } from "@/lib/models/preferences";
 import { interfaceLocale, wordTask } from "@/lib/scheduler/task-wording";
 import { announceConversationsChanged, announceSchedulerChange } from "@/lib/conversations/events";
 
@@ -75,6 +76,10 @@ async function admitTaskPrompt(task: ClaimedTask, newChatId: string | null, sign
   return db.$transaction(async tx => {
     signal.throwIfAborted();
     if (task.trigger === "scheduled" && !(await admitBackgroundRun(new Date(), tx)).admitted) return false;
+    // Resolve the live binding as the chat will, before committing the daily
+    // place or publishing a conversation for an unavailable model.
+    const binding = await tx.scheduledJob.findUniqueOrThrow({ where: { id: task.id }, select: { modelProvider: true, modelId: true } });
+    preferredModelFrom(await readPreferences(tx), "chat", taskModel(binding));
     if (chat) {
       const created = await tx.chat.create({ data: chat, select: { id: true } });
       const linked = await tx.scheduledJob.updateMany({

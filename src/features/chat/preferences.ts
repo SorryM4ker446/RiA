@@ -5,9 +5,9 @@ import { LEGACY_PANEL_VISIBILITY_STORAGE_KEY, PANEL_VISIBILITY_STORAGE_KEY, read
 import type { ChatScopedPreferences } from "@/features/chat/types";
 import { CHAT_PREFS_STORAGE_PREFIX } from "@/features/chat/types";
 import { settingsRequest } from "@/features/settings/api-client";
-import { isModelSelectable, modelChoiceLabels } from "@/features/models/model-label";
+import { isModelSelectable, modelAccessHint, modelChoiceLabels } from "@/features/models/model-label";
 import { imageModelUnavailable } from "@/lib/media/limits";
-import { activeModelMode, isModelModeAvailable, modelRefKey, providerIdSchema, type ModelLibraryItem, type ModelPreferences, type ModelRef } from "@/lib/models/preferences-schema";
+import { activeModelMode, isModelModeAvailable, modelAccessIssue, modelRefKey, providerIdSchema, type ModelAccessIssue, type ModelLibraryItem, type ModelPreferences, type ModelRef } from "@/lib/models/preferences-schema";
 
 export async function loadAccountChatDefaults(signal?: AbortSignal) {
   const { data, reviewInheritedQueue } = await settingsRequest<{ data: ModelPreferences; reviewInheritedQueue?: boolean }>("/api/models", { signal });
@@ -18,7 +18,7 @@ export async function loadAccountChatDefaults(signal?: AbortSignal) {
   };
 }
 
-export type ModelHint = { action: "add" | "choose" | null; text: string };
+export type ModelHint = { action: "add" | "choose" | null; text: string; rejected?: ModelAccessIssue };
 
 /** Only the active mode and the actual destination (including a template or
  * task override) can block this draft. An unread library is not an empty one. */
@@ -29,6 +29,12 @@ export function resolveComposerModel(
   if (!library) return {};
   const item = ref && library.find(entry => modelRefKey(entry) === modelRefKey(ref));
   if (item && isModelSelectable(item, mode)) return { available: item };
+  const rejected = modelAccessIssue(item, mode);
+  if (item && rejected && !item.unavailableModes?.includes(mode)) {
+    const choose = !fixedByTemplate && library.some(entry => isModelSelectable(entry, mode));
+    return { hint: { rejected, action: choose ? "choose" : null,
+      text: modelAccessHint(rejected, item.name) } };
+  }
   if (ref && mode === "chat" && fixedByTemplate) {
     return { hint: { action: null, text: tf("chat.modelHint.templateUnavailable", { model: item?.name ?? ref.modelId }) } };
   }

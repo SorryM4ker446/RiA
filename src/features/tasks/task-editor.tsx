@@ -23,6 +23,7 @@ import { localizeMessage, t, tf } from "@/lib/locale";
 import { useLocale } from "@/lib/locale/client";
 import { cronOfPreset, isTimeZone, localInputOf, parseCron, presetOfCron, tomorrowMorning, type SchedulePreset } from "@/lib/scheduler/cron";
 import { isModelModeAvailable, modelRefKey, type ModelLibraryItem, type ModelRef } from "@/lib/models/preferences-schema";
+import { useModelPreferencesVersion } from "@/features/models/preference-events";
 import { modelChoiceLabels } from "@/features/models/model-label";
 import { cn } from "@/lib/utils/cn";
 import { TASK_TEMPLATES, taskTemplate, type TaskTemplateId } from "@/features/tasks/task-templates";
@@ -52,21 +53,26 @@ function Row({ label, htmlFor, children }: { label: string; htmlFor?: string; ch
 
 /** What a task's model and folder are chosen from: the chat models and the granted folders. */
 function useTurnChoices() {
-  const [models, setModels] = useState<ModelLibraryItem[]>([]);
+  const [models, setModels] = useState<ModelLibraryItem[] | null>(null);
   const [defaultModel, setDefaultModel] = useState<ModelRef | null>(null);
   const [grants, setGrants] = useState<WorkspaceGrant[]>([]);
+  const modelVersion = useModelPreferencesVersion();
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
     // Either list may fail to load; the server checks every choice anyway.
-    void loadAccountChatDefaults().then(value => {
-      if (!active) return;
+    void loadAccountChatDefaults(controller.signal).then(value => {
+      if (controller.signal.aborted) return;
       setModels(value.library.filter(model => model.modes.includes("chat")));
       setDefaultModel(value.preferences.selectedChatModel);
     }).catch(() => undefined);
+    return () => controller.abort();
+  }, [modelVersion]);
+  useEffect(() => {
+    let active = true;
     void fetchGrants().then(list => { if (active && list) setGrants(list); });
     return () => { active = false; };
   }, []);
-  return { models, defaultModel, grants };
+  return { models: models ?? [], modelsLoaded: models !== null, defaultModel, grants };
 }
 
 /**
@@ -123,6 +129,7 @@ export function TaskEditor({ task, enable, template = "custom", saving, onSave, 
   const changed = useFormChanged([templateId, kind, title, prompt, timeZone, repeat, time, minute, dayOfWeek, dayOfMonth, cron, runAt, catchUp, model, folder, approvalRule, usesMemory, notify, effort]);
   useEffect(() => { onChanged?.(changed); }, [changed, onChanged]);
   const choiceLabel = modelChoiceLabels(choices.models, "chat");
+  const selectedModel = model === DEFAULT_MODEL ? null : parseModelRefValue(model);
   const defaultItem = choices.defaultModel && choices.models.find(item => modelRefKey(item) === modelRefKey(choices.defaultModel!));
   const defaultModelName = defaultItem ? choiceLabel(defaultItem) : choices.defaultModel?.modelId ?? null;
 
@@ -177,7 +184,7 @@ export function TaskEditor({ task, enable, template = "custom", saving, onSave, 
         ...(!task && (wordingTemplate === "dailyBrief" || wordingTemplate === "weeklySummary") ? { template: wordingTemplate } : {}),
         ...(kind === "prompt" ? {
           prompt: wording.prompt,
-          model: model === DEFAULT_MODEL ? null : parseModelRefValue(model),
+          model: selectedModel,
           workspaceGrantId: folder === NO_FOLDER ? null : folder,
           approvalRule, usesMemory, notify,
           reasoningEffort: effort === APP_EFFORT ? null : effort as TaskEffort,
@@ -210,8 +217,9 @@ export function TaskEditor({ task, enable, template = "custom", saving, onSave, 
     observer.observe(section);
     return () => observer.disconnect();
   }, [advanced]);
-  // A stored choice the lists no longer offer is still shown, as what it is, until it is changed.
-  const missingModel = model !== DEFAULT_MODEL && choices.models.length > 0 && !choices.models.some(item => modelRefKey(item) === model);
+  // Keep the current selection visible while loading. Only a completed
+  // library read, including an empty list, can show it as unavailable.
+  const missingModel = selectedModel && !choices.models.some(item => modelRefKey(item) === model) ? selectedModel.modelId : null;
   const missingFolder = folder !== NO_FOLDER && !choices.grants.some(grant => grant.id === folder);
   return (
     <form className="dialog-form" aria-busy={saving} onSubmit={event => { event.preventDefault(); void submit(); }}>
@@ -294,7 +302,7 @@ export function TaskEditor({ task, enable, template = "custom", saving, onSave, 
                 <Row label={t("tasks.field.model")} htmlFor={field("model")}>
                   <SelectField disabled={saving} id={field("model")} variant="ghost" size="sm" fluid className="max-w-60" value={model} onValueChange={setModel}>
                     <SelectOption value={DEFAULT_MODEL} disabled={!!defaultItem && !isModelModeAvailable(defaultItem, "chat")}>{defaultModelName ? `${t("tasks.model.default")} · ${defaultModelName}` : t("tasks.model.default")}</SelectOption>
-                    {missingModel && task?.model ? <SelectOption value={model} disabled>{tf("tasks.model.unavailable", { modelId: task.model.modelId })}</SelectOption> : null}
+                    {missingModel ? <SelectOption value={model} disabled>{choices.modelsLoaded ? tf("tasks.model.unavailable", { modelId: missingModel }) : missingModel}</SelectOption> : null}
                     {choices.models.map(item => <SelectOption key={modelRefKey(item)} value={modelRefKey(item)} disabled={!isModelModeAvailable(item, "chat")}>{choiceLabel(item)}</SelectOption>)}
                   </SelectField>
                 </Row>

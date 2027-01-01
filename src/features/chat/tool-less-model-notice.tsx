@@ -1,6 +1,8 @@
 "use client";
 
 import { useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { SETTINGS_PARAM } from "@/lib/settings/sections";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { t, tf } from "@/lib/locale";
 import { useLocale } from "@/lib/locale/client";
@@ -27,6 +29,9 @@ type Props = Pick<ChatState, "modelMode" | "selectedModelInfo" | "isLoadingPrefe
  */
 export function ToolLessModelNotice({ modelMode, selectedModelInfo, isLoadingPreferences, isModelMenuOpen, setIsModelMenuOpen, activeChat }: Props) {
   useLocale();
+  // A key change can invalidate a tool check while settings are still open.
+  // The choice belongs in chat, where its model picker is accessible.
+  const inSettings = useSearchParams().has(SETTINGS_PARAM);
   const [acknowledged, setAcknowledged] = useState<string[] | null>(null);
   const [changing, setChanging] = useState(false);
   const accepting = useRef(false);
@@ -46,7 +51,7 @@ export function ToolLessModelNotice({ modelMode, selectedModelInfo, isLoadingPre
   }
 
   return <AlertDialog
-    open={applies && !answered && !isModelMenuOpen && !changing}
+    open={!inSettings && applies && !answered && !isModelMenuOpen && !changing}
     onOpenChange={next => {
       if (!next && !accepting.current && !fixedByTemplate) setChanging(true);
       accepting.current = false;

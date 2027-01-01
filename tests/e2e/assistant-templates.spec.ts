@@ -79,6 +79,57 @@ test("a template can save workspace reading without enabling terminal commands o
   await page.screenshot({ path: test.info().outputPath("workspace-read-template.png"), animations: "disabled" });
 });
 
+test("saving a template preserves a newer model refusal received while refreshing the list", async ({ page, app }) => {
+  const modelId = "anthropic/claude-opus-4.6";
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: modelId }, ["chat"]);
+  await page.goto(`${app.origin}/assistants`);
+  await page.getByRole("button", { name: "新建模板", exact: true }).click();
+  await page.getByLabel("模板名称", { exact: true }).fill("整理会议记录");
+  await page.getByLabel("助理指令", { exact: true }).fill("汇总会议结论。");
+  const selection = page.getByLabel("绑定聊天模型");
+  await selection.click();
+  await page.getByRole("option", { name: "Claude Opus Offline · openrouter", exact: true }).click();
+
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let listReady = false, denied = false;
+  await page.route("**/api/assistants", async route => {
+    if (route.request().method() !== "GET" || listReady) return route.continue();
+    const response = await route.fetch();
+    listReady = true;
+    await gate;
+    await route.fulfill({ response });
+  });
+  await page.route("**/api/models", async route => {
+    const rejected = denied;
+    const response = await route.fetch();
+    const json = await response.json();
+    if (rejected) json.data.library.find((row: { modelId: string }) => row.modelId === modelId).accessDenied = { chat: "model" };
+    await route.fulfill({ response, json });
+  });
+  const refreshModels = () => page.evaluate(() => window.dispatchEvent(new Event("ria:model-preferences-changed")));
+  const saved = page.waitForResponse(response => response.url().endsWith("/api/assistants") && response.request().method() === "POST");
+  try {
+    await page.getByRole("button", { name: "保存模板", exact: true }).click();
+    await expect.poll(() => listReady).toBe(true);
+    denied = true;
+    await refreshModels();
+    await expect(selection).toContainText("当前密钥无权使用");
+  } finally { release(); }
+  const { data } = await (await saved).json();
+  const card = page.getByTestId(`assistant-template-${data.id}`);
+  await expect(card).toContainText("整理会议记录");
+  await chooseRowAction(page, card, "编辑");
+  await expect(selection).toContainText("当前密钥无权使用");
+  await selection.click();
+  await expect(page.getByRole("option", { name: /Claude Opus Offline.*当前密钥无权使用/ })).toBeDisabled();
+  await page.keyboard.press("Escape");
+  denied = false;
+  await refreshModels();
+  await expect(selection).toHaveText("Claude Opus Offline · openrouter");
+});
+
 test("template editing, copying and deletion preserve conversation snapshots across service restart", { tag: "@integration" }, async ({ page, app }) => {
   const errors: string[] = []; page.on("pageerror", error => errors.push(error.message));
   const consoleErrors: string[] = []; page.on("console", message => { if (message.type() === "error") consoleErrors.push(message.text()); });

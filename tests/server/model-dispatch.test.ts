@@ -10,14 +10,26 @@ import { createTestDatabase } from "../helpers/database";
 import { seedTestModelPreferences, CHAT_MODEL_REF } from "../helpers/model-library";
 
 const cleanup = createTestDatabase();
+process.env.OPENROUTER_API_KEY = "offline-router";
+process.env.DEEPSEEK_API_KEY = "offline-deepseek";
 const { db } = await import("@/db");
 const { observeLanguageModel } = await import("@/lib/models/observe-language");
+const { getModelProvider } = await import("@/lib/models/providers");
 const { createDeepSeekChatModel } = await import("@/lib/models/providers/deepseek-chat");
 const { slotUsage } = await import("@/lib/models/call-slots");
 const DEEPSEEK_REF = { providerId: "deepseek", modelId: "deepseek-v4-pro" } as const;
+const connections = (["chat-completions", "responses"] as const).map((protocol, i) => ({
+  id: `gateway-00000000-0000-0000-0000-00000000000${i}` as const, modelId: "example",
+  protocol, name: "Fixture", apiKey: "offline-fixture", baseURL: "https://example.invalid/v1", revision: "initial",
+  checks: { basic: true, stream: true, tools: true, result: true, image: false },
+}));
+const gatewayRefs = connections.map(({ id: providerId, modelId }) => ({ providerId, modelId }));
 before(async () => {
+  process.env.RIA_MODEL_GATEWAYS = JSON.stringify(connections);
   const settings = await seedTestModelPreferences(db);
-  settings.library = [...settings.library, { ...settings.library[0], ...DEEPSEEK_REF, modes: ["chat"], supportsTools: true }];
+  settings.library = [...settings.library, ...[DEEPSEEK_REF, ...gatewayRefs].map(ref => ({
+    ...settings.library[0], ...ref, modes: ["chat" as const], supportsTools: true,
+  }))];
   await db.workspacePreference.update({ where: { id: "local" }, data: { settings } });
 });
 after(async () => { await db.$disconnect(); cleanup(); });
@@ -32,9 +44,8 @@ const finish = (unified: LanguageModelV3FinishReason["unified"], raw?: string) =
   type: "finish" as const, finishReason: { unified, raw }, usage,
 });
 
-function request(provider: Parameters<typeof observeLanguageModel>[0]) {
+function request(provider: Parameters<typeof observeLanguageModel>[0], ref = CHAT_MODEL_REF) {
   const reviewed: number[] = [], written: number[] = [], active: number[] = [];
-  const ref = provider.provider === "deepseek" ? DEEPSEEK_REF : CHAT_MODEL_REF;
   const model = observeLanguageModel(provider, ref, () => provider);
   const tools = { write: tool({
     inputSchema: z.object({ n: z.number() }),
@@ -197,6 +208,78 @@ const delta = (index: number, input: string, start = true) => start
   ? { index, id: "same-id", type: "function", function: { name: "write", arguments: input } }
   : { index, function: { arguments: input } };
 
+function refusedOutput(id: string, responses: boolean, streaming: boolean, action: boolean) {
+  const head = { id: "r1", model: id, created_at: 1234567890 };
+  const refusal = "Declined.";
+  if (!responses) {
+    const message = { role: "assistant", content: "Intro. ", refusal, ...(action && { tool_calls: [delta(0, '{"n":1}')] }) };
+    const response = { ...head, choices: [{ index: 0, ...(streaming ? { delta: message } : { message }),
+      finish_reason: action ? "tool_calls" : "length" }], usage: { prompt_tokens: 11, completion_tokens: 5, total_tokens: 16 } };
+    return streaming ? eventStream([response]) : Response.json(response);
+  }
+  const output = [
+    ...(action ? [{ type: "function_call", id: "fc_a", call_id: "call_a", name: "write", arguments: '{"n":1}', status: "completed" }] : []),
+    { type: "message", id: "msg_a", role: "assistant", status: "completed", content: [{ type: "refusal", refusal }] },
+  ];
+  const response = { ...head, output, status: action ? "completed" : "incomplete", usage: { input_tokens: 11, output_tokens: 5 },
+    ...(!action && { incomplete_details: { reason: "max_output_tokens" } }) };
+  if (!streaming) return Response.json(response);
+  return eventStream([
+    { type: "response.created", response: { ...head, status: "in_progress", output: [] } },
+    ...output.flatMap((item, output_index) => [
+      { type: "response.output_item.added", output_index, item: { ...item, status: "in_progress",
+        ...(item.type === "message" ? { content: [] } : { arguments: "" }) } },
+      { type: "response.output_item.done", output_index, item },
+    ]),
+    { type: "response." + response.status, response },
+  ]);
+}
+
+for (const ref of [CHAT_MODEL_REF, DEEPSEEK_REF, ...gatewayRefs]) for (const streaming of [true, false]) {
+  for (const action of [true, false]) {
+    test(ref.providerId + (streaming ? " stream" : " generation") + " honors a structured refusal over " + (action ? "an action" : "a length stop"), async t => {
+      const adapter = getModelProvider(ref.providerId);
+      await db.modelRequest.deleteMany();
+      const fetch = t.mock.method(globalThis, "fetch", async () => refusedOutput(ref.modelId, adapter.protocol === "responses", streaming, action));
+      const { reviewed, written, options } = request(adapter.createChatModel(ref.modelId), ref);
+      const result = streaming ? streamText(options) : await generateText(options);
+      if ("consumeStream" in result) await result.consumeStream();
+      assert.deepEqual(reviewed, []);
+      assert.deepEqual(written, []);
+      assert.equal(fetch.mock.callCount(), 1);
+      assert.equal(await result.finishReason, "content-filter");
+      assert.equal(await result.text, adapter.protocol === "responses" ? "Declined." : "Intro. Declined.");
+      assert.equal(await db.modelRequest.count({ where: { inputTokens: 11, outputTokens: 5 } }), 1);
+    });
+  }
+}
+
+test("a refusal first reported in an incomplete Responses receipt prevents automatic continuation", async t => {
+  const ref = gatewayRefs.find(item => getModelProvider(item.providerId).protocol === "responses")!;
+  const adapter = getModelProvider(ref.providerId);
+  await db.modelRequest.deleteMany();
+  const head = { id: "r1", model: ref.modelId, created_at: 1234567890 };
+  const message = { type: "message", id: "msg_a", role: "assistant", status: "completed",
+    content: [{ type: "output_text", text: "Intro. ", annotations: [] }] };
+  const refusal = { ...message, id: "msg_b", status: "incomplete", content: [{ type: "refusal", refusal: "Declined." }] };
+  const fetch = t.mock.method(globalThis, "fetch", async () => eventStream([
+    { type: "response.created", response: { ...head, status: "in_progress", output: [] } },
+    { type: "response.output_item.added", output_index: 0, item: { ...message, status: "in_progress", content: [] } },
+    { type: "response.output_item.done", output_index: 0, item: message },
+    { type: "response.incomplete", response: { ...head, status: "incomplete", output: [message, refusal],
+      incomplete_details: { reason: "max_output_tokens" }, usage: { input_tokens: 11, output_tokens: 5 } } },
+  ]));
+  const { reviewed, written, options } = request(adapter.createChatModel(ref.modelId), ref);
+  const result = streamText(options);
+  await result.consumeStream();
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(await result.finishReason, "content-filter");
+  assert.match(await result.text, /^Intro\. /);
+  assert.deepEqual(reviewed, []);
+  assert.deepEqual(written, []);
+  assert.equal(await db.modelRequest.count({ where: { inputTokens: 11, outputTokens: 5 } }), 1);
+});
+
 for (const ref of [CHAT_MODEL_REF, DEEPSEEK_REF]) for (const streaming of [true, false]) {
   test(ref.providerId + (streaming ? " stream" : " generation") + " requires a name for every action before releasing the batch", async () => {
     for (const name of ["", "  ", "write"]) {
@@ -214,7 +297,7 @@ for (const ref of [CHAT_MODEL_REF, DEEPSEEK_REF]) for (const streaming of [true,
       const provider = ref.providerId === "deepseek"
         ? createDeepSeekChatModel({ modelId: ref.modelId, getApiKey: () => "offline-test", fetch })
         : createOpenRouter({ apiKey: "offline-test", fetch })(ref.modelId);
-      const { reviewed, written, options } = request(provider);
+      const { reviewed, written, options } = request(provider, ref);
       const result = streaming ? streamText(options) : await generateText(options);
       if ("consumeStream" in result) await result.consumeStream();
       assert.deepEqual(reviewed, valid ? [1, 2] : []);
@@ -264,7 +347,12 @@ test("encrypted reasoning ends retry eligibility and still permits a text contin
     })(CHAT_MODEL_REF.modelId);
     const { options: { model } } = request(provider);
     if (interrupted) {
-      await assert.rejects(async () => model.doStream({ prompt }), { message: "Interrupted" });
+      await assert.rejects(async () => model.doStream({ prompt }), error => {
+        assert.equal((error as { statusCode?: number }).statusCode, 503);
+        assert.ok(error instanceof Error);
+        assert.doesNotMatch(error.message, /Interrupted|opaque/);
+        return true;
+      });
       assert.equal(requests, 1);
     } else {
       let text = "";
@@ -353,7 +441,7 @@ test("a partial DeepSeek action cannot be replayed before a name or preview arri
         return new Response(first + last, { headers: { "Content-Type": "text/event-stream" } });
       },
     });
-    const { options, reviewed, written } = request(provider);
+    const { options, reviewed, written } = request(provider, DEEPSEEK_REF);
     const errors: unknown[] = [];
     const result = streamText({ ...options, onError({ error }) { errors.push(error); } });
     await result.consumeStream();
@@ -477,7 +565,7 @@ test("an unknown DeepSeek finish does not record a partial answer as a successfu
           })
           : Response.json({ choices: [{ index: 0, message, finish_reason }] }),
       });
-      const { options } = request(provider);
+      const { options } = request(provider, DEEPSEEK_REF);
       if (streaming) await streamText(options).consumeStream();
       else await generateText(options);
       const attempts = await db.modelRequest.findMany();

@@ -1,6 +1,7 @@
 import { db } from "@/db";
 import { ApiError } from "@/lib/server/api-error";
-import { modelInLibrary } from "@/lib/models/preferences";
+import { modelForCall, readPreferences } from "@/lib/models/preferences";
+import { modelRefKey, savedLibraryModel } from "@/lib/models/preferences-schema";
 import { resolveToolListing } from "@/tools/directory";
 import { assistantConfigSchema, isDefaultAssistantId, type AssistantConfig, type AssistantTemplate, type AssistantSnapshot } from "./schema";
 import { DEFAULT_ASSISTANTS } from "./defaults";
@@ -21,17 +22,21 @@ export async function resolveAssistant(id: string, tx: Prisma.TransactionClient 
   const row = await tx.assistantTemplate.findUnique({ where: { id } });
   if (!row) throw new ApiError({ code: "NOT_FOUND", message: t("errors.assistantTemplateDoesNotExistOrWasDeleted") });
   const config = assistantConfigSchema.parse(row.config);
-  if (tx === db && config.model && !await modelInLibrary("chat", config.model)) throw new ApiError({ code: "CONFIGURATION_ERROR", message: t("errors.theTemplateSAssignedModelWasRemovedUpdate") });
+  if (config.model && !modelForCall(await readPreferences(tx), "chat", config.model)) throw new ApiError({ code: "CONFIGURATION_ERROR", message: t("errors.theTemplateSAssignedModelWasRemovedUpdate") });
   return { ...config, templateId: row.id, templateRevision: row.revision };
 }
 export async function saveAssistant(input: AssistantConfig, id?: string, revision?: number) {
   const config = assistantConfigSchema.parse(input);
   if ((await Promise.all(config.tools.map(resolveToolListing))).some(tool => !tool)) throw new ApiError({ code: "VALIDATION_ERROR", message: t("errors.theTemplateContainsUnsupportedTools") });
-  if (config.model && !await modelInLibrary("chat", config.model)) throw new ApiError({ code: "VALIDATION_ERROR", message: t("errors.onlyChatModelsAlreadyInYourLibraryCan") });
   return db.$transaction(async tx => {
+    const row = id ? await tx.assistantTemplate.findUnique({ where: { id } }) : null;
+    if (id && !row) throw new ApiError({ code: "NOT_FOUND", message: t("errors.assistantTemplateDoesNotExistOrWasDeleted") });
+    if (config.model) {
+      const previous = row && assistantConfigSchema.parse(row.config).model;
+      const lookup = previous && modelRefKey(previous) === modelRefKey(config.model) ? savedLibraryModel : modelForCall;
+      if (!lookup(await readPreferences(tx), "chat", config.model)) throw new ApiError({ code: "VALIDATION_ERROR", message: t("errors.onlyChatModelsAlreadyInYourLibraryCan") });
+    }
     if (id) {
-      const row = await tx.assistantTemplate.findUnique({ where: { id } });
-      if (!row) throw new ApiError({ code: "NOT_FOUND", message: t("errors.assistantTemplateDoesNotExistOrWasDeleted") });
       const changed = await tx.assistantTemplate.updateMany({ where: { id, revision }, data: { config, revision: { increment: 1 } } });
       if (!changed.count) throw new ApiError({ code: "CONFLICT", message: t("errors.theTemplateWasChangedByAnotherOperationRefresh") });
       return tx.assistantTemplate.findUniqueOrThrow({ where: { id } });

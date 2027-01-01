@@ -1,4 +1,5 @@
 "use client";
+import { useModelPreferencesVersion } from "@/features/models/preference-events";
 import { useLocale } from "@/lib/locale/client";
 
 import { t, tf, localizeMessage } from "@/lib/locale";
@@ -41,34 +42,56 @@ export default function AssistantsPage() {
   const mayDiscard = useConfirmDiscard();
   const toast = useToast();
   const openConversation = useOpenConversation();
-  const [templates, setTemplates] = useState<AssistantTemplate[]>([]);
-  const [models, setModels] = useState<ModelLibraryItem[]>([]);
+  const [templates, setTemplates] = useState<AssistantTemplate[] | null>(null);
+  const [models, setModels] = useState<ModelLibraryItem[] | null>(null);
   const [tools, setTools] = useState<ToolCatalogItem[]>([]);
   const [editing, setEditing] = useState<AssistantTemplate | null>(null);
   const [config, setConfig] = useState(initialConfig);
   const [collections, setCollections] = useState("");
   const [editorOpen, setEditorOpen] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [retry, setRetry] = useState(0);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [templateError, setError] = useState("");
+  const [modelError, setModelError] = useState("");
+  const error = templateError || modelError;
+  const loading = !templates || !models;
   const mutation = useRef(false);
   const editorTrigger = useRef<HTMLElement | null>(null);
+  const modelVersion = useModelPreferencesVersion();
 
-  async function load(signal?: AbortSignal) {
-    const [assistants, preferences, catalog] = await Promise.all([
-      chatApi.listAssistants(signal), request<{ data: { library: ModelLibraryItem[] } }>("/api/models", { signal }),
-      request<{ data: ToolCatalogItem[] }>("/api/tools?mode=chat", { signal }),
-    ]);
-    if (signal?.aborted) return;
-    setTemplates(assistants.data);
-    setModels(preferences.data.library.filter(item => item.modes.includes("chat")));
-    setTools(catalog.data);
+  async function refreshTemplates() {
+    setTemplates((await chatApi.listAssistants()).data);
+  }
+  function retryLoad() {
+    setError(""); setModelError("");
+    setTemplates(null); setModels(null);
+    setRetry(value => value + 1);
   }
   useEffect(() => {
     const controller = new AbortController();
-    load(controller.signal).catch(error => { if (!controller.signal.aborted) setError(error.message); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    const { signal } = controller;
+    Promise.all([
+      chatApi.listAssistants(signal),
+      request<{ data: ToolCatalogItem[] }>("/api/tools?mode=chat", { signal }),
+    ]).then(([assistants, catalog]) => {
+      if (signal.aborted) return;
+      setTemplates(assistants.data);
+      setTools(catalog.data);
+    }).catch(error => { if (!signal.aborted) setError(error.message); });
     return () => controller.abort();
-  }, []);
+  }, [retry]);
+  // A model access change can arrive while a template save is settling.
+  // Neither request may publish an older snapshot of the other's data.
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    request<{ data: { library: ModelLibraryItem[] } }>("/api/models", { signal }).then(preferences => {
+      if (signal.aborted) return;
+      setModels(preferences.data.library.filter(item => item.modes.includes("chat")));
+      setModelError("");
+    }).catch(error => { if (!signal.aborted) setModelError(error.message); });
+    return () => controller.abort();
+  }, [modelVersion, retry]);
 
   async function run(operation: () => Promise<void>) {
     if (mutation.current) return;
@@ -110,13 +133,13 @@ export default function AssistantsPage() {
         body: JSON.stringify(editing ? { revision: editing.revision, config: parsed.data } : parsed.data),
       });
       toast(t("ui.assistants.templateSavedExistingConversationsRetainTheir"));
-      try { await load(); } catch { setError(t("ui.assistants.templateSavedButRefreshingTheList")); }
+      try { await refreshTemplates(); } catch { setError(t("ui.assistants.templateSavedButRefreshingTheList")); }
       setEditorOpen(false);
     });
   }
 
   // Deleted defaults can be put back; the ones still present keep their edits.
-  const missingDefaults = DEFAULT_ASSISTANTS.filter(preset => !templates.some(template => template.id === preset.id)).length;
+  const missingDefaults = DEFAULT_ASSISTANTS.filter(preset => !templates?.some(template => template.id === preset.id)).length;
   const restoreDefaults = () => void run(async () => {
     const result = await request<{ data: AssistantTemplate[]; restored: string[] }>("/api/assistants/defaults", { method: "POST" });
     setTemplates(result.data);
@@ -125,9 +148,9 @@ export default function AssistantsPage() {
 
   return <main className="page-container mx-auto flex w-full max-w-5xl flex-col gap-5">
     <PageHeader title={t("ui.assistants.assistantTemplates")} description={t("ui.assistants.saveInstructionsToolsAndKnowledgeScopes")} actions={<Button id="new-template" size="sm" disabled={busy || loading} onClick={event => { editorTrigger.current = event.currentTarget; select(null); }}><Plus data-icon="inline-start" />{t("ui.assistants.newTemplate")}</Button>} />
-    <Reveal className="-mt-5">{error && !editorOpen ? <p role="alert" className="mt-5 flex flex-wrap items-center gap-2 rounded-lg bg-destructive/5 p-3 text-sm text-destructive shadow-hairline">{localizeMessage(error)} <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(() => load())}>{t("conversations.refreshList")}</Button></p> : null}</Reveal>
-    {loading ? <div role="status" aria-label={t("ui.assistants.loadingTemplates")} className="flex flex-col gap-2">{[0, 1, 2].map(key => <Skeleton key={key} className="h-20 rounded-xl" />)}</div> : null}
-    {[true, false].map(builtin => {
+    <Reveal className="-mt-5">{error && !editorOpen ? <p role="alert" className="mt-5 flex flex-wrap items-center gap-2 rounded-lg bg-destructive/5 p-3 text-sm text-destructive shadow-hairline">{localizeMessage(error)} <Button size="sm" variant="ghost" disabled={busy} onClick={retryLoad}>{t("conversations.refreshList")}</Button></p> : null}</Reveal>
+    {loading && !error ? <div role="status" aria-label={t("ui.assistants.loadingTemplates")} className="flex flex-col gap-2">{[0, 1, 2].map(key => <Skeleton key={key} className="h-20 rounded-xl" />)}</div> : null}
+    {!loading && [true, false].map(builtin => {
       const group = templates.filter(template => template.builtin === builtin);
       const restorable = builtin && !loading && missingDefaults > 0;
       if (!group.length && !restorable) return null;
@@ -157,7 +180,7 @@ export default function AssistantsPage() {
                   toast(tf("ui.assistants.copiedInstructionsFor", { v0: name }));
                 })}><Copy aria-hidden="true" />{t("ui.assistants.copyAssistantInstructions")}</DropdownMenuItem>
               </DropdownMenuGroup>
-              <DropdownMenuSeparator /><DropdownMenuItem variant="destructive" onSelect={async () => { if (await confirm({ title: t("ui.confirm.deleteAssistant"), description: tf("ui.assistants.deleteExistingConversationsWillRetainTheir", { v0: name }), action: t("ui.confirm.delete"), destructive: true })) void run(async () => { await request(`/api/assistants/${encodeURIComponent(template.id)}?confirm=true&revision=${template.revision}`, { method: "DELETE" }); await animateRemoval(template.id, load); toast(t("ui.assistants.templateDeletedExistingConversationSnapshotsWere")); }); }}><Trash2 aria-hidden="true" />{t("documents.delete")}</DropdownMenuItem>
+              <DropdownMenuSeparator /><DropdownMenuItem variant="destructive" onSelect={async () => { if (await confirm({ title: t("ui.confirm.deleteAssistant"), description: tf("ui.assistants.deleteExistingConversationsWillRetainTheir", { v0: name }), action: t("ui.confirm.delete"), destructive: true })) void run(async () => { await request(`/api/assistants/${encodeURIComponent(template.id)}?confirm=true&revision=${template.revision}`, { method: "DELETE" }); await animateRemoval(template.id, refreshTemplates); toast(t("ui.assistants.templateDeletedExistingConversationSnapshotsWere")); }); }}><Trash2 aria-hidden="true" />{t("documents.delete")}</DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
         </article>; })}</div>
@@ -167,7 +190,7 @@ export default function AssistantsPage() {
       <DialogContent className="dialog-wide" onCloseAutoFocus={event => { event.preventDefault(); const target = editorTrigger.current; (target?.isConnected ? target : document.getElementById("new-template"))?.focus(); }}>
         <DialogHeader title={editing ? tf("ui.assistants.edit", { v0: assistantText(editing.id, editing.config).name }) : t("ui.assistants.newCustomTemplate")} description={t("ui.assistants.savedIndependentlyWhenAppliedToA")} />
         <Reveal className="-mt-4">{error ? <p role="alert" className="mt-4 rounded-lg bg-destructive/5 p-3 text-sm text-destructive shadow-hairline">{localizeMessage(error)}</p> : null}</Reveal>
-        <TemplateEditor config={config} setConfig={setConfig} collections={collections} setCollections={setCollections} models={models} tools={tools} disabled={busy || loading} busy={busy} onSubmit={save} onCancel={() => void closeEditor()} />
+        <TemplateEditor config={config} setConfig={setConfig} collections={collections} setCollections={setCollections} models={models ?? []} tools={tools} disabled={busy || loading} busy={busy} onSubmit={save} onCancel={() => void closeEditor()} />
       </DialogContent>
     </Dialog>
   </main>;

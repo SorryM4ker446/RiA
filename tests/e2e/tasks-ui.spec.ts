@@ -360,6 +360,47 @@ test("a task still worded as a template follows the interface language, and one 
   expect(app.providerCalls).toEqual([]);
 });
 
+test("the task editor distinguishes a pending model read from an empty library and tracks the current draft", async ({ page, app }) => {
+  await openWorkspace(page, app.origin);
+  await configureTaskModels(page);
+  const saved = { providerId: "openrouter", modelId: "anthropic/claude-opus-4.6" };
+  const draft = { providerId: "openrouter", modelId: "google/gemini-3-flash-preview" };
+  const title = "Review notes";
+  const created = await browserApi(page, "/api/tasks", "POST", {
+    kind: "prompt", title, prompt: "Review the notes.", model: saved, enabled: false, timeZone: "UTC",
+  });
+  expect(created.status).toBe(201);
+  async function changeLibrary(action: "add" | "remove", model: typeof saved) {
+    expect((await browserApi(page, "/api/models/library", "POST", { action, model })).status).toBe(200);
+  }
+  const refresh = () => page.evaluate(() => window.dispatchEvent(new Event("ria:model-preferences-changed")));
+  await changeLibrary("remove", saved);
+  await changeLibrary("remove", draft);
+  await page.goto(`${app.origin}/tasks`);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/models", async route => { await gate; await route.continue(); });
+  const editor = page.getByRole("dialog", { name: "Edit task", exact: true });
+  const picker = editor.getByRole("combobox", { name: "Model", exact: true });
+  try {
+    await rowAction(page, title, "Edit");
+    await editor.getByRole("button", { name: "Advanced", exact: true }).click();
+    await expect(picker).toHaveText(saved.modelId);
+  } finally { release(); }
+  await expect(picker).toHaveText(`${saved.modelId} (unavailable)`);
+  await changeLibrary("add", saved);
+  await changeLibrary("add", draft);
+  await refresh();
+  await expect(picker).toHaveText("Claude Opus Offline");
+  await chooseOption(picker, "Gemini Flash Offline");
+  await changeLibrary("remove", draft);
+  await refresh();
+  const unavailable = `${draft.modelId} (unavailable)`;
+  await expect(picker).toHaveText(unavailable);
+  await picker.click();
+  await expect(page.getByRole("option", { name: unavailable, exact: true })).toBeDisabled();
+});
+
 test("a task's conversation keeps the general assistant, and its model picker changes the task's model", async ({ page, app }) => {
   await openWorkspace(page, app.origin);
   await configureTaskModels(page);

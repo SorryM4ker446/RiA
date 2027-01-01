@@ -11,6 +11,9 @@ import { conversationState, useConversationStore } from "@/features/chat/convers
 import { conversationHref, openConversationFromHref } from "@/features/chat/open-conversation";
 import { sendChatCommand } from "@/features/commands/chat-commands";
 import { useOpenSettings } from "@/features/settings/settings-context";
+import { modelAccessHint } from "@/features/models/model-label";
+import type { ModelAccessIssue } from "@/lib/models/preferences-schema";
+import { useDesktopRuntime } from "@/lib/use-desktop-runtime";
 import { taskTitle, type TaskView } from "@/features/tasks/task-client";
 import { onModelPreferencesChanged } from "@/features/models/preference-events";
 import { useRefreshOnReturn } from "@/lib/use-refresh-on-return";
@@ -48,7 +51,8 @@ export default function HomePage() {
   // Keep the prerendered page independent of build time and the server's time zone.
   const [now, setNow] = useState<Date | null>(null);
   const [question, setQuestion] = useState("");
-  const [chatDefault, setChatDefault] = useState<{ hasModel: boolean; canChoose?: boolean } | null>(null);
+  const [chatDefault, setChatDefault] = useState<{ hasModel: boolean; canChoose?: boolean; rejected?: ModelAccessIssue; model?: string } | null>(null);
+  const configureKey = useDesktopRuntime() && chatDefault?.rejected === "unconfigured";
   const hasModel = chatDefault?.hasModel;
   const [tasks, setTasks] = useState<TaskView[]>([]);
   const [notices, setNotices] = useState<Notice[]>([]);
@@ -175,8 +179,11 @@ export default function HomePage() {
 
         {hasModel === false ? (
           <div className="home-setup" role="note">
-            <span>{t(chatDefault?.canChoose ? "chat.modelHint.choose" : "home.today.noModel")}</span>
-            <Button size="sm" onClick={() => openSettings("models")}>{t(chatDefault?.canChoose ? "chat.modelHint.chooseAction" : "home.today.addModel")}</Button>
+            <span className="min-w-0 wrap-anywhere">{chatDefault?.rejected
+              ? modelAccessHint(chatDefault.rejected, chatDefault.model ?? "")
+              : t(chatDefault?.canChoose ? "chat.modelHint.choose" : "home.today.noModel")}</span>
+            <Button size="sm" onClick={() => configureKey ? openSettings("services", "service-keys") : openSettings("models")}>{t(configureKey ? "models.access.configure" : chatDefault?.rejected ? "models.access.manage"
+              : chatDefault?.canChoose ? "chat.modelHint.chooseAction" : "home.today.addModel")}</Button>
           </div>
         ) : (
           <form className="home-ask" onSubmit={ask}>

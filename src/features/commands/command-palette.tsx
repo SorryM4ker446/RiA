@@ -14,6 +14,7 @@ import { settingsSections } from "@/features/settings/settings-overlay";
 import { conversationsApi, type Conversation } from "@/features/conversations/api-client";
 import { sendChatCommand, type ChatCommand } from "@/features/commands/chat-commands";
 import { isModelModeAvailable, modelRefKey, type ModelLibraryItem } from "@/lib/models/preferences-schema";
+import { useModelPreferencesVersion } from "@/features/models/preference-events";
 import { modelChoiceLabels } from "@/features/models/model-label";
 
 type Icon = ComponentType<{ className?: string; "aria-hidden"?: boolean }>;
@@ -231,6 +232,7 @@ export function CommandPalette({ pages }: { pages: PalettePage[] }) {
   }
 
   // The chat models in the library, read each time the palette opens.
+  const modelVersion = useModelPreferencesVersion();
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
@@ -238,7 +240,7 @@ export function CommandPalette({ pages }: { pages: PalettePage[] }) {
       .then((payload: { data?: { library?: ModelLibraryItem[] } } | null) => { if (!cancelled) setModels((payload?.data?.library ?? []).filter(model => model.modes.includes("chat"))); })
       .catch(() => { if (!cancelled) setModels([]); });
     return () => { cancelled = true; };
-  }, [open]);
+  }, [open, modelVersion]);
 
   // Recent conversations until two characters are typed, then a search of titles and messages.
   // The service searches from two characters, so a single one filters the recent titles here.
