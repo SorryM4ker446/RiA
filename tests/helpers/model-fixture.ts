@@ -63,7 +63,6 @@ export function modelsRouteFixture(
     },
     availability: Object.fromEntries(library.map((item) => [`${item.providerId}:${item.modelId}`, { state: "ready", reason: null }])),
     providers: [{ providerId: "openrouter", displayName: "OpenRouter", configured: true }],
-    recentFailures: [],
   };
 }
 

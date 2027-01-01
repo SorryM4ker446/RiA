@@ -27,11 +27,19 @@ const rows: ModelLibraryItem[] = entries.map(({ id, label, modes, supportsImageI
 export const CHAT_MODEL_REF: ModelRef = { providerId: "openrouter", modelId: DEFAULT_MODEL };
 export const IMAGE_MODEL_REF: ModelRef = { providerId: "openrouter", modelId: DEFAULT_IMAGE_MODEL };
 
+async function seedImageChecks(db) {
+  const { catalogRevision } = await import("../../src/lib/models/catalog-snapshot");
+  const { OPENROUTER_IMAGE_INPUT_ID: id } = await import("../../src/lib/models/preferences");
+  const settings = catalogRevision("openrouter") ?? "";
+  await db.workspacePreference.upsert({ where: { id }, create: { id, settings }, update: { settings } });
+}
+
 export async function seedTestModelPreferences(db) {
   const settings = defaultModelPreferences();
   settings.chat.model = CHAT_MODEL_REF;
   settings.image.model = IMAGE_MODEL_REF;
   settings.library = rows;
+  await seedImageChecks(db);
   await db.workspacePreference.upsert({ where: { id: "local" }, create: { id: "local", settings }, update: { settings } });
   return settings;
 }
@@ -51,6 +59,7 @@ export async function seedSearchModelPreferences(db, baseURL: string) {
     providerId: "deepseek", modelId: SEARCH_MODEL_REF.modelId, name: "DeepSeek V4 Flash", description: "Test model", modes: ["chat"],
     supportsImageInput: false, endpointImageInput: null, supportsTools: true, contextLength: null, pricing: {}, addedAt: now, lastSeenAt: now,
   }];
+  await seedImageChecks(db);
   await db.workspacePreference.upsert({ where: { id: "local" }, create: { id: "local", settings }, update: { settings } });
   return settings;
 }

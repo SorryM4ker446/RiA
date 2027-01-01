@@ -20,6 +20,7 @@ const { addModel, getModelPreferences, preferredModel, saveModelPreferences, wit
 const { defaultModelPreferences } = await import("@/lib/models/preferences-schema");
 const { describeProviders, resolveLibraryAvailability } = await import("@/lib/models/availability");
 const { getCatalog, readCachedCatalogs } = await import("@/lib/models/catalog");
+const { catalogRevision } = await import("@/lib/models/catalog-snapshot");
 const { getModelProvider } = await import("@/lib/models/providers");
 const { observeLanguageModel } = await import("@/lib/models/observe-language");
 const { ApiError } = await import("@/lib/server/api-error");
@@ -57,6 +58,13 @@ beforeEach(async (t: TestContext) => {
 
 after(async () => { await db.$disconnect(); cleanup(); });
 
+async function seedDeepSeekCatalog(supportsImageInput = false, contextLength: number | null = null) {
+  const rows = [{ ...DEEPSEEK_REF, name: "DeepSeek V4 Pro", description: "", modes: ["chat"], supportsImageInput,
+    endpointImageInput: null, supportsTools: true, contextLength, pricing: {} }];
+  await db.modelCatalogSnapshot.create({ data: { providerId: "deepseek", mode: "chat", fetchedAt: new Date(),
+    models: { revision: catalogRevision("deepseek"), rows } } });
+}
+
 test("a DeepSeek-only instance reports DeepSeek as the configured provider", async () => {
   const providers = describeProviders();
   assert.deepEqual(providers.find(provider => provider.providerId === "deepseek"), { providerId: "deepseek", displayName: "DeepSeek", configured: true });
@@ -64,11 +72,7 @@ test("a DeepSeek-only instance reports DeepSeek as the configured provider", asy
 });
 
 test("a catalog row from DeepSeek can be added and selected without an OpenRouter key", async () => {
-  await db.modelCatalogSnapshot.upsert({
-    where: { providerId_mode: { providerId: "deepseek", mode: "chat" } },
-    create: { providerId: "deepseek", mode: "chat", fetchedAt: new Date(), models: [{ providerId: "deepseek", modelId: "deepseek-v4-pro", name: "DeepSeek V4 Pro", description: "", modes: ["chat"], supportsImageInput: true, endpointImageInput: null, supportsTools: true, contextLength: 393216, pricing: {} }] },
-    update: { models: [] },
-  });
+  await seedDeepSeekCatalog(true, 393216);
   const added = await addModel(DEEPSEEK_REF);
   assert.equal(added.data.modelId, "deepseek-v4-pro");
   assert.equal(added.data.providerId, "deepseek");
@@ -135,11 +139,7 @@ test("an unsupported image format is refused before the request is sent", async 
 });
 
 test("the modes DeepSeek does not serve stay empty rather than failing at send time", async () => {
-  await db.modelCatalogSnapshot.upsert({
-    where: { providerId_mode: { providerId: "deepseek", mode: "chat" } },
-    create: { providerId: "deepseek", mode: "chat", fetchedAt: new Date(), models: [{ providerId: "deepseek", modelId: "deepseek-v4-pro", name: "DeepSeek V4 Pro", description: "", modes: ["chat"], supportsImageInput: false, endpointImageInput: null, supportsTools: true, contextLength: null, pricing: {} }] },
-    update: { models: [] },
-  });
+  await seedDeepSeekCatalog();
   await addModel(DEEPSEEK_REF);
   const settings = await getModelPreferences();
   await assert.rejects(() => preferredModel("image", DEEPSEEK_REF), (error) => error instanceof ApiError && error.code === "CONFIGURATION_ERROR");
@@ -148,11 +148,7 @@ test("the modes DeepSeek does not serve stay empty rather than failing at send t
 });
 
 test("a chat request carrying a DeepSeek model is authorized and reaches the provider", async () => {
-  await db.modelCatalogSnapshot.upsert({
-    where: { providerId_mode: { providerId: "deepseek", mode: "chat" } },
-    create: { providerId: "deepseek", mode: "chat", fetchedAt: new Date(), models: [{ providerId: "deepseek", modelId: "deepseek-v4-pro", name: "DeepSeek V4 Pro", description: "", modes: ["chat"], supportsImageInput: false, endpointImageInput: null, supportsTools: true, contextLength: null, pricing: {} }] },
-    update: { models: [] },
-  });
+  await seedDeepSeekCatalog();
   await addModel(DEEPSEEK_REF);
   const settings = await getModelPreferences();
   await (await import("@/lib/models/preferences")).saveModelPreferences({ ...settings, chat: { model: DEEPSEEK_REF, fallback: null } });
@@ -172,11 +168,7 @@ const { observeLanguageModel } = await import("@/lib/models/observe-language");
 });
 
 test("the models page reports DeepSeek as ready and the other provider as unconfigured", async () => {
-  await db.modelCatalogSnapshot.upsert({
-    where: { providerId_mode: { providerId: "deepseek", mode: "chat" } },
-    create: { providerId: "deepseek", mode: "chat", fetchedAt: new Date(), models: [{ providerId: "deepseek", modelId: "deepseek-v4-pro", name: "DeepSeek V4 Pro", description: "", modes: ["chat"], supportsImageInput: false, endpointImageInput: null, supportsTools: true, contextLength: null, pricing: {} }] },
-    update: { models: [] },
-  });
+  await seedDeepSeekCatalog();
   await addModel(DEEPSEEK_REF);
   const response = await models.GET(req("/api/models"));
   const data = await payload(response);
@@ -212,11 +204,8 @@ test("a failing primary is replaced by the configured fallback, and each attempt
     contextLength: null, pricing: {}, addedAt: now, lastSeenAt: now,
   });
   for (const [ref, mode] of [[DEEPSEEK_REF, "chat"], [openrouterRef, "chat"]] as const) {
-    await db.modelCatalogSnapshot.upsert({
-      where: { providerId_mode: { providerId: ref.providerId, mode } },
-      create: { providerId: ref.providerId, mode, fetchedAt: new Date(), models: [libraryRow(ref)] },
-      update: { models: [libraryRow(ref)] },
-    });
+    await db.modelCatalogSnapshot.create({ data: { providerId: ref.providerId, mode, fetchedAt: new Date(),
+      models: { revision: catalogRevision(ref.providerId), rows: [libraryRow(ref)] } } });
   }
   await addModel(DEEPSEEK_REF);
   await addModel(openrouterRef);

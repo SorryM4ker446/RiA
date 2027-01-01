@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { CallSource } from "./call-sources";
+import type { InternalModelRoute } from "./access";
 
 export type { CallSource } from "./call-sources";
 type UsageStage = { id: string; chatId: string; scheduled?: boolean };
@@ -18,7 +19,22 @@ export function isBackgroundCall(source: CallSource, scheduled?: boolean) {
   return source === "scheduled" || scheduled === true || currentUsageStage()?.scheduled === true;
 }
 
-const state = globalThis as typeof globalThis & { modelCallContext?: AsyncLocalStorage<CallSource> };
-const context = state.modelCallContext ??= new AsyncLocalStorage<CallSource>();
-export const modelCallSource = (): CallSource => context.getStore() ?? "unattributed";
-export function withModelCallSource<T>(source: CallSource, operation: () => T): T { return context.run(source, operation); }
+/** An observer belongs to the caller. Waiting can outlive the operation
+ * that opened the queue, so each waiter keeps its own pair of callbacks. */
+export type QueueObserver = { position(ahead: number): void; finished(): void };
+type CallObserver = {
+  waiting(): QueueObserver | undefined;
+  retry(attempt: number, delayMs: number): void;
+};
+type CallContext = { source: CallSource; internal?: InternalModelRoute; observer?: CallObserver };
+const state = globalThis as typeof globalThis & { modelCallContext?: AsyncLocalStorage<CallContext> };
+const context = state.modelCallContext ??= new AsyncLocalStorage<CallContext>();
+export const modelCallSource = (): CallSource => context.getStore()?.source ?? "unattributed";
+export const internalModelRoute = () => context.getStore()?.internal;
+export const modelCallObserver = () => context.getStore()?.observer;
+export function withModelCallObserver<T>(observer: CallObserver, operation: () => T): T {
+  return context.run({ source: modelCallSource(), internal: internalModelRoute(), observer }, operation);
+}
+export function withModelCallSource<T>(source: CallSource, operation: () => T, internal = internalModelRoute()): T {
+  return context.run({ source, internal, observer: modelCallObserver() }, operation);
+}

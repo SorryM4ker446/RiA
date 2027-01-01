@@ -13,6 +13,7 @@ import { localAccessCookie } from "../helpers/local-access";
 import { CHAT_MODEL_REF, IMAGE_MODEL_REF, seedTestModelPreferences } from "../helpers/model-library";
 const cleanup=createTestDatabase(); process.env.RIA_TEST_PROVIDER="1";
 const {db}=await import("@/db");
+const {catalogRevision}=await import("@/lib/models/catalog-snapshot");
 const {getModelPreferences,saveModelPreferences,removeModel,withModelLease}=await import("@/lib/models/preferences");
 const { preferenceChanges, refreshPreferences } = await import("@/lib/models/preference-edits");
 const {preferredModel}=await import("@/lib/models/preferences");
@@ -37,7 +38,10 @@ const ref=(modelId)=>({providerId:"openrouter" as const,modelId});
 const chatModelRef=CHAT_MODEL_REF as ModelRef;
 // A stored catalog row, as `addModel` reads it back from the snapshot table.
 const catalogRow=(modelId,modes)=>({providerId:"openrouter",modelId,name:modelId,description:"",modes,supportsImageInput:false,endpointImageInput:null,supportsTools:false,contextLength:null,pricing:{}});
-const storeSnapshot=(mode,rows)=>db.modelCatalogSnapshot.upsert({where:{providerId_mode:{providerId:"openrouter",mode}},create:{providerId:"openrouter",mode,fetchedAt:new Date(),models:rows},update:{fetchedAt:new Date(),models:rows}});
+const storeSnapshot=(mode,rows)=>{
+  const snapshot={fetchedAt:new Date(),models:{revision:catalogRevision("openrouter"),rows}};
+  return db.modelCatalogSnapshot.upsert({where:{providerId_mode:{providerId:"openrouter",mode}},create:{providerId:"openrouter",mode,...snapshot},update:snapshot});
+};
 const addCatalogModel=async(modelId,modes)=>{await storeSnapshot(modes[0],[catalogRow(modelId,modes)]);await (await import("@/lib/models/preferences")).addModel(ref(modelId));};
 let user,cookie;
 const req=(path,method="GET",body?,session=cookie,headers={})=>new NextRequest(`http://localhost${path}`,{method,headers:{cookie:session,"content-type":"application/json",...headers},...(body===undefined?{}:{body:JSON.stringify(body)})});
@@ -93,7 +97,7 @@ test("home reads only the chat default flag without querying catalogs or usage",
   await payload(await models.GET(req("/api/models")));
   assert.equal(catalogs.mock.callCount(), 1, "one snapshot read for all providers");
   assert.equal(individualCatalog.mock.callCount(), 0);
-  assert.ok(failures.mock.callCount() > 0);
+  assert.equal(failures.mock.callCount(), 0, "unscoped usage history is never an access check");
 });
 
 test("independent edits merge from one snapshot, conflicting edits fail as a unit and retries are idempotent", async () => {
@@ -277,10 +281,10 @@ test("a preference edit during a legacy upgrade preserves the migrated candidate
   };
   await db.workspacePreference.update({ where: { id: "local" }, data: { settings: legacy } });
   // Hold the old read until a writer has both migrated the row and saved the edit.
-  const read = db.workspacePreference.findUnique;
-  t.after(() => { db.workspacePreference.findUnique = read; });
-  db.workspacePreference.findUnique = (async args => {
-    db.workspacePreference.findUnique = read;
+  const read = db.workspacePreference.findMany;
+  t.after(() => { db.workspacePreference.findMany = read; });
+  db.workspacePreference.findMany = (async args => {
+    db.workspacePreference.findMany = read;
     const snapshot = await read.call(db.workspacePreference, args);
     await payload(await patchPreferences([{ path: ["backupRetentionDays"], before: 30, after: 42 }]));
     return snapshot;
@@ -761,7 +765,7 @@ test("library availability separates unconfigured, unchecked, unreachable and de
   const read=(mode,models,{failure=null,fetchedAt=at}:{failure?:CatalogFailureReason|null;fetchedAt?:string|null}={}):CatalogState=>({providerId:"openrouter",mode,models,fetchedAt,stale:false,source:failure?"empty":"live",error:failure?"unreadable":null,failure,skipped:0});
   const neverRead=mode=>read(mode,[],{fetchedAt:null});
   const catalogs=chat=>Object.fromEntries(["chat","image","embedding"].map(mode=>[mode,chat(mode)]));
-  await db.modelCatalogSnapshot.upsert({where:{providerId_mode:{providerId:"openrouter",mode:"chat"}},create:{providerId:"openrouter",mode:"chat",fetchedAt:new Date(),models:[row]},update:{fetchedAt:new Date(),models:[row]}});
+  await storeSnapshot("chat",[row]);
   const current=await addCatalogModel("acme/present",["chat"]).then(()=>getModelPreferences());
   const key="openrouter:acme/present";
   // A catalog that was read successfully and still lists the model is ready.
@@ -1117,15 +1121,21 @@ test("dynamic catalog snapshots preserve stale data and explicit membership cont
   // delisting on the strength of a read it did not make. It does still report
   // the reason the last refresh failed, so a rejected credential survives a
   // page reload instead of being forgotten and shown as "still fine".
-  assert.deepEqual((await payload(await models.GET(req("/api/models")))).availability[`openrouter:${CHAT_MODEL_REF.modelId}`],{state:"catalogUnavailable",reason:"unauthorized"});
-  // A catalog that is read successfully and simply no longer lists the model
-  // is a delisting. A catalog that comes back entirely empty is a failed read
-  // instead, so the feed keeps one unrelated row to make the two distinct.
+  const rejected=await payload(await models.GET(req("/api/models")));
+  assert.deepEqual(rejected.availability[`openrouter:${CHAT_MODEL_REF.modelId}`],{state:"denied",reason:null});
+  assert.equal(rejected.data.library.find(item=>item.modelId===CHAT_MODEL_REF.modelId).accessDenied.chat,"key");
+  await assert.rejects(preferredModel("chat",CHAT_MODEL_REF),{code:"CONFIGURATION_ERROR"});
+  // A different credential with a successful, nonempty catalog has its own
+  // advisory listing. Its omissions do not revoke the stored selection.
+  const previousKey=process.env.OPENROUTER_API_KEY!;
+  t.after(()=>{process.env.OPENROUTER_API_KEY=previousKey;});
+  process.env.OPENROUTER_API_KEY="offline-new-catalog";
   unauthorizedChatRefresh=false;chatRows=[{id:"acme/other",name:"Other",description:"Chat",architecture:{input_modalities:["text"],output_modalities:["text"]}}];
   const delistedCatalog=await payload(await catalogRoute.POST(req("/api/models/catalog","POST",{mode:"chat"})));
   assert.equal(openrouterCatalog(delistedCatalog).chat.failure,null);
   assert.equal(openrouterCatalog(delistedCatalog).chat.models.some(row=>row.modelId===CHAT_MODEL_REF.modelId),false);
   assert.deepEqual((await payload(await models.GET(req("/api/models")))).availability[`openrouter:${CHAT_MODEL_REF.modelId}`],{state:"notInCatalog",reason:null});
+  assert.deepEqual(await preferredModel("chat",CHAT_MODEL_REF),CHAT_MODEL_REF);
 });
 test("media prices upgrade cached catalogs, survive reloads and retain prior quotes after endpoint failure", async t => {
   const { getCatalog } = await import("@/lib/models/catalog");
@@ -1212,16 +1222,18 @@ test("a cached read is priced as a cached read, not as a fresh input token",()=>
   assert.equal(usageCost("chat",{inputTokens:{total:1000},outputTokens:{total:100}},{},rate).costUsd,0.012);
 });
 
-test("model warnings name each library model a provider reported as not found, once, with its latest date",async()=>{
+test("historical not-found receipts stay in usage and cannot report a refusal for the current key",async()=>{
   const failure=(ref:{providerId:string;modelId:string},createdAt:Date)=>db.modelRequest.create({data:{requestId:randomUUID(),mode:"chat",modelId:ref.modelId,modelProvider:ref.providerId,status:"error",errorCode:"MODEL_UNAVAILABLE",durationMs:1,costSource:"unknown",createdAt}});
   const day=86_400_000,now=Date.now();
   await failure(CHAT_MODEL_REF,new Date(now-3*day));
   await failure(CHAT_MODEL_REF,new Date(now-day));
-  // Removed from the library since, and older than the 30-day window: neither is reported.
+  // Removed entries and old receipts also remain unchanged.
   await failure({providerId:"openrouter",modelId:"removed/model"},new Date(now-day));
   await failure(IMAGE_MODEL_REF,new Date(now-40*day));
-  const {recentFailures}=await payload(await models.GET(req("/api/models")));
-  assert.deepEqual(recentFailures,[{providerId:CHAT_MODEL_REF.providerId,modelId:CHAT_MODEL_REF.modelId,failedAt:new Date(now-day).toISOString()}]);
+  const {data,recentFailures}=await payload(await models.GET(req("/api/models")));
+  assert.equal(recentFailures,undefined);
+  assert.ok(data.library.every(item=>!item.accessDenied));
+  assert.equal(await db.modelRequest.count({where:{errorCode:"MODEL_UNAVAILABLE"}}),4);
 });
 
 test("a chat refresh keeps text-only outputs, corrects image generators and removes unsupported video generators",async t=>{

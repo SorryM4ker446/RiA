@@ -1,75 +1,37 @@
 import type { CatalogState } from "@/lib/models/catalog";
 import type { CatalogFailureReason } from "@/lib/models/providers";
 import { getModelProvider, listModelProviders } from "@/lib/models/providers";
-import { modelRefKey, type ModelLibraryItem, type ModelPreferences } from "@/lib/models/preferences-schema";
+import { modelRefKey, type LibraryMode, type ModelLibraryItem, type ModelPreferences, type ModelRef } from "@/lib/models/preferences-schema";
 
-/**
- * Why a library entry can or cannot be used right now.
- *
- * These are display states, not routing decisions. A model that has been
- * delisted keeps its library entry, its media recipes and its history; the
- * interface says what happened and the user decides. Nothing here substitutes
- * another model, because a silent swap spends money on a different one.
- */
+/** Configuration is a prerequisite, independent of directory hints or a
+ * particular model's access. Submission still checks the active credential. */
+export function modelConfigured(ref: ModelRef) {
+  return getModelProvider(ref.providerId).isConfigured();
+}
+
+/** A summary cannot spend its whole output allowance on visible text when
+ * the selected model reserves some of it for reasoning. */
+export function usesReasoning(model: ModelLibraryItem, preference: ModelPreferences["thinking"]) {
+  return !!model.reasoning?.mandatory || preference.enabled && !!getModelProvider(model.providerId).reasoningOptions?.(preference, model);
+}
+
+/** Catalog hints never authorize or forbid generation. A manual gateway ID
+ * can be absent from its directory and still be usable. */
+type State = "ready" | "unconfigured" | "catalogUnavailable" | "notChecked" | "notInCatalog" | "denied";
 export type ModelAvailability = {
-  state: "ready" | "unconfigured" | "catalogUnavailable" | "notChecked" | "notInCatalog";
+  state: State;
   reason: CatalogFailureReason | null;
+  byMode?: Partial<Record<LibraryMode, State>>;
 };
-
 export type LibraryAvailability = Record<string, ModelAvailability>;
 
-function listedSomewhere(item: ModelLibraryItem, catalogs: Record<string, Record<string, CatalogState>>) {
-  const providerCatalogs = catalogs[item.providerId];
-  if (!providerCatalogs) return false;
-  return item.modes.some(mode => !item.unavailableModes?.includes(mode) && providerCatalogs[mode]?.models.some(row => row.modelId === item.modelId));
-}
-
-function readFailure(catalogs: Record<string, Record<string, CatalogState>>, item: ModelLibraryItem) {
-  const providerCatalogs = catalogs[item.providerId] ?? {};
-  let reason: CatalogFailureReason | null = null;
-  let unread = false;
-  for (const mode of item.modes) {
-    if (item.unavailableModes?.includes(mode)) continue;
-    const state = providerCatalogs[mode];
-    if (!state) { unread = true; continue; }
-    // A remembered failure is reported even when its rows are being shown from
-    // cache: the catalog may well still list the model, and saying "no longer
-    // offered" on the strength of a failed read would be the opposite of true.
-    if (state.failure) { reason ??= state.failure; if (state.source !== "cache") unread = true; continue; }
-    // No successful read for this category means the model is simply unknown,
-    // which is a different claim from "the provider stopped offering it".
-    if (!state.fetchedAt) unread = true;
-  }
-  return { reason, unread };
-}
-
-/**
- * Annotates the library with what the catalogs currently say about it.
- *
- * The order matters: a provider whose credential was rejected, or whose catalog
- * could not be read at all, is reported as unreachable rather than as having
- * delisted every model — the absence is a fact about the read, not about the
- * model. Only a catalog that was read successfully and no longer lists the
- * model reports it as gone.
- */
-/** A model in the library that a provider reported as not found, and when it last did. */
-export type LibraryModelFailure = { providerId: string; modelId: string; failedAt: string };
-
-/**
- * The models in the library that a provider reported as not found on a recent
- * call: one entry per model with its latest failure, newest first. A model
- * since removed from the library is left out; its failure no longer asks
- * anything of the user.
- */
-export function libraryModelFailures(
-  failures: { modelProvider: string; modelId: string; failedAt: Date | null }[],
-  library: ModelLibraryItem[],
-): LibraryModelFailure[] {
-  const members = new Set(library.map(item => modelRefKey(item)));
-  return failures
-    .filter((failure): failure is typeof failure & { failedAt: Date } => failure.failedAt !== null && members.has(`${failure.modelProvider}:${failure.modelId}`))
-    .sort((a, b) => b.failedAt.getTime() - a.failedAt.getTime())
-    .map(failure => ({ providerId: failure.modelProvider, modelId: failure.modelId, failedAt: failure.failedAt.toISOString() }));
+function modeAvailability(item: ModelLibraryItem, mode: LibraryMode, catalog?: CatalogState): ModelAvailability {
+  if (item.accessDenied?.[mode]) return { state: "denied", reason: null };
+  if (item.verifiedModes?.includes(mode)) return { state: "ready", reason: null };
+  if (catalog?.failure) return { state: "catalogUnavailable", reason: catalog.failure };
+  if (!catalog?.fetchedAt) return { state: "notChecked", reason: null };
+  const listed = catalog.models.some(row => row.modelId === item.modelId && !row.unlisted);
+  return { state: listed ? "ready" : "notInCatalog", reason: null };
 }
 
 export function resolveLibraryAvailability(
@@ -79,26 +41,17 @@ export function resolveLibraryAvailability(
   const availability: LibraryAvailability = {};
   for (const item of preferences.library) {
     const key = modelRefKey(item);
-    if (!getModelProvider(item.providerId).isConfigured()) {
+    if (!modelConfigured(item)) {
       availability[key] = { state: "unconfigured", reason: null };
       continue;
     }
-    if (item.modes.every(mode => item.unavailableModes?.includes(mode))) {
-      availability[key] = { state: "notInCatalog", reason: null };
-      continue;
-    }
-    const { reason, unread } = readFailure(catalogs, item);
-    if (reason) {
-      availability[key] = { state: "catalogUnavailable", reason };
-      continue;
-    }
-    if (unread) {
-      availability[key] = { state: "notChecked", reason: null };
-      continue;
-    }
-    availability[key] = listedSomewhere(item, catalogs)
-      ? { state: "ready", reason: null }
-      : { state: "notInCatalog", reason: null };
+    const modes = item.modes.filter(mode => !item.unavailableModes?.includes(mode));
+    const states = modes.map(mode => modeAvailability(item, mode, catalogs[item.providerId]?.[mode]));
+    const summary = states.find(value => value.state === "denied")
+      ?? states.find(value => value.state !== "ready") ?? states[0] ?? { state: "notInCatalog", reason: null };
+    availability[key] = modes.length > 1 && states.some(entry => entry.state !== summary.state)
+      ? { ...summary, byMode: Object.fromEntries(modes.map((mode, i) => [mode, states[i].state])) }
+      : summary;
   }
   return availability;
 }

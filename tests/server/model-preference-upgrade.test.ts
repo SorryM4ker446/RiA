@@ -15,6 +15,7 @@ const chat = { providerId: "deepseek", modelId: "shared" } as const;
 const mixed = { providerId: "openrouter", modelId: "mixed" } as const;
 const image = { providerId: "openrouter", modelId: "image" } as const;
 const date = "2026-08-30T00:00:00.000Z";
+const withoutKeys = (library: readonly object[]) => library.map(entry => ({ ...entry, unconfigured: true }));
 function item(ref: ModelRef, ...modes: string[]) {
   return { ...ref, name: ref.modelId, description: "", modes, supportsTools: false, supportsImageInput: false,
     endpointImageInput: null, contextLength: null, pricing: {}, addedAt: date, lastSeenAt: date };
@@ -42,13 +43,14 @@ test("reading, editing and reopening a workspace preserves independent model sel
   assert.deepEqual(upgradeModelPreferences(settings), expected);
   assert.deepEqual(settings, snapshot);
   const [first, second] = await Promise.all([getModelPreferences(), getModelPreferences()]);
-  assert.deepEqual(first, expected);
-  assert.deepEqual(second, expected);
+  const visible = { ...expected, library: withoutKeys(expected.library) };
+  assert.deepEqual(first, visible);
+  assert.deepEqual(second, visible);
   assert.deepEqual((await db.workspacePreference.findUniqueOrThrow({ where: { id: "local" } })).settings, expected);
   assert.deepEqual(upgradeModelPreferences(first), first);
   await writeModelPreferences({ changes: [{ path: ["backupMaxCount"], before: 12, after: 9 }] }, "patch");
   await db.$disconnect();
-  assert.deepEqual(await getModelPreferences(), { ...expected, backupMaxCount: 9, legacyCandidates: [] });
+  assert.deepEqual(await getModelPreferences(), { ...visible, backupMaxCount: 9, legacyCandidates: [] });
   assert.equal(await db.modelRequest.count(), 0);
 });
 
@@ -89,7 +91,7 @@ test("a separate text-only chat listing preserves existing mixed-library chat se
     await db.workspacePreference.upsert({ where: { id: "local" }, create: { id: "local", settings: saved }, update: { settings: saved } });
     const expected = { ...defaultModelPreferences(), chat: previous.chat, auxiliary: saved === previous ? auxiliary : null,
       library: refs.map(ref => ({ ...item(ref, "chat"), supportsTools: true, supportsImageInput: ref === fallback })) };
-    assert.deepEqual(await getModelPreferences(), expected);
+    assert.deepEqual(await getModelPreferences(), { ...expected, library: withoutKeys(expected.library) });
   }
   await db.modelCatalogSnapshot.deleteMany();
   assert.deepEqual((await getModelPreferences()).auxiliary, auxiliary);
@@ -115,8 +117,8 @@ test("a later video listing only affects matching old chat entries and keeps ver
   // Only the image editing endpoint accepts a reference. Its capability must
   // not authorize sending an image to the independent text chat endpoint.
   assert.deepEqual(await getModelPreferences(), { ...defaultModelPreferences(), chat: { model: null, fallback: verified },
-    image: previous.image, library: [item(chat, "chat"), item(verified, "chat"), plain,
-      { ...endpoint, modes: ["chat", "image"], supportsImageInput: false }] });
+    image: previous.image, library: withoutKeys([item(chat, "chat"), item(verified, "chat"), plain,
+      { ...endpoint, modes: ["chat", "image"], supportsImageInput: false }]) });
   // A backup has no independent video catalog and keeps ordinary chat entries as saved.
   assert.deepEqual(upgradeModelPreferences(previous).chat, previous.chat);
 });
@@ -151,10 +153,10 @@ test("a legacy image generator needs a separate chat output when the cached list
   assert.deepEqual(upgraded.chat, { model: null, fallback: last });
   assert.equal(upgraded.auxiliary, null);
   assert.deepEqual(upgraded.image, previous.image);
-  assert.deepEqual(upgraded.library, [
+  assert.deepEqual(upgraded.library, withoutKeys([
     { ...editors[0], modes: ["image"], supportsTools: false, supportsImageInput: true },
     editors[1], { ...editors[2], supportsImageInput: true },
-  ]);
+  ]));
 });
 
 test("cached chat outputs correct older entries even without a separate video catalog", async t => {
@@ -175,7 +177,7 @@ test("cached chat outputs correct older entries even without a separate video ca
   const settings = await getModelPreferences();
   assert.deepEqual(settings.chat, expected);
   assert.equal(settings.auxiliary, null);
-  assert.deepEqual(settings.library, [item(fallback, "chat"), { ...editor, supportsImageInput: false }]);
+  assert.deepEqual(settings.library, withoutKeys([item(fallback, "chat"), { ...editor, supportsImageInput: false }]));
   // Syncing the retained backup model cannot promote it to both roles.
   assert.deepEqual((await addModel(fallback)).defaulted, []);
   assert.deepEqual((await getModelPreferences()).chat, expected);
@@ -237,7 +239,7 @@ test("mixed-library chat requires unambiguous text output from the same provider
     ] },
   ] });
   await db.workspacePreference.upsert({ where: { id: "local" }, create: { id: "local", settings: previous }, update: { settings: previous } });
-  assert.deepEqual(await getModelPreferences(), { ...defaultModelPreferences(), library: [item(chat, "chat")] });
+  assert.deepEqual(await getModelPreferences(), { ...defaultModelPreferences(), library: withoutKeys([item(chat, "chat")]) });
 });
 
 test("earlier formats drop only retired selections and never promote a candidate", () => {

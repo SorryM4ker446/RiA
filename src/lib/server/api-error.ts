@@ -78,6 +78,12 @@ export function failComponentLoad(): never {
   throw new ApiError({ code: "INTERNAL_ERROR", message: t("server.componentUnavailable") });
 }
 
+/** Database error messages and query arguments can contain private workspace data. */
+export function databaseErrorCode(error: unknown) {
+  return error instanceof Error && "code" in error && typeof error.code === "string" && /^P\d{4}$/.test(error.code)
+    ? error.code : undefined;
+}
+
 export function normalizeApiError(error: unknown, fallbackMessage = "Request failed"): ApiError {
   if (error instanceof ApiError) return error;
   if (error instanceof ZodError) {

@@ -1,9 +1,13 @@
 import { isGatewayId, modelProviders } from "../../../electron/model-providers";
 import { tf } from "@/lib/locale";
 import { imageModelUnavailable } from "@/lib/media/limits";
-import { isModelModeAvailable, type LibraryMode, type ModelLibraryItem, type ModelRef } from "@/lib/models/preferences-schema";
+import { isModelModeAvailable, type LibraryMode, type ModelAccessIssue, type ModelLibraryItem, type ModelRef } from "@/lib/models/preferences-schema";
 
-type Choice = ModelRef & { name: string; unavailableModes?: readonly LibraryMode[] };
+type Choice = ModelRef & { name: string; unavailableModes?: readonly LibraryMode[]; unconfigured?: true; accessDenied?: ModelLibraryItem["accessDenied"] };
+
+export function modelAccessHint(reason: ModelAccessIssue, model: string) {
+  return tf(reason === "unconfigured" ? "models.access.missing" : reason === "key" ? "models.access.key" : "models.access.denied", { model });
+}
 
 /** A saved selection must meet the same requirements as a new one. */
 export function isModelSelectable(item: ModelLibraryItem, mode: LibraryMode) {
@@ -35,6 +39,9 @@ export function modelChoiceLabels(choices: readonly Choice[], mode?: LibraryMode
       label += " · " + (isGatewayId(item.providerId) ? item.providerId.slice(-8) : modelProviders[item.providerId].displayName);
       if (snapshots.has(item.providerId + ":" + item.name)) label += " · " + item.modelId;
     }
-    return mode && item.unavailableModes?.includes(mode) ? tf("models.connectionUnavailable", { model: label }) : label;
+    if (mode && item.unavailableModes?.includes(mode)) return tf("models.connectionUnavailable", { model: label });
+    if (mode && item.unconfigured) return tf("models.access.missingLabel", { model: label });
+    const reason = mode && item.accessDenied?.[mode];
+    return reason ? tf(reason === "key" ? "models.access.keyLabel" : "models.access.deniedLabel", { model: label }) : label;
   };
 }

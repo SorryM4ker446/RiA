@@ -61,8 +61,9 @@ export const apiMessages = {
   "api.runs.nothingRunning": "当前没有正在执行的轮次。",
   "api.runs.stoppedByUser": "用户停止了后续步骤",
   "api.models.libraryUpdateFailed": "更新我的模型失败。",
-  "api.models.catalogReadFailed": "读取 OpenRouter 模型目录失败。",
-  "api.models.catalogRefreshFailed": "刷新 OpenRouter 模型目录失败。",
+  "api.models.libraryTransactionFailed": "更新模型库时数据库事务出错。请刷新模型列表，确认保存结果后再试。",
+  "api.models.catalogReadFailed": "读取模型目录失败。",
+  "api.models.catalogRefreshFailed": "刷新模型目录失败。",
 
   // --- usage ---------------------------------------------------------------
   "api.usage.readFailed": "读取用量失败。",

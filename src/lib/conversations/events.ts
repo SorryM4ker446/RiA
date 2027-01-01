@@ -67,6 +67,21 @@ export function onSchedulerChange(listener: SchedulerListener) {
   return () => { schedulerListeners.delete(listener); };
 }
 
+// Send an invalidation only. Credentials and their revisions never leave the service.
+const accessEvents = ((globalThis as { riaAccessEvents?: { changed: boolean; listeners: Set<() => void> } })
+  .riaAccessEvents ??= { changed: false, listeners: new Set() });
+export function announceModelAccessChange() {
+  accessEvents.changed = true;
+  for (const listener of accessEvents.listeners) {
+    try { listener(); } catch { /* Other windows still receive the event. */ }
+  }
+}
+export function onModelAccessChange(listener: () => void) {
+  accessEvents.listeners.add(listener);
+  if (accessEvents.changed) listener();
+  return () => { accessEvents.listeners.delete(listener); };
+}
+
 /**
  * What a background note-taking run did, said to the open windows so the
  * conversation that asked for it can say so: the model's "I'll remember that"

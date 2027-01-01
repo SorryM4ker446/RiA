@@ -6,6 +6,7 @@ import { libraryModes, type LibraryMode, type ProviderId } from "@/lib/models/pr
 import { CatalogFetchError, getModelProvider, listModelProviders, type CatalogFailureReason, type CatalogModel } from "@/lib/models/providers";
 import { cachedGeneratorIds, catalogRevision, catalogRows, snapshotModels } from "./catalog-snapshot";
 import { syncChatCatalog, syncImageCatalog, withModelSettingsLock } from "@/lib/models/preferences";
+import { catalogAccess } from "./access";
 
 export type { CatalogModel } from "@/lib/models/providers";
 
@@ -35,7 +36,10 @@ const catalogTimeoutMs = 12_000;
 const cacheDurationMs = 24 * 60 * 60_000;
 const failureCooldownMs = 30_000;
 const inFlight = new Map<string, Promise<CatalogState>>();
-const failures = new Map<string, { at: number; state: CatalogFailureReason; message: string }>();
+// A first failure has no snapshot to annotate. The directory and settings
+// routes share the latest attempt per category for this service lifetime.
+type Failure = { revision: ReturnType<typeof catalogRevision>; at: number; state: CatalogFailureReason; message: string };
+const failures = ((globalThis as { riaCatalogFailures?: Map<string, Failure> }).riaCatalogFailures ??= new Map());
 
 const modeNames: Record<LibraryMode, string> = { chat: t("lib.models.catalogMode.chat"), image: t("lib.models.catalogMode.image"), embedding: t("lib.models.catalogMode.embedding") };
 
@@ -45,6 +49,11 @@ function manualRows(id: ProviderId, mode: LibraryMode) {
 
 function cacheKey(providerId: ProviderId, mode: LibraryMode) {
   return `${providerId}:${mode}`;
+}
+
+function currentFailure(providerId: ProviderId, mode: LibraryMode) {
+  const last = failures.get(cacheKey(providerId, mode));
+  return last && last.revision === catalogRevision(providerId) ? last : undefined;
 }
 
 function describeFailure(reason: CatalogFailureReason, providerName: string, mode: LibraryMode, detail?: string): string {
@@ -93,14 +102,17 @@ async function refresh(providerId: ProviderId, mode: LibraryMode, { key, revisio
   const current = () => revision === catalogRevision(providerId);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), catalogTimeoutMs);
+  const recordRefusal = catalogAccess(providerId);
   let catalog: Awaited<ReturnType<typeof provider.fetchCatalog>>;
   try {
     catalog = await provider.fetchCatalog(mode, controller.signal);
   } catch (error) {
     if (!current()) return readCachedCatalog(providerId, mode);
+    if (error instanceof CatalogFetchError && error.rejectedKey) await recordRefusal();
+    if (!current()) return readCachedCatalog(providerId, mode);
     const reason = error instanceof CatalogFetchError ? error.reason : "network";
     const message = describeFailure(reason, provider.displayName, mode, error instanceof CatalogFetchError ? error.detail : undefined);
-    failures.set(key, { at: Date.now(), state: reason, message });
+    failures.set(key, { revision, at: Date.now(), state: reason, message });
     // The snapshot keeps its rows and gains the reason. Without this the page
     // would forget a rejected credential the moment it reloaded and report the
     // models as merely unlisted.
@@ -166,6 +178,7 @@ export async function readCachedCatalog(providerId: ProviderId, mode: LibraryMod
 
 function cachedState(providerId: ProviderId, mode: LibraryMode, snapshot: Awaited<ReturnType<typeof parseSnapshot>>): CatalogState {
   const age = snapshot ? Date.now() - snapshot.fetchedAt.getTime() : 0;
+  const failed = !snapshot ? currentFailure(providerId, mode) : undefined;
   return {
     providerId, mode,
     models: snapshot?.models ?? manualRows(providerId, mode),
@@ -174,8 +187,8 @@ function cachedState(providerId: ProviderId, mode: LibraryMode, snapshot: Awaite
     // refresh failed": this read made no attempt either way.
     stale: Boolean(snapshot) && age >= cacheDurationMs,
     source: snapshot ? "cache" : "empty",
-    error: null,
-    failure: snapshot?.lastFailure ?? null,
+    error: failed?.message ?? null,
+    failure: snapshot?.lastFailure ?? failed?.state ?? null,
     skipped: 0,
   };
 }
@@ -202,7 +215,7 @@ export async function getCatalog(providerId: ProviderId, mode: LibraryMode, forc
     return { providerId, mode, models: [], fetchedAt: null, stale: false, source: "empty", error: null, failure: null, skipped: 0 };
   }
   const revision = catalogRevision(providerId);
-  const key = cacheKey(providerId, mode) + ":" + (revision ?? "");
+  const key = cacheKey(providerId, mode);
   const old = await cachedSnapshot(providerId, mode);
   if (revision !== catalogRevision(providerId)) return readCachedCatalog(providerId, mode);
   const needsImageDetails = providerId === "openrouter" && mode === "image"
@@ -221,14 +234,15 @@ export async function getCatalog(providerId: ProviderId, mode: LibraryMode, forc
       skipped: 0,
     };
   }
-  const failure = failures.get(key);
+  const failure = currentFailure(providerId, mode);
   if (!force && failure && Date.now() - failure.at < failureCooldownMs) {
     return { providerId, mode, models: old?.models ?? manualRows(providerId, mode), fetchedAt: old?.fetchedAt.toISOString() ?? null, stale: Boolean(old), source: old ? "cache" : "empty", error: failure.message, failure: failure.state, skipped: 0 };
   }
-  const existing = inFlight.get(key);
+  const requestKey = key + ":" + (revision ?? "");
+  const existing = inFlight.get(requestKey);
   if (existing) return existing;
-  const operation = refresh(providerId, mode, { revision, key, old }).finally(() => inFlight.delete(key));
-  inFlight.set(key, operation);
+  const operation = refresh(providerId, mode, { revision, key, old }).finally(() => inFlight.delete(requestKey));
+  inFlight.set(requestKey, operation);
   return operation;
 }
 

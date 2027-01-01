@@ -7,6 +7,7 @@ import { localAccessCookie } from "../helpers/local-access";
 const cleanup = createTestDatabase();
 const { db } = await import("@/db");
 const { getCatalog } = await import("@/lib/models/catalog");
+const { catalogRevision } = await import("@/lib/models/catalog-snapshot");
 const catalogRoute = await import("@/app/api/models/catalog/route");
 const modes = ["chat", "image", "embedding"] as const;
 
@@ -18,6 +19,43 @@ beforeEach(async (t: TestContext) => {
   await db.modelCatalogSnapshot.deleteMany({});
 });
 after(async () => { await db.$disconnect(); cleanup(); });
+
+test("OpenRouter attribution supports Unicode on every request and omits unsafe optional headers", async t => {
+  const { openRouterProvider: provider } = await import("@/lib/models/providers/openrouter");
+  const previous = process.env;
+  process.env = { ...previous, OPENROUTER_API_KEY: "offline-header", OPENROUTER_SITE_NAME: " 团队应用 ",
+    OPENROUTER_HTTP_REFERER: "https://example.test/站点#private" };
+  t.after(() => { process.env = previous; });
+  const calls: { path: string; title: string | null; referer: string | null }[] = [];
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    const title = request.headers.get("x-openrouter-title");
+    calls.push({
+      path: new URL(request.url).pathname,
+      title: title && Buffer.from(title, "latin1").toString("utf8"),
+      referer: request.headers.get("http-referer"),
+    });
+    return Response.json({ error: { message: "offline" } }, { status: 400 });
+  });
+  const id = "example/model";
+  const chat = () => provider.createChatModel(id).doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "test" }] }] });
+  await Promise.allSettled([
+    chat(),
+    provider.createImageModel!(id).doGenerate({
+      prompt: "test", n: 1, providerOptions: {}, size: undefined, aspectRatio: undefined, seed: undefined, files: undefined, mask: undefined,
+    }),
+    provider.createEmbeddingModel!(id).doEmbed({ values: ["test"] }),
+  ]);
+  assert.deepEqual(calls.map(call => call.path).sort(), ["/api/v1/chat/completions", "/api/v1/embeddings", "/api/v1/images"]);
+  for (const call of calls) {
+    assert.equal(call.title, "团队应用");
+    assert.equal(call.referer, new URL("https://example.test/站点").href);
+  }
+  process.env.OPENROUTER_SITE_NAME = "Invalid\nName";
+  process.env.OPENROUTER_HTTP_REFERER = "https://user:synthetic@example.test/";
+  await assert.rejects(async () => chat());
+  assert.deepEqual(calls[3], { path: "/api/v1/chat/completions", title: null, referer: null });
+});
 
 test("catalog requests reject retired modes and refresh only active provider endpoints", async t => {
   process.env.OPENROUTER_API_KEY = "catalog-test-key";
@@ -141,10 +179,13 @@ test("a local migration failure preserves the catalog without marking the provid
 });
 
 test("missing OpenRouter keys hide fresh and expired caches without deleting them and configuration restores access", async t => {
+  process.env.OPENROUTER_API_KEY = "catalog-test-key";
+  const revision = catalogRevision("openrouter");
+  process.env.OPENROUTER_API_KEY = "";
   for (const [index, mode] of modes.entries()) {
     await db.modelCatalogSnapshot.create({ data: {
       providerId: "openrouter", mode, fetchedAt: new Date(Date.now() - (index % 2 ? 48 * 60 * 60_000 : 0)),
-      models: [{ providerId: "openrouter", modelId: `example/${mode}`, name: mode, description: "", modes: [mode], supportsImageInput: false, supportsTools: false, contextLength: null, pricing: {}, ...(mode === "chat" ? { outputs: ["text"] } : {}) }],
+      models: { revision, rows: [{ providerId: "openrouter", modelId: `example/${mode}`, name: mode, description: "", modes: [mode], supportsImageInput: false, supportsTools: false, contextLength: null, pricing: {}, ...(mode === "chat" ? { outputs: ["text"] } : {}) }] },
     } });
   }
   const snapshots = await db.modelCatalogSnapshot.findMany({ orderBy: { mode: "asc" } });

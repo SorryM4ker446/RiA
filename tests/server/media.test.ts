@@ -151,6 +151,8 @@ test("image generation persists assets and passes reference image bytes to provi
   const input = await createImage();
   const url = `/api/media/${input.id}`;
   process.env.OPENROUTER_API_KEY = "test-provider-placeholder";
+  // Reference-image support must be confirmed for the current key.
+  await seedTestModelPreferences(db);
   const body = { prompt: "Image", inputImages: [{ url, mediaType: "image/png" }] };
   const response = await imageRoute.POST(request("/api/image", "POST", body));
   assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));

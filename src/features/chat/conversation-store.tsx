@@ -8,6 +8,7 @@ import { sidebarWorkspaces } from "@/features/chat/workspace-labels";
 import { mergeConversationReceipt, sameModelPreferences, type ChatSummary, type SummaryChange } from "@/features/chat/page-utils";
 import type { ChatScopedPreferences } from "@/features/chat/types";
 import { taskApi } from "@/features/tasks/task-client";
+import { announceModelPreferencesChanged } from "@/features/models/preference-events";
 import { lastActiveChatKey } from "@/features/chat/open-conversation";
 import { t } from "@/lib/locale";
 import { animateRemoval } from "@/lib/ui/removal";
@@ -599,6 +600,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
       }
       refreshOnReady = true;
     });
+    source.addEventListener("model-access", announceModelPreferencesChanged);
     source.addEventListener("scheduler", event => {
       let list: unknown;
       try { list = JSON.parse(event.data); } catch { return; }

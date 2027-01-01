@@ -10,8 +10,9 @@ import { useDesktopRuntime } from "@/lib/use-desktop-runtime";
 import { PageHeader } from "@/components/layout/page-header";
 import { ToolbarSearch } from "@/components/layout/page-toolbar";
 import { Reveal } from "@/components/ui/reveal";
-import { Info, MoreHorizontal, Trash2 } from "lucide-react";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { Info, MoreHorizontal, ShieldCheck, Trash2 } from "lucide-react";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import { Status } from "@/components/ui/status";
 import { useToast } from "@/components/ui/toast";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -26,10 +27,10 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { preferenceChanges, refreshPreferences } from "@/lib/models/preference-edits";
 import { savePreferences, settingsRequest, jsonRequest } from "@/features/settings/api-client";
 import { callLimitRanges, isModelModeAvailable, libraryModes, modelModes, modelRefKey, type ModelLibraryItem, type ModelPreferences, type ModelRef, type GenerationMode, type LibraryMode } from "@/lib/models/preferences-schema";
-import type { LibraryAvailability, LibraryModelFailure, ModelAvailability } from "@/lib/models/availability";
+import type { LibraryAvailability, ModelAvailability } from "@/lib/models/availability";
 import type { CatalogModel } from "@/lib/models/providers/types";
 import { useSettingsContext, useSettingsDirty, useSettingsProvider } from "@/features/settings/settings-context";
-import { announceModelPreferencesChanged } from "@/features/models/preference-events";
+import { announceModelPreferencesChanged, onCatalogRefresh, onModelPreferencesChanged, type CatalogRefresh, type CatalogResponse } from "@/features/models/preference-events";
 import { animateRemoval, removalKey } from "@/lib/ui/removal";
 import type { CatalogState } from "@/lib/models/catalog";
 type ProviderSummary = { providerId: ProviderId; displayName: string; configured: boolean; modes?: readonly LibraryMode[] };
@@ -121,6 +122,7 @@ function LibraryCapabilities({ item }: { item: ModelLibraryItem }) {
 export function ModelSettings({ active = true }: { active?: boolean }) {
   useLocale();
   const toast = useToast();
+  const confirm = useConfirm();
   const visible = useRef(active);
   useLayoutEffect(() => { visible.current = active; }, [active]);
   const [form, setForm] = useState<{ base: ModelPreferences; draft: ModelPreferences } | null>(null);
@@ -136,7 +138,7 @@ export function ModelSettings({ active = true }: { active?: boolean }) {
   const [availability, setAvailability] = useState<LibraryAvailability>({});
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
   const { saving } = useSettingsContext();
-  const [warnings, setWarnings] = useState<string[]>([]), [running, setBusy] = useState(false), [error, setError] = useState("");
+  const [running, setBusy] = useState(false), [error, setError] = useState("");
   // Models being added or removed. Only their own button or row waits: the rest of the page stays as
   // it is, so a library change does not dim and undim every control on it.
   const [pendingModels, setPendingModels] = useState<ReadonlySet<string>>(() => new Set());
@@ -145,32 +147,55 @@ export function ModelSettings({ active = true }: { active?: boolean }) {
   const busy = running || (saving && !pendingModels.size);
   const pendingKeys = useRef(new Set<string>());
   const libraryWrites = useRef<Promise<void>>(Promise.resolve());
-  const load = useCallback(async () => {
-    const preferences = await settingsRequest<{ data: ModelPreferences; availability: LibraryAvailability; providers: ProviderSummary[]; recentFailures: LibraryModelFailure[] }>("/api/models");
-    setForm(current => current ? refreshPreferences(current.base, current.draft, preferences.data)
-      : { base: preferences.data, draft: preferences.data });
-    setAvailability(preferences.availability ?? {});
-    setProviders(preferences.providers ?? []);
-    setWarnings(preferences.recentFailures.map(item => tf("models.notFoundOn", { modelId: item.modelId, date: formatDateTime(item.failedAt, { month: "short", day: "numeric" }) })));
+  const load = useCallback(() => {
+    const read = libraryWrites.current.then(async () => {
+      const preferences = await settingsRequest<{ data: ModelPreferences; availability: LibraryAvailability; providers: ProviderSummary[] }>("/api/models");
+      setForm(current => current ? refreshPreferences(current.base, current.draft, preferences.data)
+        : { base: preferences.data, draft: preferences.data });
+      setAvailability(preferences.availability ?? {});
+      setProviders(preferences.providers ?? []);
+    });
+    libraryWrites.current = read.catch(cause => setError(cause instanceof Error ? cause.message : t("models.error.load")));
+    return libraryWrites.current;
   }, []);
-  const latestCatalog = useRef(new Map<string, symbol>());
-  const loadCatalog = useCallback(async (providerId: ProviderId, mode: LibraryMode, force = false) => {
+  const latestCatalog = useRef(new Map<string, { shared?: CatalogRefresh }>());
+  const loadCatalog = useCallback(async (providerId: ProviderId, mode: LibraryMode, source: "browse" | "manual" | CatalogRefresh = "browse") => {
     const key = providerId + ":" + mode;
-    const token = Symbol();
+    const pending = latestCatalog.current.get(key);
+    if (pending && source === "browse") return;
+    const force = source === "manual";
+    const shared = typeof source === "object" ? source : pending?.shared;
+    const token = { shared };
     latestCatalog.current.set(key, token);
-    const suffix = force ? "" : `?providerId=${encodeURIComponent(providerId)}&mode=${mode}`;
-    const response = await settingsRequest<{ catalogs: Record<string, Partial<Record<LibraryMode, CatalogState>>> }>(`/api/models/catalog${suffix}`, force ? jsonRequest("POST", { providerId, mode }) : undefined);
-    if (latestCatalog.current.get(key) !== token) return;
-    const catalog = response.catalogs[providerId] ?? {};
-    if (!catalog[mode]) throw new Error(t("models.error.loadCatalog"));
-    setCatalogs(current => ({ ...current, [providerId]: { ...current[providerId], ...catalog } }));
-    if (catalog[mode].libraryChanged || force || catalog[mode].source === "live" || catalog[mode].failure) {
-      const refresh = libraryWrites.current.then(load);
-      libraryWrites.current = refresh.catch(() => {});
-      await refresh;
-      if (catalog[mode].libraryChanged) announceModelPreferencesChanged();
+    const current = () => latestCatalog.current.get(key) === token && !shared?.signal.aborted;
+    let catalog: CatalogState;
+    try {
+      const suffix = force ? "" : `?providerId=${encodeURIComponent(providerId)}&mode=${mode}`;
+      const response = await (shared?.request ?? settingsRequest<CatalogResponse>(`/api/models/catalog${suffix}`, force ? jsonRequest("POST", { providerId, mode }) : undefined));
+      if (!current()) return;
+      const result = response.catalogs[providerId]?.[mode];
+      if (!result) throw new Error(t("models.error.loadCatalog"));
+      catalog = result;
+    } catch (cause) {
+      if (!current()) return;
+      if (force) throw cause;
+      const error = cause instanceof Error ? cause.message : t("models.error.loadCatalog");
+      const failed: CatalogState = { providerId, mode, error, source: "empty", stale: false, failure: null, skipped: 0, models: [], fetchedAt: null };
+      setCatalogs(previous => previous[providerId]?.[mode] ? previous
+        : { ...previous, [providerId]: { ...previous[providerId], [mode]: failed } });
+      return;
+    } finally {
+      if (latestCatalog.current.get(key) === token) latestCatalog.current.delete(key);
     }
-    return catalog[mode];
+    // A shared response may contain several modes. Each has its own request
+    // order; a newer result for another mode must survive this one.
+    setCatalogs(previous => ({ ...previous, [providerId]: { ...previous[providerId], [mode]: catalog } }));
+    // The restart already announces its batch to every preferences reader.
+    if (!shared && catalog.libraryChanged) {
+      announceModelPreferencesChanged();
+      await libraryWrites.current; // Our own listener queued the preferences read.
+    } else if (!shared && (force || catalog.source === "live" || catalog.failure)) await load();
+    return catalog;
   }, [load]);
   const selected = providers.find(provider => provider.providerId === catalogProvider)
     ?? providers.find(provider => provider.configured) ?? providers[0];
@@ -181,20 +206,25 @@ export function ModelSettings({ active = true }: { active?: boolean }) {
   const catalogMode = filter.provider === activeProvider && modes.includes(filter.mode) ? filter.mode : modes[0];
   const query = filter.provider === activeProvider ? filter.query : "";
   const activeCatalog = activeProvider ? catalogs[activeProvider]?.[catalogMode] : undefined;
-  useEffect(() => { void load().catch(cause => setError(cause instanceof Error ? cause.message : t("models.error.load"))); }, [load]);
+  useEffect(() => {
+    void load();
+    return onModelPreferencesChanged(load);
+  }, [load]);
+  useEffect(() => {
+    const requests = latestCatalog.current;
+    const unsubscribe = onCatalogRefresh(refresh => {
+      for (const mode of refresh.modes) void loadCatalog(refresh.providerId, mode, refresh);
+    });
+    return () => {
+      unsubscribe();
+      for (const [key, request] of requests) if (request.shared) requests.delete(key);
+    };
+  }, [loadCatalog]);
   // The provider list arrives with the preferences, so the first provider is
   // only known after that load; until then there is nothing to fetch.
   useEffect(() => {
     if (!canBrowse || activeCatalog) return;
-    let current = true;
-    void loadCatalog(activeProvider, catalogMode).catch(cause => {
-      if (!current) return;
-      const error = cause instanceof Error ? cause.message : t("models.error.loadCatalog");
-      const failed: CatalogState = { providerId: activeProvider, mode: catalogMode, error,
-        source: "empty", stale: false, failure: null, skipped: 0, models: [], fetchedAt: null };
-      setCatalogs(previous => ({ ...previous, [activeProvider]: { ...previous[activeProvider], [catalogMode]: failed } }));
-    });
-    return () => { current = false; };
+    void loadCatalog(activeProvider, catalogMode);
   }, [activeProvider, canBrowse, activeCatalog, catalogMode, loadCatalog]);
   async function addFromCatalog(item: CatalogModel) {
     const key = modelRefKey(item);
@@ -250,7 +280,7 @@ export function ModelSettings({ active = true }: { active?: boolean }) {
     return [...new Set(refs.map(ref => modelRefKey(ref)))];
   }, [settings]);
   const filteredModels = useMemo(() => (activeCatalog?.models ?? []).filter(item => `${item.modelId} ${item.name} ${item.description}`.toLowerCase().includes(query.toLowerCase())), [activeCatalog, query]);
-  const added = useMemo(() => new Set(settings?.library.filter(item => isModelModeAvailable(item, catalogMode)).map(item => modelRefKey(item)) ?? []), [settings, catalogMode]);
+  const added = useMemo(() => new Set(settings?.library.filter(item => item.modes.includes(catalogMode)).map(item => modelRefKey(item)) ?? []), [settings, catalogMode]);
   async function save() {
     if (!form) return;
     const write = libraryWrites.current.then(async () => {
@@ -272,26 +302,58 @@ export function ModelSettings({ active = true }: { active?: boolean }) {
     embedding: modelChoices(settings?.library ?? [], "embedding"),
   };
   const providersById = new Map(providers.map(provider => [provider.providerId, provider]));
+  async function verify(item: ModelLibraryItem, mode: LibraryMode) {
+    const { providerId, modelId } = item;
+    const label = modeNames()[mode];
+    const provider = providersById.get(providerId)?.displayName ?? providerId;
+    const approved = await confirm({
+      title: tf("models.access.verifyTitle", { mode: label }), action: t("models.access.verifyAction"),
+      description: tf("models.access.verifyDetails", { provider, model: modelId })
+        + (mode === "embedding" ? " " + t("models.access.verifyEmbedding") : ""),
+    });
+    if (!approved || !visible.current) return;
+    await changeLibrary(modelRefKey(item), async () => {
+      try {
+        await settingsRequest("/api/models/verify", jsonRequest("POST", { model: { providerId, modelId }, mode }));
+        toast(tf("models.access.verified", { model: modelId, mode: label }));
+      } finally { announceModelPreferencesChanged(); }
+    });
+  }
   // Written out rather than interpolated: the locale table is typed by key, and
   // a computed string would quietly fall out of that check.
   const availabilityLabels: Record<ModelAvailability["state"], () => string> = {
     ready: () => t("models.availability.ready"),
+    denied: () => t("models.access.deniedStatus"),
     notChecked: () => t("models.availability.notChecked"),
     unconfigured: () => t("models.availability.unconfigured"),
     catalogUnavailable: () => t("models.availability.catalogUnavailable"),
     notInCatalog: () => t("models.availability.notInCatalog"),
   };
   function availabilityLabel(item: ModelLibraryItem) {
-    // An add response contains the library entry but no availability map.
-    const state = providersById.get(item.providerId)?.configured === false
-      ? "unconfigured" : availability[modelRefKey(item)]?.state;
-    return state && state !== "ready" ? <Status className="max-w-full whitespace-normal wrap-anywhere" tone="warning">{availabilityLabels[state]()}</Status> : null;
+    const status = availability[modelRefKey(item)];
+    const modes = item.modes.filter(mode => !item.unavailableModes?.includes(mode));
+    if (providersById.get(item.providerId)?.configured === false) return <Status tone="warning">{availabilityLabels.unconfigured()}</Status>;
+    if (modes.some(mode => item.accessDenied?.[mode] === "key")) return <Status tone="danger">{t("models.access.keyStatus")}</Status>;
+    if (!status?.byMode && !item.accessDenied) return status && status.state !== "ready" && modes.length
+      ? <Status className="max-w-full whitespace-normal wrap-anywhere" tone="warning">{availabilityLabels[status.state]()}</Status> : null;
+    return modes.map(mode => {
+      const state = item.accessDenied?.[mode] ? "denied" : status?.byMode?.[mode];
+      if (!state || state === "ready") return null;
+      const label = availabilityLabels[state]();
+      return <Status key={mode} className="max-w-full whitespace-normal wrap-anywhere" tone={state === "denied" ? "danger" : "warning"}>
+        {modes.length > 1 ? tf("models.access.modeStatus", { mode: modeNames()[mode], status: label }) : label}
+      </Status>;
+    });
+  }
+  function verificationModes(item: ModelLibraryItem) {
+    if (!providersById.get(item.providerId)?.configured) return [];
+    return item.modes.filter(mode => !item.unavailableModes?.includes(mode));
   }
 
   const limitProblems = settings ? callLimitProblems(settings.callLimits) : new Set<CallLimitKey | "timeZone">();
   return <>
     <PageHeader level={2} title={t("ui.settingsOverlay.models")} description={t("ui.settingsOverlay.modelsDescription")} />
-    <Reveal className="-mt-7">{error ? <p role="alert" className="mt-7 rounded-lg bg-destructive/5 p-3 text-sm text-destructive shadow-hairline">{localizeMessage(error)}</p> : null}</Reveal>{warnings.map(warning => <p role="alert" key={warning} className="break-words rounded-lg bg-warning/5 p-3 text-sm text-warning shadow-hairline">{warning}</p>)}
+    <Reveal className="-mt-7">{error ? <p role="alert" className="mt-7 rounded-lg bg-destructive/5 p-3 text-sm text-destructive shadow-hairline">{localizeMessage(error)}</p> : null}</Reveal>
     {settings && <>
       <section id="model-library" className="models-section page-section flex flex-col gap-4" aria-label={t("models.libraryLabel")}><div className="flex items-baseline gap-2"><h2 className="text-base font-semibold tracking-title">{t("models.libraryTitle")}</h2><span className="text-xs text-muted-foreground">{settings.library.length}</span></div>
         {settings.library.length ? <ul className="item-list models-library-list" style={{ "--cols": "minmax(0, 1fr) 3.5rem" } as React.CSSProperties}>{settings.library.map(item => <li key={modelRefKey(item)} {...removalKey(`model:${modelRefKey(item)}`)} className="item-row data-row catalog-library-row min-w-0">
@@ -303,11 +365,23 @@ export function ModelSettings({ active = true }: { active?: boolean }) {
               {availabilityLabel(item)}
             </p>
             <LibraryCapabilities item={item} />
+            {(item.accessDenied || availability[modelRefKey(item)]?.state === "notInCatalog") && <div className="mt-1 flex flex-wrap gap-2">
+              {verificationModes(item).filter(mode => item.accessDenied?.[mode] || !item.accessDenied).map(mode =>
+                <Button key={mode} size="sm" variant="outline" disabled={busy || pendingModels.has(modelRefKey(item))}
+                  onClick={() => void verify(item, mode)}>{tf("models.access.verify", { mode: modeNames()[mode] })}</Button>)}
+              {desktop && <Button size="sm" variant="ghost" onClick={() => openProvider("services", item.providerId)}>{t("models.access.updateKey")}</Button>}
+            </div>}
           </div>
           <DropdownMenu modal={false}>
             <DropdownMenuTrigger asChild><Button size="icon-sm" variant="ghost" className="item-row-action col-end" disabled={busy || pendingModels.has(modelRefKey(item))} aria-busy={pendingModels.has(modelRefKey(item)) || undefined} aria-label={tf("ui.assistants.moreActionsFor", { v0: item.name })}><MoreHorizontal aria-hidden="true" /></Button></DropdownMenuTrigger>
             <DropdownMenuContent align="end">
+              {!!verificationModes(item).length && <><DropdownMenuGroup>{verificationModes(item).map(mode =>
+                <DropdownMenuItem key={mode} onSelect={() => void verify(item, mode)}>
+                  <ShieldCheck aria-hidden="true" />{tf("models.access.verify", { mode: modeNames()[mode] })}
+                </DropdownMenuItem>)}</DropdownMenuGroup><DropdownMenuSeparator /></>}
+              <DropdownMenuGroup>
               <DropdownMenuItem variant="destructive" onSelect={() => void changeLibrary(modelRefKey(item), async () => { const result = await settingsRequest<{ data: ModelPreferences }>("/api/models/library", jsonRequest("POST", { action: "remove", model: { providerId: item.providerId, modelId: item.modelId } })); await animateRemoval(`model:${modelRefKey(item)}`, () => takeRemoval(result.data, item)); toast(tf("models.removedFromLibrary", { modelId: item.modelId })); })}><Trash2 aria-hidden="true" />{t("models.remove")}</DropdownMenuItem>
+              </DropdownMenuGroup>
             </DropdownMenuContent>
           </DropdownMenu></li>)}</ul> : <p className="empty-state models-library-empty">{t("models.libraryEmpty")}</p>}
       </section>
@@ -317,7 +391,7 @@ export function ModelSettings({ active = true }: { active?: boolean }) {
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <div className="w-60 max-w-full"><ProviderPicker providers={providers} value={activeProvider ?? ""} onValueChange={setCatalogProvider} label={t("models.providerTabsLabel")} disabled={busy} /></div>
             <RefreshButton iconOnly disabled={busy || !canBrowse || !activeCatalog} onClick={() => void run(async () => {
-              const result = await loadCatalog(activeProvider, catalogMode, true);
+              const result = await loadCatalog(activeProvider, catalogMode, "manual");
               if (result?.source === "live") toast(t("models.notice.catalogRefreshed"));
             })} label={t("models.refreshCatalog")} />
           </div>

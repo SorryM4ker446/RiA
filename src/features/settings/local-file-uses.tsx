@@ -5,6 +5,8 @@ import { useState } from "react";
 import { FolderOpen } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { Button } from "@/components/ui/button";
+import { chatModelLabel } from "@/lib/ai/ui-message";
+import type { ModelRef } from "@/lib/models/preferences-schema";
 import { t, tf, localizeMessage } from "@/lib/locale";
 import { cn } from "@/lib/utils/cn";
 
@@ -17,17 +19,9 @@ export type LocalFileUse = {
   toolId: string;
 };
 
-/**
- * What a turn read or produced, and where it went.
- *
- * Shown rather than implied because a granted folder is the one place where
- * content leaves the machine in a way the user did not type into the message:
- * reading a file sends it to whichever provider answers the turn. The provider
- * is named for the same reason the folder is — the user can see what was used,
- * so a surprising disclosure is visible before the next turn rather than
- * discovered later.
- */
-export function LocalFileUses({ uses, modelLabel, compact = false }: { uses: LocalFileUse[]; modelLabel?: string; compact?: boolean }) {
+// A local tool can finish before the next request fails or switches providers.
+// The final answer identifies its model but cannot establish every file recipient.
+export function LocalFileUses({ uses, answeredBy, compact = false }: { uses: LocalFileUse[]; answeredBy?: ModelRef; compact?: boolean }) {
   useLocale();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -81,7 +75,7 @@ export function LocalFileUses({ uses, modelLabel, compact = false }: { uses: Loc
           </li>
         ))}
       </ul>
-      {modelLabel ? <p className="mt-1 text-muted-foreground">{tf("localFiles.sentTo", { model: modelLabel })}</p> : null}
+      {answeredBy ? <p className="mt-1 wrap-anywhere text-muted-foreground">{tf("localFiles.answeredBy", { model: chatModelLabel(answeredBy) })}</p> : null}
       {error ? <p className="mt-1 text-destructive">{localizeMessage(error)}</p> : null}
     </div>
   );

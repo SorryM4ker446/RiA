@@ -1,6 +1,10 @@
 import { t, tf } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { getModelProvider } from "@/lib/models/providers";
+import type { ModelAccessIssue, ModelRef } from "./preferences-schema";
+import { providerAccessFailure } from "./providers/access-failure";
+
+export { providerAccessFailure };
 
 /*
  * What a model provider's refusal means for the person, wherever the call was
@@ -11,6 +15,19 @@ import { getModelProvider } from "@/lib/models/providers";
 
 /** Where the person fixes a failure, carried in an error's `details.fix` for the page to offer. */
 export type ProviderFix = "apiKeys" | "models";
+
+export function modelAccessError(reason: ModelAccessIssue, ref: ModelRef): ApiError {
+  if (reason === "unconfigured") return new ApiError({
+    code: "CONFIGURATION_ERROR",
+    message: tf("lib.chat.providerKeyMissing", { provider: getModelProvider(ref.providerId).displayName }),
+    details: { fix: "apiKeys" },
+  });
+  return Object.assign(new ApiError({
+    code: "CONFIGURATION_ERROR",
+    message: tf(reason === "key" ? "models.access.key" : "models.access.denied", { model: ref.modelId }),
+    details: { fix: reason === "key" ? "apiKeys" : "models" },
+  }), { accessFailure: reason });
+}
 
 /** A quota refusal can share HTTP 429 with a temporary rate limit. */
 export function insufficientQuota(error: unknown) {
@@ -36,6 +53,10 @@ export function providerStatusOf(error: unknown): number | undefined {
 }
 
 export function describeProviderError(error: unknown, providerName?: string) {
+  const access = providerAccessFailure(error);
+  // Indexing may receive the translated error. Keep the confirmed refusal
+  // independent of display hints such as a generic 404's suggested fix.
+  if (access) return Object.assign(describeProviderStatus(access === "key" ? 401 : 404, providerName), { accessFailure: access });
   const response = providerResponse(error);
   return describeProviderStatus(insufficientQuota(response?.cause) ? 402 : response?.status, providerName);
 }

@@ -6,8 +6,9 @@ import { ApiError } from "@/lib/server/api-error";
 import { dataRequestContext } from "@/lib/server/data-operations";
 import { getModelPreferences } from "@/lib/models/preferences";
 import { modelRefKey, defaultModelPreferences, upgradeModelPreferences, type LibraryMode, type ModelRef } from "@/lib/models/preferences-schema";
-import { currentUsageStage, isBackgroundCall, modelCallSource, type CallSource } from "./call-context";
+import { currentUsageStage, internalModelRoute, isBackgroundCall, modelCallSource, type CallSource } from "./call-context";
 import { holdForAttempt, slotForCall } from "./call-slots";
+import { assertModelAccess, captureModelAccess, MODEL_ACCESS_ID, type AccessIntent, type ModelAccess, type ModelConnection } from "./access";
 
 import { t } from "@/lib/locale";
 export function budgetDay(now: Date, timeZone: string) {
@@ -20,8 +21,12 @@ export function estimatedCallCost(prompt: unknown, maxOutputTokens: number | und
   const input = estimateAdmissionInput(prompt, tools);
   return (input * Math.max(rate.inputPerMillion, rate.cacheReadPerMillion ?? 0, rate.cacheWritePerMillion ?? 0) + maxOutputTokens * rate.outputPerMillion) / 1_000_000;
 }
-export async function beginModelAttempt(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown; tools?: readonly unknown[]; maxOutputTokens?: number; fallback?: boolean; source?: CallSource; background?: boolean; signal?: AbortSignal }) {
+export async function beginModelAttempt(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown; tools?: readonly unknown[]; maxOutputTokens?: number; fallback?: boolean; fallbackFrom?: ModelConnection; source?: CallSource; background?: boolean; signal?: AbortSignal; intent?: AccessIntent; credential?: string | null }) {
   input.signal?.throwIfAborted();
+  const access = captureModelAccess(input.ref, input.mode, input.intent);
+  if (input.credential !== undefined) access.revision = input.credential;
+  access.fallbackFrom = input.fallbackFrom;
+  if (access.mode === "chat" && access.intent === "call") access.internal = internalModelRoute();
   const source = input.source ?? modelCallSource();
   const background = isBackgroundCall(source, input.background);
   // A place for the call: the turn's own when it is part of one, otherwise one
@@ -29,7 +34,7 @@ export async function beginModelAttempt(input: { mode: LibraryMode; ref: ModelRe
   // recorded (recordModelAttempt), or here when it is not admitted.
   const slot = await slotForCall(background || source === "embedding" ? "background" : "foreground", input.signal);
   try {
-    const admitted = await admit(input, source, background);
+    const admitted = await admit(input, source, background, access);
     holdForAttempt(admitted.id, slot.release);
     return admitted;
   } catch (error) {
@@ -38,7 +43,7 @@ export async function beginModelAttempt(input: { mode: LibraryMode; ref: ModelRe
   }
 }
 
-async function admit(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown; tools?: readonly unknown[]; maxOutputTokens?: number; fallback?: boolean; signal?: AbortSignal }, source: CallSource, background: boolean) {
+async function admit(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown; tools?: readonly unknown[]; maxOutputTokens?: number; fallback?: boolean; signal?: AbortSignal }, source: CallSource, background: boolean, access: ModelAccess) {
   const now = new Date(), id = randomUUID();
   return db.$transaction(async tx => {
     // Acquire SQLite's writer before reading counters, so concurrent admissions
@@ -46,8 +51,10 @@ async function admit(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown
     // run at once is decided before this, by the places (call-slots).
     await tx.$executeRaw`INSERT OR IGNORE INTO model_call_days (day, calls, estimatedUsd) VALUES ('lock', 0, 0)`;
     await tx.$executeRaw`UPDATE model_call_days SET calls = calls WHERE day = 'lock'`;
-    const stored = await tx.workspacePreference.findUnique({ where: { id: "local" } });
+    const rows = await tx.workspacePreference.findMany({ where: { id: { in: ["local", MODEL_ACCESS_ID] } } });
+    const stored = rows.find(row => row.id === "local");
     const preferences = stored ? upgradeModelPreferences(stored.settings) : defaultModelPreferences();
+    assertModelAccess(access, rows.find(row => row.id === MODEL_ACCESS_ID)?.settings, preferences);
     const limits = preferences.callLimits;
     const rate = preferences.rates[modelRefKey(input.ref)];
     const isImage = input.mode === "image";
@@ -74,9 +81,10 @@ async function admit(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown
       if (limits.backgroundDailyEstimatedUsd !== null && counter.estimatedUsd + estimate! > limits.backgroundDailyEstimatedUsd) {
         throw new ApiError({ code: "BACKGROUND_LIMIT", message: t("server.background.dailyLimit") });
       }
-      // Submitted attempts consume the daily allowance even on failure/abort.
-      // Unknown billing must not allow a cancel-and-retry budget bypass.
+      // Reserve before submission. Only a confirmed local stop may release
+      // the estimate, using the original budget day even if settings change.
       await tx.modelCallDay.update({ where: { day }, data: { estimatedUsd: { increment: estimate ?? 0 } } });
+      if (estimate) access.reservation = { attemptId: id, day };
     }
     input.signal?.throwIfAborted();
     const stage = currentUsageStage();
@@ -89,7 +97,7 @@ async function admit(input: { mode: LibraryMode; ref: ModelRef; prompt?: unknown
     await tx.modelRequest.create({ data: { id, usageId: stage?.id, requestId: dataRequestContext()?.requestId ?? randomUUID(), source, mode: input.mode, modelId: input.ref.modelId, modelProvider: input.ref.providerId,
       status: "pending", durationMs: 0, costSource: "unknown", estimatedUsd: estimate, fallback: input.fallback ?? false, createdAt: now } });
     await tx.modelCallDay.deleteMany({ where: { day: { lt: new Date(now.getTime() - 90 * 86_400_000).toISOString().slice(0, 10) } } });
-    return { id, rate };
+    return { id, rate, access };
   });
 }
 

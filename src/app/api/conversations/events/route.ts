@@ -3,7 +3,7 @@ import { onWorkspaceRestored } from "@/lib/server/workspace-version";
 import { NextRequest } from "next/server";
 import { requireLocalWorkspace } from "@/lib/local/workspace";
 import { liveTurnIds, onTurnEvent, type TurnEvent } from "@/lib/chat/live-turns";
-import { onConversationsChanged, onMemoryWrite, onSchedulerChange, schedulerChangesSinceStartup } from "@/lib/conversations/events";
+import { onConversationsChanged, onMemoryWrite, onModelAccessChange, onSchedulerChange, schedulerChangesSinceStartup } from "@/lib/conversations/events";
 import { onSubagentEvent } from "@/lib/agents/subagents";
 import { createApiErrorResponse, normalizeApiError } from "@/lib/server/api-error";
 import { db } from "@/db";
@@ -63,6 +63,7 @@ export async function GET(req: NextRequest) {
       const offTurn = onTurnEvent(event => { void onTurn(event); });
       const offChanged = onConversationsChanged((readIds, removedIds, archivedAt) => send("changed", { readIds, removedIds, archivedAt }));
       const offMemory = onMemoryWrite(event => send("memory", event));
+      const offAccess = onModelAccessChange(() => send("model-access", {}));
       const scheduler = schedulerChangesSinceStartup();
       const offScheduler = onSchedulerChange(source => send("scheduler", source));
       const offSubagent = onSubagentEvent(event => send("subagent", event));
@@ -74,7 +75,7 @@ export async function GET(req: NextRequest) {
         if (!open) return;
         open = false;
         req.signal.removeEventListener("abort", close);
-        offRestore(); offTurn(); offChanged(); offMemory(); offScheduler(); offSubagent(); clearInterval(keepalive);
+        offRestore(); offTurn(); offChanged(); offMemory(); offAccess(); offScheduler(); offSubagent(); clearInterval(keepalive);
         try { controller.close(); } catch { /* Already closed by the reader. */ }
       };
       if (req.signal.aborted) { close(); return; }

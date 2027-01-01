@@ -7,13 +7,17 @@ import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { imageModelUnavailable } from "@/lib/media/limits";
 import { getModelProvider, type CatalogGenerator, type CatalogModel } from "@/lib/models/providers";
-import { cachedGeneratorIds, catalogRows, legacyChatListings } from "./catalog-snapshot";
+import { cachedGeneratorIds, catalogRevision, catalogRows, legacyChatListings } from "./catalog-snapshot";
+import { MODEL_ACCESS_ID, modelAccessSnapshot, assertCurrentCredential, beforeModelSubmission, type ModelAccess } from "./access";
+import { modelAccessError } from "./provider-errors";
 import { mergePreferenceChanges, preferencePatch } from "./preference-edits";
 import {
   DEFAULT_IMAGE_REQUESTS_PER_MINUTE,
   defaultModelPreferences,
   modelModes,
   libraryModel,
+  modelAccessIssue,
+  savedLibraryModel,
   modelLibraryItemSchema,
   modelRefKey,
   preferencesSchema,
@@ -28,6 +32,7 @@ import {
 } from "@/lib/models/preferences-schema";
 
 export const PREFERENCE_ROW_ID = "local";
+export const OPENROUTER_IMAGE_INPUT_ID = "local.openrouterImageInputRevision";
 // This describes queues still in this installation's chat storage, not a
 // model setting. A preferences save or a portable export must not copy it.
 export const INHERITED_QUEUE_REVIEW_ID = "local.reviewInheritedChatQueue";
@@ -106,14 +111,14 @@ export async function withModelLease<T>(mode: LibraryMode, ref: ModelRef, operat
 }
 
 /** The consumer owns this lease until its provider stream terminates. */
-export async function acquireModelLease(mode: LibraryMode, ref: ModelRef) {
+export async function acquireModelLease(mode: LibraryMode, ref: ModelRef, intent: "call" | "verify" = "call") {
   const key = modelRefKey(ref);
   const model = await withModelSettingsLock(async () => {
     if (settingsLock.removingModels.has(key)) {
       throw new ApiError({ code: "CONFIGURATION_ERROR", message: `${t("lib.models.modelWord")} ${ref.modelId} ${t("lib.models.removingSuffix")}` });
     }
     const settings = await getModelPreferences();
-    const model = libraryModel(settings, mode, ref);
+    const model = intent === "verify" ? savedLibraryModel(settings, mode, ref) : modelForCall(settings, mode, ref);
     if (!model) throw new ApiError({ code: "CONFIGURATION_ERROR", message: `${t("lib.models.modelWord")} ${ref.modelId} ${t("lib.models.notInLibrary")}${mode}${t("lib.models.notInLibraryHint")}` });
     incrementLease(key);
     return model;
@@ -122,18 +127,24 @@ export async function acquireModelLease(mode: LibraryMode, ref: ModelRef) {
   return { model, release: () => release ??= releaseModelLease(key) };
 }
 
+export function portablePreferences(settings: ModelPreferences) {
+  return { ...settings, library: settings.library.map(item => {
+    if (!item.unavailableModes && !item.unconfigured && !item.accessDenied && !item.verifiedModes) return item;
+    const stored = { ...item };
+    delete stored.unavailableModes;
+    delete stored.unconfigured;
+    delete stored.accessDenied;
+    delete stored.verifiedModes;
+    return stored;
+  }) };
+}
+
 async function persist(tx: PreferenceTx, settings: ModelPreferences) {
   // Default-valued optional settings can be omitted from the stored document.
-  const { auxiliary, callLimits, ...rest } = settings;
+  const { auxiliary, callLimits, ...rest } = portablePreferences(settings);
   const { imageRequestsPerMinute, ...otherCallLimits } = callLimits;
   const stored: Prisma.InputJsonValue = {
     ...rest,
-    library: rest.library.map(item => {
-      if (!item.unavailableModes) return item;
-      const stored = { ...item };
-      delete stored.unavailableModes;
-      return stored;
-    }),
     ...(auxiliary ? { auxiliary } : {}),
     callLimits: imageRequestsPerMinute === DEFAULT_IMAGE_REQUESTS_PER_MINUTE ? otherCallLimits : callLimits,
   };
@@ -144,27 +155,81 @@ async function persist(tx: PreferenceTx, settings: ModelPreferences) {
   });
 }
 
+// The endpoint check is account-specific, unlike the portable model ID,
+// pricing, and chat vision flags. Clear the entire batch before applying any
+// new checks, even when the current directory only lists one saved editor.
+function clearStaleImageInputs(items: ModelLibraryItem[], stored: unknown) {
+  const revision = catalogRevision("openrouter");
+  if ((stored ?? "") === (revision ?? "")) return false;
+  let changed = false;
+  for (const item of items) {
+    if (item.providerId !== "openrouter" || !item.modes.includes("image")) continue;
+    if (item.endpointImageInput !== null || (!item.modes.includes("chat") && item.supportsImageInput)) changed = true;
+    item.endpointImageInput = null;
+    if (!item.modes.includes("chat")) item.supportsImageInput = false;
+  }
+  return changed;
+}
+
+async function bindImageInputs(tx: PreferenceTx, revision: ReturnType<typeof catalogRevision>) {
+  if (revision !== catalogRevision("openrouter")) throw new ApiError({ code: "CONFLICT", message: t("models.access.changed") });
+  const id = OPENROUTER_IMAGE_INPUT_ID;
+  const settings = revision ?? "";
+  await tx.workspacePreference.upsert({ where: { id }, create: { id, settings }, update: { settings } });
+}
+
+function applyImageDetails(item: ModelLibraryItem, row: CatalogModel) {
+  let changed = false;
+  if (row.imageConstraints && JSON.stringify(row.imageConstraints) !== JSON.stringify(item.imageConstraints ?? {})) {
+    item.imageConstraints = row.imageConstraints;
+    changed = true;
+  }
+  // An unavailable endpoint listing cannot revoke a same-account check.
+  if (item.providerId === "openrouter" && row.endpointImageInput != null && row.endpointImageInput !== item.endpointImageInput) {
+    item.endpointImageInput = row.endpointImageInput;
+    if (!item.modes.includes("chat")) item.supportsImageInput = row.endpointImageInput;
+    changed = true;
+  }
+  return changed;
+}
+
 async function applyCachedImageConstraints(tx: PreferenceTx, items: ModelLibraryItem[]) {
   const images = items.filter(item => item.modes.includes("image"));
   if (!images.length) return;
+  const revision = catalogRevision("openrouter");
   const snapshots = await tx.modelCatalogSnapshot.findMany({
     where: { mode: "image", providerId: { in: [...new Set(images.map(item => item.providerId))] } },
   });
-  const limits = new Map(snapshots.flatMap(snapshot => catalogRows(snapshot, new Set()).map(row =>
-    [modelRefKey(row), row.imageConstraints] as const)));
+  const listed = new Map(snapshots.flatMap(snapshot => catalogRows(snapshot, new Set()).map(row =>
+    [modelRefKey(row), row] as const)));
+  let checked = false;
   for (const item of images) {
-    const constraints = limits.get(modelRefKey(item));
-    if (constraints) item.imageConstraints = constraints;
+    const row = listed.get(modelRefKey(item));
+    if (!row) continue;
+    applyImageDetails(item, row);
+    if (item.providerId === "openrouter" && row.endpointImageInput != null) checked = true;
   }
+  if (checked) await bindImageInputs(tx, revision);
 }
 
 export async function readPreferences(tx: PreferenceTx, freshChat?: CatalogModel[]): Promise<ModelPreferences> {
-  const record = await tx.workspacePreference.findUnique({ where: { id: PREFERENCE_ROW_ID } });
-  if (!record) return defaultModelPreferences();
+  return (await preferenceSnapshot(tx, freshChat)).settings;
+}
+
+async function preferenceSnapshot(tx: PreferenceTx, freshChat?: CatalogModel[]): Promise<{
+  settings: ModelPreferences; applyAccess: ReturnType<typeof modelAccessSnapshot>;
+}> {
+  const rows = await tx.workspacePreference.findMany({ where: { id: { in: [PREFERENCE_ROW_ID, MODEL_ACCESS_ID, OPENROUTER_IMAGE_INPUT_ID] } } });
+  const record = rows.find(row => row.id === PREFERENCE_ROW_ID);
+  const applyAccess = modelAccessSnapshot(rows.find(row => row.id === MODEL_ACCESS_ID)?.settings);
+  const imageRevision = rows.find(row => row.id === OPENROUTER_IMAGE_INPUT_ID)?.settings;
+  if (!record) return { settings: defaultModelPreferences(), applyAccess };
   const legacy = storedModelPreferencesSchema.safeParse(record.settings);
   if (!legacy.success) throw new ApiError({ code: "CONFIGURATION_ERROR", message: t("lib.models.invalidSettings") });
   if (legacy.data.version === 4) {
-    const settings = legacy.data;
+    const settings = portablePreferences(legacy.data);
+    settings.library.forEach(applyAccess);
+    clearStaleImageInputs(settings.library, imageRevision);
     if (settings.library.some(row => isGatewayId(row.providerId))) {
       const active = configuredGateways();
       for (const row of settings.library) {
@@ -180,11 +245,11 @@ export async function readPreferences(tx: PreferenceTx, freshChat?: CatalogModel
         row.supportsImageInput = row.modes.includes("chat") ? !!chat?.supportsImageInput : row.endpointImageInput === true;
       }
     }
-    return settings;
+    return { settings, applyAccess };
   }
   // A plain read may have raced a save or another upgrade. Read the row
   // again inside the transaction that will publish the upgraded document.
-  if (tx === db) return db.$transaction(inner => readPreferences(inner, freshChat));
+  if (tx === db) return db.$transaction(inner => preferenceSnapshot(inner, freshChat));
   const snapshots = (mode: "video" | "chat", rows: ModelRef[]) => rows.length ? tx.modelCatalogSnapshot.findMany({
     where: { mode, providerId: { in: [...new Set(rows.map(item => item.providerId))] } },
     select: { providerId: true, mode: true, models: true },
@@ -197,6 +262,7 @@ export async function readPreferences(tx: PreferenceTx, freshChat?: CatalogModel
   let upgraded: ModelPreferences;
   try { upgraded = upgradeStoredModelPreferences(legacy.data, process.env.EMBEDDING_MODEL_ID?.trim(), listings); }
   catch { throw new ApiError({ code: "CONFIGURATION_ERROR", message: t("lib.models.invalidSettings") }); }
+  clearStaleImageInputs(upgraded.library, imageRevision);
   await applyCachedImageConstraints(tx, upgraded.library);
   if (legacy.data.defaultMode === "video") {
     await tx.workspacePreference.upsert({
@@ -205,10 +271,24 @@ export async function readPreferences(tx: PreferenceTx, freshChat?: CatalogModel
     });
   }
   await persist(tx, upgraded);
-  return upgraded;
+  upgraded.library.forEach(applyAccess);
+  return { settings: upgraded, applyAccess };
 }
 
 export async function getModelPreferences(): Promise<ModelPreferences> { return readPreferences(db); }
+
+/** A lease delays explicit removal. A directory can still withdraw a mode,
+ * tool support or image input while a request waits for a slot or approval. */
+export async function beforeLibrarySubmission(access: ModelAccess, signal?: AbortSignal, validate?: (model: ModelLibraryItem) => void) {
+  signal?.throwIfAborted();
+  const settings = await getModelPreferences();
+  assertCurrentCredential(access.ref.providerId, access.revision, signal);
+  const model = modelForCall(settings, access.mode, access.ref);
+  if (!model) throw new ApiError({ code: "CONFIGURATION_ERROR",
+    message: `${t("lib.models.modelWord")} ${access.ref.modelId} ${t("lib.models.removedSuffix")}` });
+  validate?.(model);
+  await beforeModelSubmission(access, signal, settings);
+}
 
 /** Only the embedding pipeline can change this observation. Preferences supplied by the UI never replace the library. */
 export async function saveEmbeddingSpace(tx: Prisma.TransactionClient, settings: ModelPreferences,
@@ -230,12 +310,12 @@ export async function writeModelPreferences(value: unknown, mode: "replace" | "p
     const edited = "changes" in parsed ? mergePreferenceChanges(current, parsed.changes) : parsed;
     if (!edited) throw new ApiError({ code: "CONFLICT", message: t("lib.models.settingsConflict"), details: { settingsConflict: true } });
     const library = current.library;
-    const legacyCandidates = current.legacyCandidates.filter(candidate => !libraryModel(current, candidate.mode, candidate.ref));
+    const legacyCandidates = current.legacyCandidates.filter(candidate => !savedLibraryModel(current, candidate.mode, candidate.ref));
     const settings = preferencesSchema.parse({ ...edited, library, legacyCandidates });
     // Keep retired defaults readable while editing unrelated settings, but
     // reject new assignments against the server's current library.
     function validateSelection(mode: LibraryMode, next?: ModelRef | null, previous?: ModelRef | null) {
-      if (next && (!previous || modelRefKey(previous) !== modelRefKey(next)) && !libraryModel(current, mode, next)) {
+      if (next && (!previous || modelRefKey(previous) !== modelRefKey(next)) && !modelForCall(current, mode, next)) {
         throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.models.notInCatalog") });
       }
     }
@@ -259,22 +339,30 @@ export async function preferredModel(mode: GenerationMode, supplied?: ModelRef |
   return preferredModelFrom(await getModelPreferences(), mode, supplied);
 }
 
+/** A refused selection still exists. Show its remedy instead of a removal error. */
+export function modelForCall(settings: ModelPreferences, mode: LibraryMode, ref: ModelRef) {
+  const item = savedLibraryModel(settings, mode, ref);
+  const reason = modelAccessIssue(item, mode);
+  if (reason) throw modelAccessError(reason, ref);
+  return item;
+}
+
 export function preferredModelFrom(settings: ModelPreferences, mode: GenerationMode, supplied?: ModelRef | null): ModelRef {
   const ref = supplied ?? settings[mode].model;
   if (!ref) throw new ApiError({ code: "CONFIGURATION_ERROR", message: `${t("lib.models.addFirstPrefix")}${mode === "chat" ? t("lib.models.modeChat") : t("lib.models.modeImage")}${t("lib.models.addFirstSuffix")}` });
-  if (!libraryModel(settings, mode, ref)) throw new ApiError({ code: "CONFIGURATION_ERROR", message: `${t("lib.models.modelWord")} ${ref.modelId} ${t("lib.models.notInLibrary")}${mode}${t("lib.models.notInLibraryHint")}` });
+  if (!modelForCall(settings, mode, ref)) throw new ApiError({ code: "CONFIGURATION_ERROR", message: `${t("lib.models.modelWord")} ${ref.modelId} ${t("lib.models.notInLibrary")}${mode}${t("lib.models.notInLibraryHint")}` });
   return ref;
 }
 
 /**
  * The internal sub-agent model: it does the work around a turn (approval reviews,
- * summaries, memory, search planning). With none chosen, or one that can no longer
- * be called, it falls to the model the work is for. Stored as `auxiliary`.
+ * summaries, memory, search planning). An explicit refusal must not silently
+ * move this work to another provider.
  */
 export async function internalAgentModel(main: ModelRef): Promise<ModelRef> {
   const settings = await getModelPreferences();
   const chosen = settings.auxiliary;
-  return chosen && libraryModel(settings, "chat", chosen) && getModelProvider(chosen.providerId).isConfigured() ? chosen : main;
+  return chosen && modelForCall(settings, "chat", chosen) && getModelProvider(chosen.providerId).isConfigured() ? chosen : main;
 }
 
 export async function modelInLibrary(mode: LibraryMode, ref: ModelRef | null | undefined) {
@@ -301,43 +389,47 @@ async function catalogMatches(tx: PreferenceTx, ref: ModelRef) {
 
 export async function addModel(ref: ModelRef): Promise<{ data: ModelLibraryItem; alreadyAdded: boolean; defaulted: GenerationMode[] }> {
   const key = modelRefKey(ref);
+  const revision = catalogRevision(ref.providerId);
   const probe = getModelProvider(ref.providerId).probeImageInput;
   // Keep the network probe outside the lock. A refresh can correct a model's
   // modes while the probe is pending, so only the final transaction picks them.
   const images = probe && await db.modelCatalogSnapshot.findUnique({
     where: { providerId_mode: { providerId: ref.providerId, mode: "image" } },
   });
-  const probed = probe && images && catalogRows(images, new Set(), ref.modelId).some(row => !imageModelUnavailable(row.imageConstraints))
+  const cachedImage = images && catalogRows(images, new Set(), ref.modelId).find(row => !imageModelUnavailable(row.imageConstraints));
+  const probed = probe && cachedImage && cachedImage.endpointImageInput == null && revision === catalogRevision(ref.providerId)
     ? await probe(ref.modelId) : null;
 
   return withModelSettingsLock(() => db.$transaction(async tx => {
     const matches = await catalogMatches(tx, ref);
+    if (revision !== catalogRevision(ref.providerId)) throw new ApiError({ code: "CONFLICT", message: t("models.access.changed") });
+    const { settings: current, applyAccess } = await preferenceSnapshot(tx);
+    const existing = current.library.find(item => modelRefKey(item) === key);
     const image = matches.find(match => match.item.modes.includes("image"))?.item;
-    const imageIssue = image && imageModelUnavailable(image.imageConstraints, probed);
+    const endpointImageInput = image?.endpointImageInput ?? probed ?? existing?.endpointImageInput ?? null;
+    const imageIssue = image && imageModelUnavailable(image.imageConstraints, endpointImageInput);
     const modes = [...new Set(matches.flatMap(match => match.item.modes))]
       .filter(mode => mode !== "image" || !imageIssue);
     if (!modes.length && imageIssue) throw new ApiError({ code: "VALIDATION_ERROR", message: imageIssue });
     if (!modes.length) throw new ApiError({ code: "NOT_FOUND", message: t("lib.models.notInCatalog") });
     const hasImageGeneration = modes.includes("image");
-    const endpointImageInput = hasImageGeneration ? probed : null;
-    const current = await readPreferences(tx);
-    const existing = current.library.find(item => modelRefKey(item) === key);
     const latest = matches.reduce((last, match) => match.fetchedAt > last.fetchedAt ? match : last);
     // An image catalog can be newer but has no authority over the chat
     // context window, reasoning settings, tools or accepted attachments.
-    const chat = matches.find(match => match.item.modes.includes("chat"))?.item;
+    const chat = matches.find(match => match.item.modes.includes("chat"))?.item
+      ?? (existing?.modes.includes("chat") ? existing : undefined);
     // Drop catalog-only information, including endpoint prices and output metadata.
     const next = modelLibraryItemSchema.strip().parse({
       ...(chat ?? latest.item),
       embeddingSpace: existing?.embeddingSpace,
-      modes: isGatewayId(ref.providerId) ? [...new Set([...(existing?.modes ?? []), ...modes])] : modes,
+      modes: [...new Set([...(existing?.modes ?? []), ...modes])],
       supportsImageInput: chat?.supportsImageInput ?? (hasImageGeneration ? endpointImageInput === true : latest.item.supportsImageInput),
-      endpointImageInput,
-      imageConstraints: hasImageGeneration ? image?.imageConstraints : undefined,
+      endpointImageInput: hasImageGeneration ? endpointImageInput : existing?.endpointImageInput,
+      imageConstraints: hasImageGeneration ? image?.imageConstraints : existing?.imageConstraints,
       supportsTools: chat?.supportsTools ?? false,
       // Refreshed on every add, so a model the provider changed into an
       // online variant is noticed the next time it is added or re-added.
-      providerSearch: matches.some(match => match.item.providerSearch),
+      providerSearch: chat?.providerSearch ?? matches.some(match => match.item.providerSearch),
       addedAt: existing?.addedAt ?? new Date().toISOString(),
       lastSeenAt: latest.fetchedAt.toISOString(),
     });
@@ -349,7 +441,8 @@ export async function addModel(ref: ModelRef): Promise<{ data: ModelLibraryItem;
       next.unavailableModes = next.modes.filter(mode => !offersGatewayModel(gateway, ref.modelId, mode));
       if (next.modes.includes("image")) next.endpointImageInput = image?.endpointImageInput ?? null;
     }
-    const defaulted = modelModes.filter(mode => modes.includes(mode) && !existing?.modes.includes(mode) && !current[mode].model
+    applyAccess(next);
+    const defaulted = modelModes.filter(mode => modes.includes(mode) && !modelAccessIssue(next, mode) && !existing?.modes.includes(mode) && !current[mode].model
       && (mode !== "image" || !next.imageConstraints?.minReferences));
     const settings = preferencesSchema.parse({
       ...current,
@@ -357,6 +450,7 @@ export async function addModel(ref: ModelRef): Promise<{ data: ModelLibraryItem;
       legacyCandidates: current.legacyCandidates.filter(candidate => modelRefKey(candidate.ref) !== key),
       ...Object.fromEntries(defaulted.map(mode => [mode, { ...current[mode], model: { providerId: next.providerId, modelId: next.modelId } }])),
     });
+    if (ref.providerId === "openrouter" && hasImageGeneration && endpointImageInput !== null) await bindImageInputs(tx, revision);
     await persist(tx, settings);
     return { data: next, alreadyAdded: !!existing && modes.every(mode => existing.modes.includes(mode)), defaulted };
   }));
@@ -366,21 +460,24 @@ export async function addModel(ref: ModelRef): Promise<{ data: ModelLibraryItem;
 export async function syncImageCatalog(tx: Prisma.TransactionClient, providerId: ProviderId, models: CatalogModel[]) {
   // Only a chat listing can resolve old mixed chat/video entries. If image
   // refresh finishes first, let the upgrade pick up its snapshot instead.
-  const record = await tx.workspacePreference.findUnique({ where: { id: PREFERENCE_ROW_ID } });
+  const revision = catalogRevision(providerId);
+  const rows = await tx.workspacePreference.findMany({ where: { id: { in: [PREFERENCE_ROW_ID, OPENROUTER_IMAGE_INPUT_ID] } } });
+  const record = rows.find(row => row.id === PREFERENCE_ROW_ID);
   if (!record) return false;
   const stored = storedModelPreferencesSchema.safeParse(record.settings);
   if (!stored.success || stored.data.version !== 4) return false;
   const current = stored.data;
-  const listed = new Map(models.map(model => [model.modelId, model.imageConstraints]));
-  let changed = false;
-  const library = current.library.map(item => {
-    if (item.providerId !== providerId || !item.modes.includes("image")) return item;
-    const constraints = listed.get(item.modelId);
-    if (!constraints || JSON.stringify(constraints) === JSON.stringify(item.imageConstraints ?? {})) return item;
-    changed = true;
-    return { ...item, imageConstraints: constraints };
-  });
-  if (changed) await persist(tx, preferencesSchema.parse({ ...current, library }));
+  const listed = new Map(models.map(model => [model.modelId, model]));
+  let changed = providerId === "openrouter" && clearStaleImageInputs(current.library, rows.find(row => row.id === OPENROUTER_IMAGE_INPUT_ID)?.settings);
+  for (const item of current.library) {
+    if (item.providerId !== providerId || !item.modes.includes("image")) continue;
+    const row = listed.get(item.modelId);
+    if (row && applyImageDetails(item, row)) changed = true;
+  }
+  if (changed) {
+    if (providerId === "openrouter") await bindImageInputs(tx, revision);
+    await persist(tx, preferencesSchema.parse(current));
+  }
   return changed;
 }
 

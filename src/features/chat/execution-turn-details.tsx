@@ -4,6 +4,7 @@ import { useLocale } from "@/lib/locale/client";
 import { t, tf } from "@/lib/locale";
 
 import type { UIMessage } from "ai";
+import type { ModelRef } from "@/lib/models/preferences-schema";
 import { ChevronRight } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { DocumentSources } from "@/components/knowledge/document-sources";
@@ -29,7 +30,7 @@ export function ExecutionTurnDetails({ usageChatId, message, run, isLatest, load
   const documentSources = message ? getDocumentSources(message) : [];
   const localFiles = message ? getLocalFileUses(message) : [];
   const sourceCount = webSources.length + documentSources.length + localFiles.length;
-  const metadata = message?.metadata as { modelLabel?: string; contextBudget?: unknown; runIds?: string[]; runId?: string; usageId?: string } | undefined;
+  const metadata = message?.metadata as { answeredBy?: ModelRef; contextBudget?: unknown; runIds?: string[]; runId?: string; usageId?: string } | undefined;
   const stages = new Set(metadata?.runIds);
   if (metadata?.runId) stages.add(metadata.runId);
   for (const id of run?.usageIds ?? []) stages.add(id);
@@ -64,7 +65,7 @@ export function ExecutionTurnDetails({ usageChatId, message, run, isLatest, load
       <DocumentSources sources={documentSources} compact />
       {localFiles.length > 0 ? <details className="execution-disclosure text-xs">
         <summary><ChevronRight aria-hidden="true" />{t("ui.chat.execution-turn-details.localFiles")}{localFiles.length}）</summary>
-        <LocalFileUses uses={localFiles} modelLabel={metadata?.modelLabel} compact />
+        <LocalFileUses uses={localFiles} answeredBy={metadata?.answeredBy} compact />
       </details> : null}
     </section> : null}
     <RetrievalDiagnostics value={message ? getRetrievalDiagnostics(message) : undefined} compact />
