@@ -4,7 +4,6 @@ import { useLocale } from "@/lib/locale/client";
 import { AlertCircle, Check, Copy } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import ReactMarkdown, { type Components, type Options } from "react-markdown";
-import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly";
 type PluggableList = NonNullable<Options["rehypePlugins"]>;
@@ -13,7 +12,9 @@ import { t } from "@/lib/locale";
 import { writeToClipboard } from "@/lib/clipboard";
 import { splitMarkdownBlocks } from "./markdown-blocks";
 import { rehypeStreamWords } from "./stream-words";
-import { hasMath, highlighter, mathPlugins, prepareMath, useLazy } from "./rich-content";
+import { highlighter, mathPlugins, useLazy } from "./rich-content";
+import { prepareMarkdownMath } from "./math-delimiters";
+import { sanitize } from "./markdown-sanitize";
 import { MermaidBlock } from "./mermaid-block";
 
 type MarkdownMessageProps = {
@@ -120,12 +121,6 @@ function CodeBlock({ children, writing, hljs }: { children: React.ReactNode; wri
   );
 }
 
-/* The default schema, letting the math parser's classes through for the formula renderer that runs after it. */
-const sanitizeSchema = {
-  ...defaultSchema,
-  attributes: { ...defaultSchema.attributes, code: [...(defaultSchema.attributes?.code ?? []), ["className", /^language-./, "math-inline", "math-display"]] },
-};
-const sanitize: PluggableList[number] = [rehypeSanitize, sanitizeSchema];
 const imageElements = ["img"];
 
 /**
@@ -145,18 +140,22 @@ const MarkdownBlock = memo(function MarkdownBlock({ text, allowImages, index, wr
     return () => { current = false; };
   }, [writing, words, index, container]);
   // Formulas wait until the block is written; until then they read as plain text.
-  const math = useLazy(mathPlugins, !writing && hasMath(text));
-  // Formulas wait until the block is written; code is highlighted as it comes. A fence may be indented, as in a list item.
+  const prepared = useMemo(() => writing ? null : prepareMarkdownMath(text), [writing, text]);
+  const loaded = useLazy(mathPlugins, Boolean(prepared?.ranges.size));
+  const math = words ? null : loaded;
+  // Code is highlighted as it comes. A fence may be indented, as in a list item.
   const hljs = useLazy(highlighter, /^[ \t]*(```|~~~)/m.test(text));
   // CJK-friendly emphasis: "**总体判断：**项目" is bold, as a reader expects, though CommonMark alone will not
   // close "**" after a full-width colon or stop when a letter follows. Only that case changes.
-  const remarkPlugins = useMemo<PluggableList>(() => math ? [remarkGfm, remarkCjkFriendly, [math.remarkMath, { singleDollarTextMath: true }]] : [remarkGfm, remarkCjkFriendly], [math]);
+  const remarkPlugins = useMemo<PluggableList>(() => math && prepared
+    ? [remarkGfm, remarkCjkFriendly, [math.remarkChatMath, prepared]]
+    : [remarkGfm, remarkCjkFriendly], [math, prepared]);
   // The formula renderer runs after the sanitiser, so what it draws is not stripped; it escapes what it is given.
   const rehypePlugins = useMemo<PluggableList>(() => words ? [sanitize, [rehypeStreamWords, { block: index }]] : math ? [sanitize, math.rehypeKatex] : [sanitize], [words, index, math]);
   const components = useMemo(() => blockComponents(writing, hljs), [writing, hljs]);
   return (
     <ReactMarkdown components={components} rehypePlugins={rehypePlugins} remarkPlugins={remarkPlugins} disallowedElements={allowImages ? undefined : imageElements}>
-      {math ? prepareMath(text) : text}
+      {math && prepared ? prepared.text : text}
     </ReactMarkdown>
   );
 });

@@ -15,6 +15,38 @@ async function submitDraft(draft: Locator, text: string) {
   await draft.press("Enter");
 }
 
+test("desktop preserves numeric formulas, prices and code through a streamed reply and reload @desktop", async () => {
+  const session = await startDesktopWindow();
+  try {
+    const { page, server } = session;
+    await expect(page.locator(".desktop-startup")).toHaveCount(0);
+    await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
+    const chat = (await browserApi(page, "/api/conversations", "POST", { title: "行内公式" })).body.data;
+    await page.goto(server.origin + "/chat?conversationId=" + chat.id);
+    const source = "第 3 位由 $0$ 翻转为 $1$。仍为 $00101$。价格 $5 和 $10。\n\n结果 $$\n11011 \\to 11111\n$$。复核\n---\n\n" +
+      "由 \\(1\\) 翻转为 \\(0\\)。示例 `$1$`。\n\n$x +\ny$ and $z$\n\n" +
+      "|名称|价位|\n|---|---|\n|甲|$$|\n|乙|$$|";
+    await submitDraft(page.locator("textarea[data-chat-draft]"), source);
+    const answer = page.locator('[data-message-role="assistant"]');
+    async function verify() {
+      await expect(answer.locator(".katex annotation")).toHaveText(["0", "1", "00101", "11011 \\to 11111", "1", "0", "x + y", "z"]);
+      await expect(answer.locator("td")).toHaveText(["甲", "$$", "乙", "$$"]);
+      await expect(answer.locator(".katex-display")).toHaveCount(1);
+      await expect(answer.locator(".katex-error")).toHaveCount(0);
+      await expect(answer).toContainText("价格 $5 和 $10。");
+      await expect(answer.locator("h2")).toHaveText("。复核");
+      await expect(answer.locator("p code")).toHaveText("$1$");
+    }
+    await verify();
+    await expect.poll(() => server.readRows("SELECT status FROM agent_runs WHERE chatId=?", chat.id)).toEqual([{ status: "succeeded" }]);
+    const rows = server.readRows("SELECT content FROM messages WHERE chatId=? AND role='assistant'", chat.id);
+    expect(rows).toHaveLength(1);
+    expect(decodePersistedAssistantToolMessage(String(rows[0].content))?.text).toBe("离线回答：" + source);
+    await page.reload();
+    await verify();
+  } finally { await session.close(); }
+});
+
 async function prepareProjectEdit(session: Awaited<ReturnType<typeof startDesktopWindow>>, approvalRule: "ask" | "acceptEdits") {
   const { page, server } = session;
   const folder = join(server.root, "project");

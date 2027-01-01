@@ -28,29 +28,3 @@ export function useLazy<T>(source: Lazy<T>, wanted: boolean): T | null {
   useEffect(() => { if (wanted && !value) void source.load().catch(() => {}); }, [source, wanted, value]);
   return wanted ? value : null;
 }
-
-/** The text outside fenced code and inline code, where formulas can be. */
-function prose(text: string, replace: (part: string) => string) {
-  return text.split(/(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*`)/).map((part, index) => index % 2 ? part : replace(part)).join("");
-}
-
-/** Whether a block holds a formula: $…$, $$…$$, \(…\) or \[…\] outside code. */
-export function hasMath(text: string) {
-  let found = false;
-  prose(text, part => { if (/\$[^$\n]+\$|\$\$[\s\S]+?\$\$|\\\([\s\S]+?\\\)|\\\[[\s\S]+?\\\]/.test(part)) found = true; return part; });
-  return found;
-}
-
-/*
- * Formulas as the math parser reads them. \(…\) and \[…\], which models often
- * write, become $…$ and a $$ block. A dollar sign before a number is a price unless
- * what follows it up to the next dollar sign looks like a formula, so
- * "$5 and $10" stays text while "$2x+1$" is a formula.
- */
-export function prepareMath(text: string) {
-  return prose(text, part => part
-    // A displayed formula is a block of its own: $$ on lines by themselves.
-    .replace(/\\\[([\s\S]+?)\\\]/g, (_match, body: string) => `\n$$\n${body.trim()}\n$$\n`)
-    .replace(/\\\(([\s\S]+?)\\\)/g, (_match, body: string) => `$${body}$`)
-    .replace(/(?<![\\$])\$(?=\d)([^$\n]*)/g, (match, body: string) => /[\\^_{}=+*/<>]|\d\s*-\s*\d/.test(body) ? match : `\\$${body}`));
-}

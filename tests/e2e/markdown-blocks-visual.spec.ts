@@ -38,7 +38,7 @@ test("the reference renders whole while the streamed document is split", () => {
   }
 });
 
-async function prepare(page: Page) {
+async function prepare(page: Page, text = document, pause = pausedAt) {
   const history = [
     { id: "row-u1", clientMessageId: "u1", role: "user", content: "完整", createdAt: now },
     { id: "row-full", clientMessageId: "whole-full", role: "assistant", content: whole(document), createdAt: now },
@@ -82,10 +82,29 @@ async function prepare(page: Page) {
         },
       }), { headers: { "content-type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" } });
     };
-  }, { text: document, pausedAt });
+  }, { text, pausedAt: pause });
 }
 
 const markdown = (page: Page, id: string) => page.locator(`[data-message-id="${id}"] .markdown-message`);
+
+test("a streaming display waits for its closing delimiter while prior formulas stay typeset", async ({ page }) => {
+  const text = "由 $0$ 翻转为 $1$。\n\n$$\n\\frac{1}{2}\n\n+1\n$$\n\n结果 $00101$";
+  await prepare(page, text, text.lastIndexOf("$$"));
+  await page.goto("/chat");
+  await expect(markdown(page, "whole-part")).toBeVisible();
+  await page.getByPlaceholder(/输入你的问题/).fill("go");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await page.waitForFunction(() => (window as unknown as { streamPaused?: boolean }).streamPaused === true);
+  const answer = markdown(page, "streamed");
+  await expect(answer).toContainText("+1");
+  await expect(answer.locator(".katex annotation")).toHaveText(["0", "1"]);
+  await expect(answer.locator(".katex-display, .katex-error")).toHaveCount(0);
+  await page.evaluate(() => (window as unknown as { releaseStream: () => void }).releaseStream());
+  await expect(answer.locator(".katex annotation")).toHaveText(["0", "1", "\\frac{1}{2} +1", "00101"]);
+  await expect(answer.locator(".katex-display")).toHaveCount(1);
+  await expect(answer.locator(".katex-error")).toHaveCount(0);
+});
+
 // Screenshots with animations disabled leave an empty, inert style attribute on
 // animated elements anywhere on the page, including ones not being captured.
 // While an answer is written its words sit in spans that only fade them in; they
