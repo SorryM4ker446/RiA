@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { app, safeStorage } from "electron";
 import { isDeepStrictEqual } from "node:util";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { type BuiltinProviderId, gatewayDraft, type GatewayChange, type GatewayView, providerCredentials, type ProviderKeyInput, type ProviderKeyStatus, type StoredProviderKeys } from "./model-providers";
+import { type BuiltinProviderId, credentialRevisionEnv, gatewayDraft, type GatewayChange, type GatewayView, normalizeProviderApiKey, providerCredentials, type ProviderId, type ProviderKeyInput, type ProviderKeyStatus, type StoredProviderKeys } from "./model-providers";
 
 /**
  * What closing the window does.
@@ -365,6 +365,24 @@ export class DesktopSettingsStore {
     if (!sameTarget && !apiKey) throw new Error("Enter an API key for the new destination.");
     const encryptedKey = apiKey && (!sameTarget || await this.decrypt(existing.encryptedKey) !== apiKey)
       ? await this.encrypt(apiKey) : existing!.encryptedKey;
+    if (existing && apiKey && change.action === "save") {
+      // The editor separates pending changes to the saved account (including
+      // clears) from checks made with the typed key. Legacy callers without
+      // this split retain the persisted checks when retyping the same key.
+      const previous = sameTarget && existing.encryptedKey === encryptedKey
+        ? change.testedWithKey ? draft : publicGateway(existing) : undefined;
+      const fresh = gatewayDraft({ ...draft, modelChecks: change.testedWithKey?.modelChecks,
+        imageEditing: change.testedWithKey?.imageEditing });
+      if (!fresh) throw new Error("Invalid connection tests.");
+      const checks = new Map(previous?.modelChecks?.map(row => [row.modelId, row]));
+      for (const row of fresh.modelChecks ?? []) checks.set(row.modelId, row);
+      delete fields.modelChecks;
+      delete fields.imageEditing;
+      if (checks.size) fields.modelChecks = [...checks.values()];
+      const editing = fresh.imageEditing ?? (previous?.imageModelId === fields.imageModelId ? previous?.imageEditing : undefined);
+      if (editing !== undefined) fields.imageEditing = editing;
+      if (!gatewayDraft(fields)) throw new Error("Invalid connection tests.");
+    }
     // A changed endpoint must never inherit the old library, history or index identity.
     const next: StoredGateway = { ...fields, encryptedKey, id: sameTarget ? existing.id : `gateway-${randomUUID()}`,
       revision: existing?.revision ?? randomUUID() };
@@ -407,28 +425,41 @@ export class DesktopSettingsStore {
       ...(input.windowBounds ? { windowBounds: input.windowBounds } : {})
     };
 
+    const refreshProviders: ProviderId[] = [];
+    let restoredProvider = false;
     for (const field of providerCredentials) {
-      if (input[field.clear]) {
+      const clear = input[field.clear];
+      if (clear !== undefined && typeof clear !== "boolean") throw new Error("Invalid API key deletion.");
+      if (clear) {
         delete next[field.stored];
         continue;
       }
-      const key = normalizeText(input[field.input], 4096);
+      const key = normalizeProviderApiKey(input[field.input]);
+      if (key === null) throw new Error(`Invalid ${field.displayName} API key.`);
+      if (!key) continue;
+      if (this.unavailableAtLaunch.has(field.id)) restoredProvider = true;
       // Re-encryption produces fresh ciphertext. Compare the effective value
       // before replacing a key. A damaged saved key can still be replaced.
-      if (key && key !== await this.decrypt(current[field.stored])) {
+      if (key !== await this.decrypt(current[field.stored])) {
         next[field.stored] = await this.encrypt(key);
+        refreshProviders.push(field.id);
       }
     }
     if (input.gatewayChange !== undefined) next.gateways = await this.changeGateway(current.gateways ?? [], input.gatewayChange);
     const replacement = input.gatewayChange?.action === "save" ? input.gatewayChange.draft : undefined;
-    const restored = providerCredentials.some(field => this.unavailableAtLaunch.has(field.id) && input[field.input]?.trim())
-      || !!(replacement?.id && replacement.apiKey && this.unavailableAtLaunch.has(replacement.id));
+    if (replacement?.id && replacement.apiKey) {
+      const updated = next.gateways?.find(row => row.id === replacement.id);
+      if (updated && updated.encryptedKey !== current.gateways?.find(row => row.id === updated.id)?.encryptedKey) {
+        refreshProviders.push(updated.id);
+      }
+    }
+    const restored = restoredProvider || !!(replacement?.id && replacement.apiKey && this.unavailableAtLaunch.has(replacement.id));
     const restarting = restored || current.gateways !== next.gateways || providerCredentials.some(({ stored }) => current[stored] !== next[stored])
       || !isDeepStrictEqual(connectionSettings(current), connectionSettings(next));
     if (restarting) await change?.acquire();
     change?.assertCurrent();
     this.writeStored(current, next);
-    return { settings: await this.getView(), restarting };
+    return { settings: await this.getView(), restarting, refreshProviders };
   }
 
   async getServerEnvironment(): Promise<Record<string, string>> {
@@ -454,11 +485,12 @@ export class DesktopSettingsStore {
     // The OS-encrypted record is stable across restarts and changes on
     // replacement. Never persist a fingerprint of the plaintext API key.
     const catalogs: Record<string, string> = {};
+    const revision = (encrypted?: string) => encrypted ? createHash("sha256").update(encrypted).digest("hex") : "";
     for (const field of providerCredentials) {
-      if (!("accountCatalog" in field)) continue;
-      const encrypted = stored[field.stored];
-      catalogs[`RIA_CATALOG_${field.id.toUpperCase()}`] = encrypted && keys[field.apiKeyEnv]
-        ? createHash("sha256").update(encrypted).digest("hex") : "";
+      catalogs[credentialRevisionEnv(field.id)] = revision(keys[field.apiKeyEnv] && stored[field.stored]);
+    }
+    for (const [index, { metadata, apiKey }] of gateways.entries()) {
+      catalogs[credentialRevisionEnv(metadata.id)] = revision(apiKey && stored.gateways?.[index].encryptedKey);
     }
     return {
       ...catalogs,

@@ -271,8 +271,11 @@ export function registerIpcHandlers() {
       throw error;
     });
     if (reservation) {
-      if (result.restarting) scheduleServiceRestart(reservation);
-      else reservation.release();
+      if (result.restarting) {
+        const destination = new URLSearchParams({ settings: "services", saved: "1" });
+        for (const id of result.refreshProviders) destination.append("refresh", id);
+        scheduleServiceRestart(reservation, "/chat?" + destination);
+      } else reservation.release();
     }
     if (input.locale !== undefined && runtime.tray) updateTrayMenu(runtime.tray);
     /*

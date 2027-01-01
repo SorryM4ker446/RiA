@@ -26,7 +26,7 @@ const { app, safeStorage } = require("electron");
 const { join } = require("node:path");
 const { writeFileSync, readFileSync } = require("node:fs");
 const { DesktopSettingsStore, includesServiceSettings } = require(${JSON.stringify(compiledStore)});
-const { hasAnyProviderKey, providerCredentials } = require(${JSON.stringify(join(repositoryRoot, "electron-dist", "model-providers.js"))});
+const { credentialRevisionEnv, hasAnyProviderKey, providerCredentials } = require(${JSON.stringify(join(repositoryRoot, "electron-dist", "model-providers.js"))});
 const assert = require("node:assert/strict");
 
 const root = __dirname;
@@ -192,6 +192,7 @@ app.whenReady().then(async () => {
       assert.deepEqual(replaced.settings.unreadableKeys, []);
       assert.equal(replaced.settings.gateways[0].id, legacy.id);
       assert.notEqual(replaced.settings.gateways[0].revision, legacy.revision);
+      assert.equal(replaced.settings.gateways[0].modelChecks, undefined);
       const repairedEnv = await new DesktopSettingsStore(recoveryFile).getServerEnvironment();
       assert.equal(repairedEnv.OPENROUTER_API_KEY, "offline-restored");
       assert.equal(JSON.parse(repairedEnv.RIA_MODEL_GATEWAYS)[0].apiKey, "offline-replacement");
@@ -270,6 +271,63 @@ app.whenReady().then(async () => {
       assert.equal(hasAnyProviderKey(deleted), false);
       assert.equal((await credentials.getServerEnvironment()).RIA_MODEL_GATEWAYS, "[]");
 
+      // Metadata edits and fresh tests share the credential. A stale view
+      // submitted with a replacement key cannot grant the new key capabilities.
+      const probes = new DesktopSettingsStore(join(root, "probe-credentials.json"));
+      const prior = { modelId: gateway.modelId, checks: legacy.checks };
+      const initial = await probes.saveConfiguration(saveGateway({ ...gateway, modelChecks: [prior], imageModelId: "art", imageEditing: true }));
+      assert.deepEqual(initial.refreshProviders, []);
+      const [savedProbe] = initial.settings.gateways;
+      const revisionEnv = credentialRevisionEnv(savedProbe.id);
+      const oldRevision = (await probes.getServerEnvironment())[revisionEnv];
+      assert.ok(oldRevision && !JSON.stringify(initial).includes(oldRevision));
+      const same = await probes.saveConfiguration(saveGateway({ ...savedProbe, apiKey: gateway.apiKey, modelChecks: undefined, imageEditing: undefined }));
+      assert.equal(same.restarting, false);
+      assert.deepEqual(same.refreshProviders, []);
+      // A saved-account check can be cleared or updated before the user
+      // re-enters that same key and tests an additional model.
+      const edits = new DesktopSettingsStore(join(root, "edited-credentials.json"));
+      const otherModel = { ...prior, modelId: "other" };
+      const [beforeEdit] = (await edits.save(saveGateway({ ...gateway, modelChecks: [prior, otherModel],
+        imageModelId: "art", imageEditing: true }))).gateways;
+      const revised = { ...otherModel, checks: { ...otherModel.checks, image: true } };
+      const newCheck = { ...prior, modelId: "new" };
+      const updated = await edits.saveConfiguration({ gatewayChange: {
+        action: "save", draft: { ...beforeEdit, apiKey: gateway.apiKey, modelChecks: [revised], imageEditing: undefined },
+        testedWithKey: { modelChecks: [newCheck] },
+      } });
+      assert.deepEqual(updated.refreshProviders, []);
+      assert.deepEqual(updated.settings.gateways[0].modelChecks, [revised, newCheck]);
+      assert.equal(updated.settings.gateways[0].imageEditing, undefined);
+      const changedName = await probes.saveConfiguration(saveGateway({ ...savedProbe, name: "Renamed" }));
+      assert.deepEqual(changedName.refreshProviders, []);
+      assert.equal((await probes.getServerEnvironment())[revisionEnv], oldRevision);
+      const [renamedProbe] = changedName.settings.gateways;
+      assert.deepEqual(renamedProbe.modelChecks, [prior]);
+      assert.equal(renamedProbe.imageEditing, true);
+      const rotated = await probes.saveConfiguration(saveGateway({ ...renamedProbe, apiKey: "new-placeholder" }));
+      assert.deepEqual(rotated.refreshProviders, [savedProbe.id]);
+      assert.notEqual((await probes.getServerEnvironment())[revisionEnv], oldRevision);
+      const [unverified] = rotated.settings.gateways;
+      assert.equal(unverified.modelChecks, undefined);
+      assert.equal(unverified.imageEditing, undefined);
+      const fresh = { ...prior, modelId: "new-sample" };
+      const retested = await probes.saveConfiguration({ gatewayChange: {
+        action: "save", draft: { ...unverified, apiKey: gateway.apiKey, modelChecks: [prior], imageEditing: true },
+        testedWithKey: { modelChecks: [fresh], imageEditing: false },
+      } });
+      const [verified] = retested.settings.gateways;
+      assert.deepEqual(verified.modelChecks, [fresh]);
+      assert.equal(verified.imageEditing, false);
+      const currentRevision = (await probes.getServerEnvironment())[revisionEnv];
+      const movedProbe = await probes.saveConfiguration(saveGateway({ ...verified, apiKey: gateway.apiKey, baseURL: "https://other.test/v1" }));
+      assert.deepEqual(movedProbe.refreshProviders, []);
+      const [other] = movedProbe.settings.gateways;
+      assert.notEqual(other.id, verified.id);
+      assert.equal(other.modelChecks, undefined);
+      assert.equal(other.imageEditing, undefined);
+      assert.notEqual((await probes.getServerEnvironment())[credentialRevisionEnv(other.id)], currentRevision);
+
       const saved = Object.fromEntries(providerCredentials.map(field => [field.input, "offline-" + field.id]));
       const allKeys = await credentials.save(saved);
       assert.ok(allKeys.hasOpenrouterApiKey && allKeys.hasDeepseekApiKey && allKeys.hasOpenaiApiKey && allKeys.hasAnthropicApiKey);
@@ -283,27 +341,44 @@ app.whenReady().then(async () => {
       for (const field of providerCredentials) {
         assert.equal(includesServiceSettings({ [field.input]: "new" }), true);
         assert.equal(includesServiceSettings({ [field.clear]: true }), true);
+        const before = readFileSync(credentialsFile, "utf8");
+        for (const invalid of ["   ", "a b", "a" + String.fromCharCode(0) + "b", "a".repeat(4097), 42, null]) {
+          await assert.rejects(credentials.saveConfiguration({ [field.input]: invalid, closeBehaviour: "tray" }), /Invalid .* API key/);
+        }
+        await assert.rejects(credentials.saveConfiguration({ [field.clear]: "false" }), /Invalid API key deletion/);
+        assert.equal(readFileSync(credentialsFile, "utf8"), before);
+        const untouched = await credentials.saveConfiguration({ [field.input]: "" });
+        assert.equal(untouched.restarting, false);
+        assert.deepEqual(untouched.refreshProviders, []);
+        assert.equal((await credentials.getServerEnvironment())[credentialRevisionEnv(field.id)], environment[credentialRevisionEnv(field.id)]);
         const input = { [field.input]: "  " + field.id + "-replacement  " };
-        assert.equal((await credentials.saveConfiguration(input)).restarting, true);
+        const replacedKey = await credentials.saveConfiguration(input);
+        assert.equal(replacedKey.restarting, true);
+        assert.deepEqual(replacedKey.refreshProviders, [field.id]);
         const changed = await credentials.getServerEnvironment();
-        assert.equal((await credentials.saveConfiguration(input)).restarting, false);
+        const unchanged = await credentials.saveConfiguration(input);
+        assert.equal(unchanged.restarting, false);
+        assert.deepEqual(unchanged.refreshProviders, []);
         const savedAgain = await new DesktopSettingsStore(credentialsFile).getServerEnvironment();
         assert.equal(savedAgain[field.apiKeyEnv], field.id + "-replacement");
         const cleared = await credentials.saveConfiguration({ ...input, [field.clear]: true });
         assert.equal(cleared.restarting, true);
+        assert.deepEqual(cleared.refreshProviders, []);
         const remaining = await credentials.getServerEnvironment();
-        if (field.accountCatalog) {
-          const revision = "RIA_CATALOG_" + field.id.toUpperCase();
-          assert.ok(environment[revision] && changed[revision] && environment[revision] !== changed[revision]);
-          assert.equal(savedAgain[revision], changed[revision]);
-          assert.equal(remaining[revision], "");
-        }
+        const revision = credentialRevisionEnv(field.id);
+        assert.ok(environment[revision] && changed[revision] && environment[revision] !== changed[revision]);
+        assert.equal(savedAgain[revision], changed[revision]);
+        assert.equal(remaining[revision], "");
+        assert.equal(JSON.stringify(unchanged).includes(changed[revision]), false);
         for (const other of providerCredentials) {
           assert.equal(cleared.settings[other.configured], other !== field);
           assert.equal(remaining[other.apiKeyEnv], other === field ? "" : saved[other.input]);
         }
         await credentials.save({ [field.input]: saved[field.input] });
       }
+      const boundary = new DesktopSettingsStore(join(root, "boundary.json"));
+      await boundary.save({ openaiApiKey: "  " + "!".repeat(4096) + " " });
+      assert.equal((await boundary.getServerEnvironment()).OPENAI_API_KEY, "!".repeat(4096));
 
       // The credential path is the one that awaits mid-write, which is what makes
       // the two writers overlap: the snapshot is taken, then the write pauses on

@@ -13,6 +13,11 @@ export type BuiltinProviderId = keyof typeof modelProviders;
 export type ProviderId = BuiltinProviderId | GatewayId;
 export const providerIds = Object.keys(modelProviders) as readonly BuiltinProviderId[];
 
+/** A private service environment variable, never part of a renderer view. */
+export function credentialRevisionEnv(id: ProviderId) {
+  return "RIA_CATALOG_" + id.toUpperCase().replaceAll("-", "_");
+}
+
 // Direct tests can use a stored credential. Only an explicitly registered
 // preset with a fixed API root may offer them in settings or accept them over IPC/HTTP.
 export type DirectProbeId = {
@@ -72,7 +77,11 @@ type GatewayFields = {
 };
 export type GatewayView = GatewayFields & { id: GatewayId; revision: string; hasKey: boolean };
 export type GatewayDraft = GatewayFields & { id?: GatewayId; revision?: string; apiKey?: string; checks?: GatewayChecks };
-export type GatewayChange = { action: "save"; draft: GatewayDraft } | { action: "delete"; id: GatewayId; revision: string };
+export type GatewayChange = {
+  action: "save"; draft: GatewayDraft;
+  /** When present, draft holds edits for the saved account and this holds only tests with the typed key. */
+  testedWithKey?: Pick<GatewayDraft, "modelChecks" | "imageEditing">;
+} | { action: "delete"; id: GatewayId; revision: string };
 
 export function isGatewayId(value: unknown): value is GatewayId {
   return typeof value === "string" && /^gateway-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value);
@@ -98,6 +107,16 @@ export function gatewayModelId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 200 && !/[\s\p{Cc}]/u.test(value);
 }
 
+const apiKeyPattern = /^[!-~]{1,4096}$/;
+
+/** An untouched field can use the stored key. Invalid replacements must never fall back to it. */
+export function normalizeProviderApiKey(value: unknown): string | undefined | null {
+  if (value === undefined || value === "") return undefined;
+  if (typeof value !== "string") return null;
+  const key = value.trim();
+  return apiKeyPattern.test(key) ? key : null;
+}
+
 // Reconstruct the whitelisted fields at both the IPC and local service boundaries.
 export function gatewayDraft(value: GatewayDraft): GatewayDraft | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -108,7 +127,7 @@ export function gatewayDraft(value: GatewayDraft): GatewayDraft | null {
   if (!name || name.length > 80 || /\p{Cc}/u.test(name) || !baseURL || !["messages", "responses", "chat-completions"].includes(protocol)) return null;
   const result: GatewayDraft = { ...(id && { id, revision }), name, baseURL, protocol };
   if (value.apiKey !== undefined) {
-    if (typeof value.apiKey !== "string" || !/^[!-~]{1,4096}$/.test(value.apiKey)) return null;
+    if (typeof value.apiKey !== "string" || !apiKeyPattern.test(value.apiKey)) return null;
     result.apiKey = value.apiKey;
   }
   for (const key of ["modelId", "imageModelId", "embeddingModelId"] as const) {
