@@ -1,5 +1,8 @@
 import { createMessagesModel } from "./anthropic";
-import { createOpenAI } from "@ai-sdk/openai";
+import { chatCompletionResponse, withChatFailures } from "./chat-failure";
+import { chatReceipt, emptyUsage } from "./chat-usage";
+import { createOpenAICompatible, type OpenAICompatibleProviderSettings } from "@ai-sdk/openai-compatible";
+import type { LanguageModelV3Usage } from "@ai-sdk/provider";
 import { wrapLanguageModel } from "ai";
 import { z } from "zod";
 import {
@@ -56,30 +59,69 @@ export function resolveGatewayDraft(value: GatewayDraft): Connection | null {
   return { ...draft, apiKey };
 }
 
+// Keep the native OpenAI request dialect for the model families that the
+// OpenAI SDK treated as reasoning models before we added compatible deltas.
+// A gateway's own IDs (including namespaced aliases) retain its defaults.
+function chatRequestBody(body: Record<string, unknown>) {
+  const id = String(body.model);
+  const gpt = /^gpt-(\d+)(\.\d+)?(?:-(.+))?$/.exec(id);
+  const reasoning = /^o\d+(?:-|$)/.test(id) || (gpt && Number(gpt[1]) >= 5 && (gpt[2] || !gpt[3]?.startsWith("chat")));
+  const { max_tokens, messages, ...rest } = body;
+  if (Array.isArray(messages)) for (const message of messages) {
+    if (reasoning && message.role === "system") message.role = "developer";
+    if (message.role !== "assistant" || !message.tool_calls) continue;
+    // The compatible SDK has already serialized valid JSON. Keep the
+    // validation error in the tool result but replay only argument objects.
+    for (const call of message.tool_calls) {
+      if (!call.function.arguments?.trimStart().startsWith("{")) call.function.arguments = "{}";
+    }
+  }
+  return reasoning ? { ...rest, messages, max_completion_tokens: max_tokens } : body;
+}
+
+// The compatible SDK leaves cache writes in raw usage. OpenAI includes
+// them in the prompt total alongside cache reads and fresh input.
+const chatUsage: NonNullable<OpenAICompatibleProviderSettings["convertUsage"]> = usage => {
+  const measured = chatReceipt({ usage }) ?? emptyUsage();
+  return { ...measured, raw: (usage ?? undefined) as LanguageModelV3Usage["raw"] };
+};
+
 export function gatewayChatModel({ protocol, apiKey, baseURL }: Connection, id: string) {
   const options = {
     apiKey, baseURL,
     fetch: (input: RequestInfo | URL, init?: RequestInit) => fetch(input, { ...init, redirect: "error", cache: "no-store" }),
   };
   if (protocol === "responses") return createResponsesModel(id, apiKey, baseURL);
-  if (protocol === "chat-completions") return createOpenAI({ ...options, name: "ria-gateway" }).chat(id);
+  if (protocol === "chat-completions") {
+    const gateway = createOpenAICompatible({ ...options, name: "ria-gateway", includeUsage: true,
+      supportsStructuredOutputs: true, transformRequestBody: chatRequestBody, convertUsage: chatUsage,
+      fetch: async (input, init) => chatCompletionResponse(await options.fetch(input, init), "gateway") });
+    return withChatFailures(gateway.chatModel(id), { protocol });
+  }
   return wrapLanguageModel({ model: createMessagesModel(id, apiKey, baseURL), middleware: {
     specificationVersion: "v3",
     transformParams: async ({ params }) => ({ ...params, providerOptions: { anthropic: { toolStreaming: false } } }),
   } });
 }
 
+/** Model construction shared by an unsaved test and the saved connection.
+ * Library membership and capability checks apply to saved calls separately. */
+export function gatewayModels(connection: Connection) {
+  return {
+    createChatModel: (id: string) => gatewayChatModel(connection, id),
+    createImageModel: (id: string) => openAIImage(connection, id),
+    createEmbeddingModel: (id: string) => openAIEmbedding(connection, id),
+  };
+}
+
 export function gatewayCatalog(connection: Connection, signal: AbortSignal) {
   const { baseURL, apiKey, protocol } = connection;
-  const messages = protocol === "messages";
   return fetchPagedCatalog({
-    url: new URL(baseURL + "/models"), signal,
-    headers: messages ? { "x-api-key": apiKey, "anthropic-version": "2023-06-01" } : { Authorization: "Bearer " + apiKey },
+    url: new URL(baseURL + "/models"), apiKey, protocol, signal,
     page: z.object({ data: z.array(z.unknown()).max(10000), has_more: z.boolean().optional(), last_id: z.string().max(512).nullish() }),
-    cursorParam: messages ? "after_id" : "after",
     model(value) {
       const id = (value as { id?: unknown } | null)?.id;
-      if (!gatewayModelId(id) || id === apiKey || (apiKey.length >= 8 && id.includes(apiKey))) return null;
+      if (!gatewayModelId(id)) return null;
       return { modelId: id };
     },
   });
@@ -129,6 +171,11 @@ export function gatewayProvider(id: GatewayId, connection = configuredGateways()
     if (!connection?.apiKey) throw new ApiError({ code: "CONFIGURATION_ERROR", message: t("lib.models.providerNotConfigured") });
     return connection;
   }
+  function forCall(id: string, mode: LibraryMode) {
+    const current = configured();
+    if (!offersGatewayModel(current, id, mode)) throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.models.notInCatalog") });
+    return gatewayModels(current);
+  }
   // Keep references to a removed connection readable, without granting a new target its credentials.
   return {
     id, displayName: connection?.name ?? id, revision: connection?.revision,
@@ -145,24 +192,12 @@ export function gatewayProvider(id: GatewayId, connection = configuredGateways()
       const models = rows.models.filter(row => offersGatewayModel(current, row.modelId, "chat"))
         .map(row => gatewayRow(current, row.modelId, mode));
       const listed = new Set(models.map(row => row.modelId));
-      models.unshift(...manual.filter(row => !listed.has(row.modelId)));
+      models.unshift(...manual.filter(row => !listed.has(row.modelId)).map(row => ({ ...row, unlisted: true as const })));
       return { models, invalidRows: rows.invalidRows };
     },
-    createChatModel: model => {
-      const current = configured();
-      if (!offersGatewayModel(current, model, "chat")) throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.models.notInCatalog") });
-      return gatewayChatModel(current, model);
-    },
+    createChatModel: model => forCall(model, "chat").createChatModel(model),
     probeImageInput: async model => model === connection?.imageModelId ? connection?.imageEditing ?? null : null,
-    createImageModel: model => {
-      const current = configured();
-      if (!offersGatewayModel(current, model, "image")) throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.models.notInCatalog") });
-      return openAIImage(current, model);
-    },
-    createEmbeddingModel: model => {
-      const current = configured();
-      if (!offersGatewayModel(current, model, "embedding")) throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.models.notInCatalog") });
-      return openAIEmbedding(current, model);
-    },
+    createImageModel: model => forCall(model, "image").createImageModel(model),
+    createEmbeddingModel: model => forCall(model, "embedding").createEmbeddingModel(model),
   };
 }

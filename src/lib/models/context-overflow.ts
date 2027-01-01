@@ -52,3 +52,11 @@ export function isContextOverflow(error: unknown): boolean {
   if (reasons.some(otherRejection)) return false;
   return reasons.some(item => typeof item.message === "string" && overflowMessage(item.message));
 }
+
+/** A late context error cannot justify refitting and replaying an active
+ * generation. Retain the provider failure for diagnostics and status lookup. */
+export function failureAfterOutput(error: unknown) {
+  return isContextOverflow(error)
+    ? new Error("Provider failed after starting generation", { cause: error })
+    : error;
+}

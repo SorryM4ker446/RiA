@@ -3,9 +3,9 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, test } from "node:test";
 import { modelChoiceLabels } from "@/features/models/model-label";
 import { credentialName, inheritedName, reservedName } from "@/lib/terminal/environment-policy";
-import { providerCredentials } from "../../electron/model-providers";
+import { credentialRevisionEnv, providerCredentials, supportsDirectProbe } from "../../electron/model-providers";
 import { getModelProvider } from "@/lib/models/providers";
-import { canReplayReasoning, projectReasoning, readReasoningReplay, reasoningOrigin, reasoningReplayMetadata, reasoningReplaySchema } from "@/lib/models/reasoning-replay";
+import { canReplayReasoning, projectReasoning, readReasoningReplay, reasoningOrigin, reasoningReplayMetadata, reasoningReplaySchema, tagReasoningPart } from "@/lib/models/reasoning-replay";
 import { describeProviderError, describeProviderStatus, providerStatusOf } from "@/lib/models/provider-errors";
 
 const provider = getModelProvider("openai");
@@ -17,7 +17,26 @@ beforeEach(() => {
 });
 afterEach(() => { process.env = env; });
 
+test("every registered adapter matches the desktop preset, including all supported probe modes", () => {
+  for (const preset of providerCredentials) {
+    const adapter = getModelProvider(preset.id);
+    assert.equal(adapter.id, preset.id);
+    assert.equal(adapter.protocol, preset.protocol);
+    assert.equal(adapter.displayName, preset.displayName);
+    assert.deepEqual(adapter.offeredModes, preset.modes);
+    assert.equal(typeof adapter.createProbe === "function", supportsDirectProbe(preset.id));
+    const probe = adapter.createProbe?.("offline-fixture");
+    for (const mode of adapter.offeredModes) {
+      const make = mode === "embedding" ? "createEmbeddingModel" : mode === "image" ? "createImageModel" : "createChatModel";
+      assert.equal(typeof adapter[make], "function");
+      if (probe) assert.equal(typeof probe[make], "function");
+    }
+  }
+});
+
 test("provider credentials have unique storage and never qualify for terminal inheritance", () => {
+  const envNames = providerCredentials.flatMap(preset => [preset.apiKeyEnv.toUpperCase(), credentialRevisionEnv(preset.id)]);
+  assert.equal(new Set(envNames).size, envNames.length, "key and revision variables must be distinct even on Windows");
   for (const field of ["apiKeyEnv", "input", "clear", "stored", "configured"] as const) {
     const names = providerCredentials.map(provider => provider[field].toLowerCase());
     assert.equal(new Set(names).size, names.length, field);
@@ -86,6 +105,35 @@ test("only the originating Responses model may replay encrypted reasoning, never
     { type: "reasoning", text: "", providerOptions }, { type: "text", text: "visible", providerOptions },
   ] }], other, true);
   assert.deepEqual(JSON.parse(JSON.stringify(projected)), [{ role: "assistant", content: [{ type: "text", text: "visible" }] }]);
+});
+
+test("compatible adapters can label visible reasoning without enabling native replay or overriding hidden work", () => {
+  for (const protocol of ["responses", "messages"] as const) {
+    const part = { type: "reasoning" as const, text: "Visible", providerMetadata: {
+      riaDisplay: { reasoning: "full" }, ...(protocol === "responses"
+        ? { openai: { reasoningEncryptedContent: "opaque" } } : { anthropic: { signature: "private" } }),
+    } };
+    const result = tagReasoningPart(part, undefined, protocol);
+    assert.deepEqual(result.providerMetadata, { riaDisplay: { reasoning: "full", ...(protocol === "responses" && { hidden: true }) } });
+    assert.equal(readReasoningReplay(result.providerMetadata), undefined);
+  }
+});
+
+test("an orphaned Responses summary cannot borrow ciphertext from a different response or connection", () => {
+  const itemId = "rs_reused";
+  const id = randomUUID();
+  const origin = reasoningOrigin(ref, ref.modelId, id, "a".repeat(43))!;
+  const part = (text: string, source: typeof origin, cipher?: string) => ({
+    type: "reasoning" as const, text, providerOptions: reasoningReplayMetadata({ origin: source,
+      openai: { itemId, ...(cipher && { reasoningEncryptedContent: cipher }) } }),
+  });
+  const projected = projectReasoning([{ role: "assistant", content: [
+    part("different", { ...origin, responseId: randomUUID() }),
+    part("stale", { ...origin, connectionTag: "b".repeat(43) }),
+    part("first", origin), part("last", origin, "cipher"),
+  ] }], ref, true, () => "a".repeat(43));
+  assert.deepEqual(projected[0].content.map(part => part.text), ["first", "last"]);
+  assert.deepEqual(projectReasoning([{ role: "assistant", content: [part("alone", origin)] }], ref, true), []);
 });
 
 test("duplicate names in selectors include the gateway and, when necessary, the snapshot ID", () => {

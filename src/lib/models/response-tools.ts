@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
-import type { LanguageModelV3Content, LanguageModelV3Prompt, LanguageModelV3StreamPart as Part } from "@ai-sdk/provider";
+import type { LanguageModelV3Content, LanguageModelV3GenerateResult, LanguageModelV3Prompt, LanguageModelV3StreamPart as Part } from "@ai-sdk/provider";
+import type { GatewayProtocol } from "../../../electron/model-providers";
+import { responseFinish, withReportedCost } from "./response-finish";
 import { isParsableJson } from "@ai-sdk/provider-utils";
 import { identifierSchema } from "@/lib/server/identifier";
 
@@ -12,6 +14,12 @@ export function inspectToolBatch(batch: LocalToolBatch, part: Part | LanguageMod
   if (!part.toolCallId?.trim() || !part.toolName?.trim() || typeof part.input !== "string"
     || (part.input.trim() && !isParsableJson(part.input))) return "incomplete";
   return "complete";
+}
+
+/** Text samples and real chat must agree about a stop containing actions. */
+export function checkedGeneration(protocol: GatewayProtocol, result: LanguageModelV3GenerateResult) {
+  const batch = result.content.reduce<LocalToolBatch>(inspectToolBatch, "none");
+  return { ...withReportedCost(result), finishReason: responseFinish(protocol, result.finishReason, batch) };
 }
 
 export function reserveToolIds(prompt: LanguageModelV3Prompt, used: Set<string>) {

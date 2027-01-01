@@ -9,6 +9,7 @@ import { gatewayBaseURL, gatewayDraft, modelProviders, providerIds, supportsDire
 const cleanup = createTestDatabase();
 delete process.env.RIA_TEST_PROVIDER;
 const { db } = await import("@/db");
+const { MODEL_ACCESS_ID } = await import("@/lib/models/access");
 const { GET: models } = await import("@/app/api/models/route");
 const { POST } = await import("@/app/api/models/gateway/route");
 const { getCatalog, readCachedCatalog } = await import("@/lib/models/catalog");
@@ -28,7 +29,11 @@ const probe = (draft: GatewayDraft, action = "catalog", providerId?: string, sig
   method: "POST", headers: { cookie: localAccessCookie(), "content-type": "application/json" },
   body: JSON.stringify({ draft, action, providerId }), signal,
 }));
-beforeEach(() => { configure(first, second); globalThis.__riaRateLimitStore?.clear(); });
+beforeEach(async () => {
+  configure(first, second);
+  globalThis.__riaRateLimitStore?.clear();
+  await db.workspacePreference.deleteMany({ where: { id: MODEL_ACCESS_ID } });
+});
 after(async () => { await db.$disconnect(); cleanup(); });
 
 test("only explicit, clean API roots and bounded connection fields are accepted", () => {
@@ -67,8 +72,31 @@ for (const status of [408, 429, 503, null]) test("an interrupted capability test
   assert.equal(result.checks, undefined);
 });
 
+test("a credential echoed in a directory cursor never becomes a request URL", async t => {
+  const sent = t.mock.method(globalThis, "fetch", async () => Response.json({
+    data: [{ id: "available" }], has_more: true, last_id: "prefix-" + first.apiKey,
+  }));
+  const result = await (await probe({ ...first, apiKey: undefined })).json();
+  assert.equal(sent.mock.callCount(), 1);
+  assert.ok(result.error);
+  assert.doesNotMatch(JSON.stringify(result), /fixture-a/);
+});
+
+test("a short credential does not hide model IDs and page cursors containing the same letters", async t => {
+  const urls: string[] = [];
+  t.mock.method(globalThis, "fetch", async url => {
+    urls.push(String(url));
+    return urls.length === 1
+      ? Response.json({ data: [{ id: "chat-1" }], has_more: true, last_id: "chat-1" })
+      : Response.json({ data: [{ id: "chat-2" }] });
+  });
+  const response = await probe({ ...first, protocol: "messages", apiKey: "at" });
+  assert.deepEqual(await response.json(), { models: ["chat-1", "chat-2"] });
+  assert.deepEqual(urls, [first.baseURL + "/models", first.baseURL + "/models?after_id=chat-1"]);
+});
+
 test("only registered presets can run direct checks and a chat-only preset cannot test other modes", async t => {
-  const sent = t.mock.method(globalThis, "fetch", async () => Response.json({ data: [{ id: "claude-example" }] }));
+  const sent = t.mock.method(globalThis, "fetch", async () => Response.json({ has_more: false, data: [{ type: "model", id: "claude-example" }] }));
   const presets = providerIds.filter(supportsDirectProbe);
   assert.deepEqual(presets, ["openai", "anthropic"]);
   const draft = { name: "Anthropic", baseURL: modelProviders.anthropic.baseURL, protocol: "messages", apiKey: "fixture-key" } as const;
@@ -79,14 +107,52 @@ test("only registered presets can run direct checks and a chat-only preset canno
   assert.equal(sent.mock.callCount(), 0);
   assert.deepEqual(await (await probe(draft, "catalog", "anthropic")).json(), { models: ["claude-example"] });
   assert.equal(sent.mock.callCount(), 1);
-  assert.equal(String(sent.mock.calls[0].arguments[0]), "https://api.anthropic.com/v1/models");
+  assert.equal(String(sent.mock.calls[0].arguments[0]), "https://api.anthropic.com/v1/models?limit=1000");
+});
+
+test("Anthropic setup uses the same page size and model rules as the saved account, with the supplied key", async t => {
+  const draft = { name: "Anthropic", baseURL: modelProviders.anthropic.baseURL, protocol: "messages", apiKey: "offline-draft" } as const;
+  const expected = Array.from({ length: 206 }, (_, i) => "claude-" + i);
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    requests.push(new Headers(init.headers).get("x-api-key") ?? "");
+    const query = new URL(String(url)).searchParams;
+    const size = Number(query.get("limit") ?? 20);
+    const start = expected.indexOf(query.get("after_id") ?? "") + 1;
+    const data = expected.slice(start, start + size).map(id => ({ type: "model", id }));
+    return Response.json({ has_more: start + size < expected.length, last_id: data.at(-1)?.id,
+      data: [...data, { type: "model", id: "retired", lifecycle: "retired" }, { type: "model", id: draft.apiKey }] });
+  });
+  assert.deepEqual(await (await probe(draft, "catalog", "anthropic")).json(), { models: expected });
+  assert.deepEqual(requests, [draft.apiKey]);
+});
+
+test("a direct probe uses the same key input rules as desktop settings and rejects invalid replacements before fetching", async t => {
+  const saved = process.env.OPENAI_API_KEY;
+  t.after(() => { if (saved === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = saved; });
+  process.env.OPENAI_API_KEY = "saved-fixture";
+  const draft = { name: "OpenAI", protocol: "responses" as const, baseURL: modelProviders.openai.baseURL };
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    requests.push(new Headers(init.headers).get("authorization") ?? "");
+    return Response.json({ data: [{ id: "gpt-5.4" }] });
+  });
+  for (const apiKey of ["  ", "invalid key", "a".repeat(4097), null, false]) {
+    assert.equal((await probe({ ...draft, apiKey } as GatewayDraft, "catalog", "openai")).status, 400);
+  }
+  assert.deepEqual(requests, []);
+  for (const apiKey of ["", "  new-fixture  "]) {
+    assert.equal((await probe({ ...draft, apiKey }, "catalog", "openai")).status, 200);
+  }
+  assert.deepEqual(requests, ["Bearer saved-fixture", "Bearer new-fixture"]);
 });
 
 test("official checks offer models by supported API and never bill a model for the wrong purpose", async t => {
   const draft = { name: "OpenAI", protocol: "responses" as const, apiKey: "fixture-openai", baseURL: "https://api.openai.com/v1",
     modelId: "gpt-image-1.5", imageModelId: "text-embedding-3-small", embeddingModelId: "gpt-6-luna" };
   const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({
-    data: ["gpt-6-luna", "tts-1", "gpt-image-1.5", "text-embedding-3-small", "unverified"].map(id => ({ id })),
+    data: [{ id: "gpt-5.4", object: "malformed" },
+      ...["gpt-6-luna", "tts-1", "gpt-image-1.5", "text-embedding-3-small", "unverified"].map(id => ({ id }))],
   }));
   assert.deepEqual(await (await probe(draft, "catalog", "openai")).json(), {
     models: ["gpt-6-luna"], imageModels: ["gpt-image-1.5"], embeddingModels: ["text-embedding-3-small"],
@@ -96,6 +162,18 @@ test("official checks offer models by supported API and never bill a model for t
     assert.ok(result.error);
   }
   assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("setup distinguishes an empty supported catalog from a response with only malformed rows", async t => {
+  const draft = { name: "OpenAI", protocol: "responses" as const, apiKey: "fixture-openai", baseURL: modelProviders.openai.baseURL };
+  let data: unknown[] = [{ id: "tts-1", object: "model" }];
+  t.mock.method(globalThis, "fetch", async () => Response.json({ data }));
+  const check = async () => (await probe(draft, "catalog", "openai")).json();
+  assert.deepEqual(await check(), { models: [], imageModels: [], embeddingModels: [] });
+  data = [{ id: "gpt-5.4", object: "malformed" }];
+  assert.ok((await check()).error);
+  data = [];
+  assert.deepEqual(await (await probe(second)).json(), { models: [] });
 });
 
 test("a locked desktop key preserves the connection identity and accepts only an explicit replacement", async t => {

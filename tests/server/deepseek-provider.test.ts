@@ -109,8 +109,8 @@ test("the official model list maps to library rows without inventing capability"
 
 test("the provider offers chat only, so the other selectors stay empty", () => {
   assert.deepEqual(deepseek.deepseekProvider.offeredModes, ["chat"]);
-  assert.equal(deepseek.deepseekProvider.createImageModel, undefined);
-  assert.equal(deepseek.deepseekProvider.createEmbeddingModel, undefined);
+  assert.equal("createImageModel" in deepseek.deepseekProvider, false);
+  assert.equal("createEmbeddingModel" in deepseek.deepseekProvider, false);
   assert.equal(deepseek.deepseekProvider.isTrustedModelId("deepseek-v4-pro"), true);
   assert.equal(deepseek.deepseekProvider.isTrustedModelId("author/name"), false);
   assert.equal(deepseek.deepseekProvider.isTrustedModelId(""), false);
@@ -141,7 +141,7 @@ test("a streamed answer carries reasoning, text, usage and the cache split", asy
   const parts = await collect(result.stream);
   const types = parts.map(part => part.type);
 
-  assert.deepEqual(types, ["stream-start", "response-metadata", "reasoning-start", "reasoning-delta", "reasoning-delta", "text-start", "text-delta", "text-end", "reasoning-end", "finish"]);
+  assert.deepEqual(types, ["stream-start", "response-metadata", "reasoning-start", "reasoning-delta", "reasoning-delta", "reasoning-end", "text-start", "text-delta", "text-end", "finish"]);
   assert.equal(parts.filter(part => part.type === "reasoning-delta").map(part => part.delta).join(""), "先想想 再答");
   const finish = parts.at(-1);
   assert.equal(finish.finishReason.unified, "stop");
@@ -153,6 +153,53 @@ test("a streamed answer carries reasoning, text, usage and the cache split", asy
   assert.equal(finish.usage.outputTokens.total, 4);
   assert.equal(requests[0].body.stream, true);
   assert.deepEqual(requests[0].body.stream_options, { include_usage: true });
+});
+
+test("DeepSeek usage separates reasoning from text and keeps valid cost in both response modes", async () => {
+  const model = createDeepSeekChatModel({ modelId: "deepseek-v4-pro", getApiKey: () => "test-key", baseURL: deepSeekBaseURL() });
+  const allText = { total: 16, text: 16, reasoning: undefined };
+  for (const [fields, outputTokens, expectedCost] of [
+    [{ completion_tokens_details: { reasoning_tokens: 7 }, cost: 0.03 }, { total: 16, text: 9, reasoning: 7 }, 0.03],
+    [{ completion_tokens_details: { reasoning_tokens: 0 }, cost: 0 }, { ...allText, reasoning: 0 }, 0],
+    [{}, allText, undefined],
+    [{ completion_tokens_details: { reasoning_tokens: 17 }, cost: -1 }, allText, undefined],
+    [{ completion_tokens_details: { reasoning_tokens: 1.5 }, cost: "0.03" }, allText, undefined],
+    [{ completion_tokens_details: { reasoning_tokens: -1 }, cost: null }, allText, undefined],
+    [{ completion_tokens_details: "bad details", cost: 0.04 }, allText, 0.04],
+    [{ completion_tokens: undefined, completion_tokens_details: { reasoning_tokens: 3 } },
+      { total: undefined, text: undefined, reasoning: 3 }, undefined],
+    [{ completion_tokens: -1 }, { total: undefined, text: undefined, reasoning: undefined }, undefined],
+  ] as const) {
+    const usage = { prompt_tokens: 11, prompt_cache_hit_tokens: 3, completion_tokens: 16, ...fields };
+    const message = { role: "assistant", content: "Answer." };
+    handler = () => ({ status: 200, json: { choices: [{ index: 0, message, finish_reason: "stop" }], usage } });
+    const generated = await model.doGenerate({ prompt: [] });
+    handler = () => ({ sse: [{ choices: [{ index: 0, delta: message, finish_reason: "stop" }], usage }] });
+    const streamed = (await collect((await model.doStream({ prompt: [] })).stream)).at(-1);
+    for (const result of [generated, streamed]) {
+      assert.equal(result.finishReason.unified, "stop");
+      assert.deepEqual(result.usage.inputTokens, { total: 11, noCache: 8, cacheRead: 3, cacheWrite: undefined });
+      assert.deepEqual(result.usage.outputTokens, outputTokens);
+      assert.equal(result.usage.raw?.cost, expectedCost);
+    }
+  }
+});
+
+test("DeepSeek usage trailers complement the same completion without adding counts twice", async () => {
+  const model = createDeepSeekChatModel({ modelId: "deepseek-v4-pro", getApiKey: () => "test-key", baseURL: deepSeekBaseURL() });
+  const counts = { prompt_tokens: 11, prompt_cache_hit_tokens: 3, prompt_cache_miss_tokens: 8, completion_tokens: 16 };
+  handler = () => ({ sse: [
+    { id: "chat-1", choices: [{ index: 0, delta: { content: "Answer." }, finish_reason: "stop" }], usage: counts },
+    { id: "chat-1", choices: [], usage: { ...counts, completion_tokens_details: { reasoning_tokens: 7 } } },
+    { id: "chat-1", choices: [], usage: { cost: 0.03 } },
+    { id: "chat-1", choices: [], usage: {} },
+    { id: "other", choices: [], usage: { cost: 0.98, completion_tokens: 99 } },
+  ] });
+  const finish = (await collect((await model.doStream({ prompt: [] })).stream)).at(-1);
+  assert.equal(finish.finishReason.unified, "stop");
+  assert.deepEqual(finish.usage.inputTokens, { total: 11, noCache: 8, cacheRead: 3, cacheWrite: undefined });
+  assert.deepEqual(finish.usage.outputTokens, { total: 16, text: 9, reasoning: 7 });
+  assert.equal(finish.usage.raw.cost, 0.03);
 });
 
 test("the request names the model the library entry was created for", async () => {

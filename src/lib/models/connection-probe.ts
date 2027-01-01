@@ -1,26 +1,58 @@
-import { ImageResponseError, EmbeddingResponseError } from "./types";
 import { randomUUID } from "node:crypto";
+import { InvalidResponseDataError } from "@ai-sdk/provider";
 import type { LanguageModelV3CallOptions, LanguageModelV3ToolCall, LanguageModelV3Prompt } from "@ai-sdk/provider";
 import { APICallError } from "ai";
 import { z } from "zod";
-import type { DirectProbeId, GatewayChecks, GatewayDraft, GatewayId } from "../../../../electron/model-providers";
-import { MAX_VECTOR_DIMENSIONS } from "@/lib/documents/vectors";
-import { beginModelAttempt } from "../call-controls";
-import { recordModelAttempt } from "../usage";
-import { generationFailure, responseFinish, withReportedCost } from "../response-finish";
-import { inspectToolBatch, type LocalToolBatch } from "../response-tools";
-import { toolStreamGuard } from "./tool-stream";
-import { gatewayChatModel } from "./gateway";
-import { createMessagesModel } from "./anthropic";
-import { ResponsesFailure } from "./responses-failure";
-import { openAIEmbedding, openAIImage } from "./openai-media";
+import { modelProviders, type DirectProbeId, type GatewayChecks, type GatewayDraft, type GatewayId } from "../../../electron/model-providers";
+import { t } from "@/lib/locale";
+import { normalizeVector } from "@/lib/documents/vectors";
+import type { LibraryMode } from "./preferences-schema";
+import { CatalogFetchError, getModelProvider } from "./providers";
+import { measureProbe, probeText, sampleImage } from "./verification";
+import { credentialRevision } from "./catalog-snapshot";
+import { providerAccessFailure } from "./provider-errors";
+import { generationFailure, responseFinish } from "./response-finish";
+import { inspectToolBatch, type LocalToolBatch } from "./response-tools";
+import { toolStreamGuard } from "./providers/tool-stream";
+import { configuredGateways, gatewayCatalog, gatewayModels } from "./providers/gateway";
+import { ChatResponseFailure } from "./providers/chat-failure";
 
 type Connection = GatewayDraft & { apiKey: string };
 type Measurement = { usage?: unknown; providerMetadata?: unknown };
 
-async function sampleImage() {
-  const sharp = (await import("sharp")).default;
-  return sharp({ create: { width: 256, height: 256, channels: 3, background: "#ff0000" } }).png().toBuffer();
+export async function probeCatalog(connection: Connection, signal: AbortSignal, official?: DirectProbeId) {
+  // A valid list with no compatible models can be shown as zero matches.
+  // A library refresh must still protect any previous snapshot in this case.
+  const empty = (error: unknown) => {
+    if (error instanceof CatalogFetchError && error.reason === "emptyCatalog" && !error.detail) return null;
+    throw error;
+  };
+  if (!official) {
+    const catalog = await gatewayCatalog(connection, signal).catch(empty);
+    return { models: catalog?.models.map(row => row.modelId) ?? [] };
+  }
+  const provider = getModelProvider(official);
+  const catalog = await provider.createProbe(connection.apiKey).fetchCatalog(signal).catch(empty);
+  const models = catalog?.models ?? [];
+  const ids = (mode: LibraryMode) => models.filter(row => row.modes.includes(mode)).map(row => row.modelId);
+  return {
+    models: ids("chat"),
+    ...(provider.offeredModes.includes("image") && { imageModels: ids("image") }),
+    ...(provider.offeredModes.includes("embedding") && { embeddingModels: ids("embedding") }),
+  };
+}
+
+/** Only an exact saved target and credential can change the library's access. */
+export function currentProbeProvider(connection: Connection, official?: DirectProbeId) {
+  if (official) {
+    const provider = modelProviders[official];
+    if (provider.baseURL === connection.baseURL && provider.protocol === connection.protocol
+      && process.env[provider.apiKeyEnv]?.trim() === connection.apiKey) return official;
+  } else if (connection.id) {
+    const saved = configuredGateways().get(connection.id);
+    if (saved?.baseURL === connection.baseURL && saved.protocol === connection.protocol
+      && saved.revision === connection.revision && saved.apiKey === connection.apiKey) return saved.id;
+  }
 }
 
 export async function checkGateway(connection: Connection, modelId: string, action: "test" | "image" | "edit" | "embedding",
@@ -28,45 +60,44 @@ export async function checkGateway(connection: Connection, modelId: string, acti
   // Unsaved drafts cannot borrow the billing identity of a different target.
   const providerId: GatewayId | DirectProbeId = official ?? connection.id ?? `gateway-${randomUUID()}`;
   const mode = action === "test" ? "chat" : action === "embedding" ? "embedding" : "image";
+  const provider = official && getModelProvider(official);
+  const probe = provider?.createProbe(connection.apiKey);
+  const unsupported = () => ({ error: t("settings.gateway.unsupportedModel") });
+  if (probe && !probe.supportsModel(modelId, mode)) return unsupported();
+  const models = probe ?? gatewayModels(connection);
   const ref = { providerId, modelId };
   const limits = { maxOutputTokens: 256, abortSignal: signal };
-  async function measure<T>(run: (observe: (result: Measurement) => void) => Promise<T>, params?: LanguageModelV3CallOptions) {
-    const admission = await beginModelAttempt({ mode, ref, signal, source: "unattributed", prompt: params?.prompt, tools: params?.tools, maxOutputTokens: params?.maxOutputTokens });
-    const started = Date.now();
-    let measured: Measurement = {};
-    let error: unknown;
-    try {
-      signal.throwIfAborted();
-      const result = await run(value => { measured = value; });
-      signal.throwIfAborted();
-      return result;
-    } catch (cause) {
-      error = cause;
-      if (cause instanceof ImageResponseError || cause instanceof EmbeddingResponseError || cause instanceof ResponsesFailure) measured = cause.measurement;
-      throw cause;
-    } finally {
-      await recordModelAttempt({ attemptId: admission.id, mode, modelProvider: providerId, modelId, source: "unattributed",
-        started, error, usage: measured.usage, metadata: measured.providerMetadata, rate: admission.rate });
-    }
+  const draft = currentProbeProvider(connection, official) === undefined;
+  const credential = draft ? null : credentialRevision(providerId);
+  function measure<T>(run: (observe: (result: Measurement) => void) => Promise<T>, params?: LanguageModelV3CallOptions,
+    passed?: (result: T) => boolean) {
+    return measureProbe({ mode, ref, signal, credential, draft }, run, params, passed);
   }
-  if (action === "embedding") return measure(async observe => {
-    const result = await openAIEmbedding(connection, modelId).doEmbed({ values: ["red", "blue"], abortSignal: signal });
-    observe(result);
-    return { passed: result.embeddings[0].length <= MAX_VECTOR_DIMENSIONS };
-  });
+  if (action === "embedding") {
+    const model = models.createEmbeddingModel?.(modelId);
+    if (!model) return unsupported();
+    return measure(async observe => {
+      const result = await model.doEmbed({ values: ["red", "blue"], abortSignal: signal });
+      observe(result);
+      return { passed: result.embeddings.length === 2 && result.embeddings.every(value => !!normalizeVector(value)) };
+    }, undefined, result => result.passed);
+  }
   if (action !== "test") {
+    const model = models.createImageModel?.(modelId);
+    if (!model) return unsupported();
     try {
       return await measure(async observe => {
         const files = action === "edit" ? [{ type: "file" as const, mediaType: "image/png", data: await sampleImage() }] : undefined;
-        const result = await openAIImage(connection, modelId).doGenerate({
+        const result = await model.doGenerate({
           files, prompt: "Draw a small blue circle on a white background.", n: 1, size: "1024x1024",
           aspectRatio: undefined, mask: undefined, seed: undefined, providerOptions: {}, abortSignal: signal,
         });
         observe(result);
         return { passed: true };
-      });
+      }, undefined, result => result.passed);
     } catch (error) {
       signal.throwIfAborted();
+      if (providerAccessFailure(error)) throw error;
       // An explicit rejection of the sample withdraws a prior edit check.
       // Preserve it on outages, account errors and uncertain generation.
       if (APICallError.isInstance(error) && [400, 404, 405, 415, 422].includes(error.statusCode ?? 0)) return { passed: false };
@@ -74,10 +105,8 @@ export async function checkGateway(connection: Connection, modelId: string, acti
     }
   }
 
-  // Direct Messages uses the SDK's streaming defaults. Compatible gateways
-  // opt out of eager tool input, so probing them needs the same distinction.
-  const model = official && connection.protocol === "messages"
-    ? createMessagesModel(modelId, connection.apiKey, connection.baseURL) : gatewayChatModel(connection, modelId);
+  const model = models.createChatModel(modelId);
+  const transport = provider ?? connection;
   const checks: GatewayChecks = { basic: null, stream: null, tools: null, result: null, image: null };
   const ask = (text: string): LanguageModelV3Prompt => [{ role: "user", content: [{ type: "text", text }] }];
   const tools: LanguageModelV3CallOptions["tools"] = [{
@@ -88,19 +117,13 @@ export async function checkGateway(connection: Connection, modelId: string, acti
   const request = ask("Call ria_probe once with value ping. Then return only the exact test code from the tool result.");
   const generate = (prompt: LanguageModelV3Prompt, withTools = false) => {
     const params = { ...limits, prompt, tools: withTools ? tools : undefined };
-    return measure(async observe => {
-      const result = withReportedCost(await model.doGenerate(params));
-      observe(result);
-      const failure = generationFailure(result.finishReason);
-      if (failure) throw failure;
-      return result.finishReason.unified === "stop" ? result.content.flatMap(p => p.type === "text" ? [p.text] : []).join("").trim() : "";
-    }, params);
+    return measure<string>(async observe => probeText(transport, await model.doGenerate(params), observe), params, prompt === basic ? Boolean : undefined);
   };
   let call: LanguageModelV3ToolCall | undefined;
   async function stream(withTools: boolean) {
     const params = { ...limits, prompt: withTools ? request : basic, tools: withTools ? tools : undefined, includeRawChunks: true };
     return measure(async observe => {
-      const guard = toolStreamGuard(model.provider, false, connection.protocol)!;
+      const guard = toolStreamGuard(transport);
       const result = await model.doStream(params);
       const reader = guard.transform(result.stream, params.tools).getReader();
       const cancel = () => { void reader.cancel(signal.reason).catch(() => undefined); };
@@ -134,9 +157,16 @@ export async function checkGateway(connection: Connection, modelId: string, acti
           }
           if (part.type === "finish") {
             observe(guard.failedResponse ?? part);
+            // A cleanly closed sample with tool fragments but no completion
+            // does not prove tool support. A transport or provider error
+            // still stops the entire sequence.
+            // The compatible SDK also emits an empty-data validation error
+            // immediately before its synthetic finish on a missing receipt.
+            if (withTools && part.finishReason.raw === "missing-tool-finish"
+              && (failure === undefined || InvalidResponseDataError.isInstance(failure) && failure.data === undefined)) return false;
             failure ??= generationFailure(part.finishReason);
             if (failure !== undefined) throw failure;
-            finish = responseFinish(model.provider, part.finishReason, batch, connection.protocol).unified;
+            finish = responseFinish(transport.protocol, part.finishReason, batch).unified;
           }
         }
         signal.throwIfAborted();
@@ -162,8 +192,8 @@ export async function checkGateway(connection: Connection, modelId: string, acti
       signal.throwIfAborted();
       // Only a rejected request shape is evidence against this feature.
       // Stop the paid sequence on transport, service or admission failures.
-      if (!APICallError.isInstance(error) || (error.statusCode !== 400 && error.statusCode !== 422)
-        || error instanceof ResponsesFailure) throw error;
+      if (providerAccessFailure(error) || !APICallError.isInstance(error) || (error.statusCode !== 400 && error.statusCode !== 422)
+        || error instanceof ChatResponseFailure) throw error;
       checks[key] = false;
     }
   }
@@ -185,7 +215,7 @@ export async function checkGateway(connection: Connection, modelId: string, acti
   ] }])));
   // The Chat Completions SDK serializes multimodal tool outputs as JSON
   // text. Never send image bytes through that conversion, even for a test.
-  if (connection.protocol !== "chat-completions" && checks.result && call) {
+  if (transport.protocol !== "chat-completions" && checks.result && call) {
     const { toolName, toolCallId } = call;
     await check("toolImage", async () => /^red[.!]?$/i.test(await generate([
       ...ask("Call ria_probe once with value ping. Name the main color of the returned image in one English word."),

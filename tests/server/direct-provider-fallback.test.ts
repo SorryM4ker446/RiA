@@ -10,6 +10,7 @@ delete process.env.RIA_TEST_PROVIDER;
 process.env.OPENAI_API_KEY = "offline-responses";
 process.env.ANTHROPIC_API_KEY = "offline-messages";
 const { db } = await import("@/db");
+const { MODEL_ACCESS_ID } = await import("@/lib/models/access");
 const { getCatalog, readCachedCatalog, readCachedCatalogs } = await import("@/lib/models/catalog");
 const { addModel, getModelPreferences, saveModelPreferences } = await import("@/lib/models/preferences");
 const { clearChatDegradations } = await import("@/lib/models/observe-language");
@@ -18,7 +19,7 @@ after(async () => { await db.$disconnect(); cleanup(); });
 
 const primary = { providerId: "openai", modelId: "gpt-5.4" } as const;
 const fallback = { providerId: "anthropic", modelId: "claude-test" } as const;
-type Ending = "tool_use" | "end_turn" | "disconnect" | "early-stop" | "orphan-input";
+type Ending = "tool_use" | "end_turn" | "disconnect" | "disconnect-before-usage" | "early-stop" | "orphan-input";
 
 function toolStream(ending: Ending) {
   const events: { type: string; [key: string]: unknown }[] = [
@@ -32,6 +33,7 @@ function toolStream(ending: Ending) {
     ...(ending === "disconnect" ? [] : [{ type: "message_stop" }]),
   ];
   if (ending === "early-stop") events.splice(1, 0, ...events.splice(5, 1));
+  if (ending === "disconnect-before-usage") events.splice(5);
   if (ending === "orphan-input") events.splice(5, 0, { ...events[2], index: 8 });
   return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
     { headers: { "Content-Type": "text/event-stream" } });
@@ -42,6 +44,8 @@ const messages = "https://api.anthropic.com/v1/messages";
 
 async function configure(t: TestContext, outcome: Ending | "unauthorized") {
   clearChatDegradations();
+  // These independent HTTP fixtures reuse the same simulated credentials.
+  await db.workspacePreference.deleteMany({ where: { id: MODEL_ACCESS_ID } });
   await db.modelRequest.deleteMany();
   const requests: { url: string; authorization: string | null; key: string | null; model: string }[] = [];
   t.mock.method(globalThis, "fetch", async (input, init) => {
@@ -167,18 +171,20 @@ test("a saved fallback whose key was cleared cannot displace the primary", async
   } finally { process.env.ANTHROPIC_API_KEY = saved; }
 });
 
-for (const ending of ["disconnect", "end_turn", "early-stop", "orphan-input"] as const) {
+for (const ending of ["disconnect-before-usage", "disconnect", "end_turn", "early-stop", "orphan-input"] as const) {
   test(`Anthropic ${ending} after a tool preview cannot authorize a local call or a retry`, async t => {
     const requests = await configure(t, ending);
     const parts = await stream();
     assert.deepEqual(requests, [primaryRequest, fallbackRequest]);
     assert.ok(parts.some(part => part.type === "tool-input-start"));
     assert.equal(parts.some(part => part.type === "tool-call"), false);
-    const complete = ending !== "disconnect";
+    // A message_delta can report final counts even when the connection
+    // breaks before the message_stop required to dispatch a tool.
+    const measured = ending !== "disconnect-before-usage";
     assert.deepEqual(await attempts(), [
       refused,
       { modelProvider: "anthropic", modelId: fallback.modelId, status: "error", fallback: true,
-        inputTokens: complete ? 15 : null, outputTokens: complete ? 8 : null, costSource: "unknown", costUsd: null },
+        inputTokens: measured ? 15 : null, outputTokens: measured ? 8 : null, costSource: "unknown", costUsd: null },
     ]);
   });
 }
@@ -311,11 +317,18 @@ test("Messages stream refusals keep the same retry and fallback policy before an
       { headers: { "Content-Type": "text/event-stream" } });
   });
   const run = async () => getChatModel(fallback).doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "Inspect" }] }] });
+  const original = process.env.ANTHROPIC_API_KEY!;
+  t.after(() => { process.env.ANTHROPIC_API_KEY = original; });
   for (const [type, statusCode] of [["authentication_error", 401], ["permission_error", 403], ["invalid_request_error", 400]] as const) {
     for (const prefix of [[], [start]]) {
       events = [...prefix, { type: "error", error: { type, message: "request refused" } }];
       await assert.rejects(run(), { statusCode });
       assert.deepEqual(targets.splice(0), [messages]);
+      if (statusCode === 401) {
+        await assert.rejects(run(), { code: "CONFIGURATION_ERROR" });
+        assert.deepEqual(targets, []);
+        process.env.ANTHROPIC_API_KEY = original + "-next-" + prefix.length;
+      }
     }
   }
   events = [{ type: "error", error: { type: "overloaded_error", message: "busy" } }];

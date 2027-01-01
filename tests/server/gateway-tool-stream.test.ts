@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createOpenAI } from "@ai-sdk/openai";
+import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { createAnthropic } from "@ai-sdk/anthropic";
+import { wrapLanguageModel } from "ai";
+import { withChatFailures } from "@/lib/models/providers/chat-failure";
 import type { LanguageModelV3, LanguageModelV3StreamPart as Part } from "@ai-sdk/provider";
 import { continueTruncated } from "@/lib/models/continuation";
 import { responseFinish } from "@/lib/models/response-finish";
 import { distinguishToolCalls, inspectToolBatch, type LocalToolBatch } from "@/lib/models/response-tools";
+import type { ChatTransport } from "@/lib/models/providers/types";
 import { toolStreamGuard } from "@/lib/models/providers/tool-stream";
 
 const tools = ["read", "readPage", "save"].map(name => ({
@@ -17,24 +21,46 @@ const chunk = (tool_calls?: unknown[], finish_reason?: string) =>
   ({ id: "response", choices: [{ index: 0, delta: { tool_calls }, finish_reason }] });
 const receipt = { choices: [], usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 } };
 
-async function chat(events: unknown[], includeRawChunks = false) {
-  const model = createOpenAI({ name: "ria-gateway", apiKey: "offline",
+async function chat(events: unknown[], includeRawChunks = false, providerId?: string) {
+  const model = createOpenAICompatible({ name: "ria-gateway", baseURL: "https://example.invalid/v1", apiKey: "offline", includeUsage: true,
     fetch: async () => new Response(events.map(event => "data: " + JSON.stringify(event) + "\n\n").join("") + "data: [DONE]\n\n",
       { headers: { "content-type": "text/event-stream" } }),
-  }).chat("example");
-  return collect(model, includeRawChunks);
+  }).chatModel("example");
+  return collect("chat-completions", providerId ? wrapLanguageModel({ model, providerId, middleware: { specificationVersion: "v3" } }) : model, includeRawChunks);
 }
 
-async function collect(model: LanguageModelV3, includeRawChunks = false) {
+test("a Chat Completions SDK alias keeps summaries and reassembles a split tool name exactly once", async () => {
+  const message = { role: "assistant", reasoning_details: [{ type: "reasoning.summary", summary: "Brief" }], content: "Final" };
+  for (const providerId of ["compatible.chat", "renamed", "other.messages"]) {
+    const { calls, parts, end, error } = await chat([
+      { id: "response", choices: [{ index: 0, delta: message }] },
+      chunk([call(0, "read", "{}", "A")]), chunk([call(0, "Page", "")], "tool_calls"), receipt,
+    ], false, providerId);
+    assert.ifError(error);
+    assert.deepEqual(calls.map(part => [part.toolName, part.input]), [["readPage", "{}"]], providerId);
+    assert.deepEqual(parts.flatMap(part => part.type === "reasoning-delta" || part.type === "text-delta" ? [part.delta] : []),
+      ["Brief", "Final"], providerId);
+    assert.equal(end?.finishReason.unified, "tool-calls");
+    const model = createOpenAICompatible({ name: "compatible", baseURL: "https://example.invalid/v1", apiKey: "offline",
+      fetch: async () => Response.json({ id: "response", choices: [{ index: 0, message, finish_reason: "stop" }] }),
+    }).chatModel("example");
+    const renamed = wrapLanguageModel({ model, providerId, middleware: { specificationVersion: "v3" } });
+    const result = await withChatFailures(renamed, { protocol: "chat-completions" }).doGenerate({ prompt: [] });
+    assert.deepEqual(result.content.map(part => [part.type, "text" in part && part.text]),
+      [["reasoning", "Brief"], ["text", "Final"]], providerId);
+  }
+});
+
+async function collect(protocol: ChatTransport["protocol"], model: LanguageModelV3, includeRawChunks = false) {
   const { stream } = await model.doStream({ prompt: [], tools, includeRawChunks: true });
-  const guard = toolStreamGuard(model.provider, includeRawChunks)!;
+  const guard = toolStreamGuard({ protocol }, includeRawChunks);
   const distinguish = distinguishToolCalls(new Set());
   let batch: LocalToolBatch = "none";
   const checked = guard.transform(stream, tools).pipeThrough(new TransformStream<Part, Part>({
     transform(part, controller) {
       batch = inspectToolBatch(batch, part);
       controller.enqueue(part.type === "finish"
-        ? { ...part, finishReason: responseFinish(model.provider, part.finishReason, batch) } : distinguish(part));
+        ? { ...part, finishReason: responseFinish(protocol, part.finishReason, batch) } : distinguish(part));
     },
   }));
   const reader = continueTruncated(checked, { prompt: [] }, async () => assert.fail("Unexpected continuation"), undefined, guard).getReader();
@@ -78,7 +104,7 @@ test("Responses preserves the SDK's expanded parallel calls when another item fi
     ] }) };
   const last = { type: "function_call", id: "fc_1", call_id: "last", name: "save", status: "completed", arguments: '{"n":3}' };
   const output = [wrapper, last];
-  const { parts, calls, end, error } = await collect(createOpenAI(transport([
+  const { parts, calls, end, error } = await collect("responses", createOpenAI(transport([
     { type: "response.created", response: { ...response, status: "in_progress", output: [], usage: null } },
     ...output.map((item, output_index) => ({ type: "response.output_item.added", output_index, item: { ...item, arguments: "", status: "in_progress" } })),
     ...[1, 0].flatMap(output_index => [
@@ -98,7 +124,7 @@ test("Responses preserves the SDK's expanded parallel calls when another item fi
 
 test("Messages accepts tools included in the opening message and subsequent ordered ID reuse", async () => {
   const tool = { type: "tool_use", id: "shared", name: "save", input: { n: 1 } };
-  const { calls, end, error } = await collect(createAnthropic(transport([
+  const { calls, end, error } = await collect("messages", createAnthropic(transport([
     { type: "message_start", message: { id: "msg_1", model: "claude", role: "assistant", content: [tool], usage: { input_tokens: 8, output_tokens: 1 } } },
     { type: "content_block_start", index: 1, content_block: { ...tool, input: {} } },
     { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"n":2}' } },
@@ -135,7 +161,7 @@ for (const protocol of ["Messages", "Responses"] as const) {
     { type: "response.function_call_arguments.delta", output_index: index, item_id: item(index).id, delta: item(index).arguments },
     { type: "response.output_item.done", output_index: index, item: item(index) },
   ];
-  const read = (events: Parameters<typeof transport>[0]) => collect(messages
+  const read = (events: Parameters<typeof transport>[0]) => collect(messages ? "messages" : "responses", messages
     ? createAnthropic(transport(events)).messages("claude") : createOpenAI(transport(events)).responses(response.model));
 
   test(protocol + " withholds all sibling calls if an entire output block is missing", async () => {
@@ -148,6 +174,33 @@ for (const protocol of ["Messages", "Responses"] as const) {
       const { calls, parts, error, end: finish, guard } = await read(events);
       assert.ifError(error);
       assert.ok(parts.some(part => part.type === "tool-input-start"));
+      assert.equal(guard.preventsRetry, true);
+      assert.deepEqual(calls, []);
+      assert.equal(finish?.finishReason.unified, "error");
+    }
+  });
+
+  test(protocol + " withholds a completed call beside inconsistent or unfinished visible output", async () => {
+    const message = { type: "message", id: "msg_0", role: "assistant", status: "completed",
+      content: [{ type: "output_text", text: "intro", annotations: [] }] };
+    const partial = messages ? [
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "intro" } },
+    ] : [
+      { type: "response.output_item.added", output_index: 0, item: { ...message, status: "in_progress", content: [] } },
+      { type: "response.output_text.delta", output_index: 0, content_index: 0, item_id: message.id, delta: "intro" },
+    ];
+    const conflicting = messages ? [
+      { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "other" } },
+      { type: "content_block_stop", index: 0 },
+    ] : [{ type: "response.output_item.done", output_index: 0, item: { ...message, id: "other" } }];
+    for (const events of [
+      [start, ...partial, ...action(1), ...end],
+      [start, ...partial, ...conflicting, ...action(1), ...end],
+      ...(!messages ? [[start, ...action(1), complete([{ type: "reasoning", id: "rs_0", status: "incomplete", summary: [] }, item(1)])]] : []),
+    ]) {
+      const { calls, error, end: finish, guard } = await read(events);
+      assert.ifError(error);
       assert.equal(guard.preventsRetry, true);
       assert.deepEqual(calls, []);
       assert.equal(finish?.finishReason.unified, "error");
@@ -204,6 +257,23 @@ test("Chat Completions keeps split names and interleaved arguments paired by ind
   }
 });
 
+test("Chat Completions accepts an unambiguous single call without an index or with a repeated full name", async () => {
+  const single = { id: "one", type: "function", function: { name: "save", arguments: '{"n":1}' } };
+  for (const frames of [
+    [chunk([single])],
+    [chunk([call(0, "save", '{"n":', "one")]), chunk([call(0, "save", "1}", "one")])],
+    [chunk([{ ...single, function: { name: "save", arguments: '{"n":' } }]), chunk([{ function: { arguments: "1}" } }])],
+  ]) {
+    const { calls, error, end } = await chat([...frames, chunk(undefined, "tool_calls"), receipt]);
+    assert.ifError(error);
+    assert.deepEqual(calls.map(part => [part.toolName, part.input]), [["save", '{"n":1}']]);
+    assert.equal(end?.finishReason.unified, "tool-calls");
+  }
+  const { calls, end } = await chat([chunk([single, { ...single, id: "two" }]), chunk(undefined, "tool_calls")]);
+  assert.deepEqual(calls, []);
+  assert.equal(end?.finishReason.unified, "error");
+});
+
 test("Chat Completions withholds even complete siblings on conflicts, late fragments, truncation or an orphan", async () => {
   const first = chunk([call(0, "save", "{}", "A"), call(1, "save", '{"a":', "B")]);
   const last = chunk([call(1, undefined, "1}")], "tool_calls");
@@ -228,7 +298,24 @@ test("Chat Completions withholds even complete siblings on conflicts, late fragm
   assert.equal(orphan.guard.preventsRetry, true);
 });
 
-test("protocol selection takes precedence over SDK names and preserves aliases and normalized inputs", () => {
+test("wire output ends retry eligibility before the SDK publishes a visible part", () => {
+  for (const [protocol, start, output] of [
+    ["chat-completions", { choices: [{ delta: { role: "assistant" } }] }, { choices: [{ delta: { content: "partial" } }] }],
+    ["responses", { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg", content: [] } },
+      { type: "response.content_part.added", item_id: "msg", output_index: 0, content_index: 0, part: { type: "refusal", refusal: "" } }],
+    ["messages", { type: "message_start", message: { id: "msg", content: [] } },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "partial" } }],
+  ] as const) {
+    const guard = toolStreamGuard({ protocol });
+    guard.accept({ type: "raw", rawValue: start });
+    assert.equal(guard.preventsRetry, false, protocol);
+    guard.accept({ type: "raw", rawValue: output });
+    assert.equal(guard.preventsRetry, true, protocol);
+    assert.equal(guard.invalid, false);
+  }
+});
+
+test("native transports require their own receipts and normalized streams can omit raw events", () => {
   const finish: Part = { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_use" },
     usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } } };
   const start = { type: "content_block_start", index: 2, content_block: { type: "tool_use", id: "A" } };
@@ -237,44 +324,44 @@ test("protocol selection takes precedence over SDK names and preserves aliases a
   const stop = { type: "message_delta", delta: { stop_reason: "tool_use" } };
   const text = { ...start, content_block: { type: "text", text: "" } };
   const done = { type: "message_stop" };
-  const accept = (guard: NonNullable<ReturnType<typeof toolStreamGuard>>, ...events: unknown[]) => {
+  const accept = (guard: ReturnType<typeof toolStreamGuard>, ...events: unknown[]) => {
     for (const rawValue of events) assert.equal(guard.accept({ type: "raw", rawValue }), null);
     const end = guard.accept(finish);
     assert.ok(end?.type === "finish");
     return end.finishReason.unified;
   };
-  assert.equal(accept(toolStreamGuard("openai.responses", false, "messages")!, start, arg, close, stop, done), "tool-calls");
-  assert.equal(accept(toolStreamGuard("anthropic.messages")!, start, arg, close, stop, done), "tool-calls");
-  assert.equal(accept(toolStreamGuard("normalized", false, "messages")!), "tool-calls");
-  assert.equal(accept(toolStreamGuard("anthropic.messages")!, start, arg, close, { ...stop, delta: { stop_reason: "end_turn" } }, done), "error");
+  assert.equal(accept(toolStreamGuard({ protocol: "messages" })), "error");
+  assert.equal(accept(toolStreamGuard({ protocol: "messages" }), start, arg, close, stop, done), "tool-calls");
+  assert.equal(accept(toolStreamGuard({ protocol: "messages", sdkFormat: "normalized" })), "tool-calls");
+  assert.equal(accept(toolStreamGuard({ protocol: "messages" }), start, arg, close, { ...stop, delta: { stop_reason: "end_turn" } }, done), "error");
   for (const events of [[arg, stop, done], [start, arg, stop, done], [start, arg, close, stop], [start, arg, close, done],
     [text, start, arg, close, stop, done], [start, arg, close, { ...text, index: 3 }, stop, done],
     [start, arg, close, { ...close, index: 3 }, stop, done],
     [start, arg, close, close, stop, done], [start, arg, close, stop, done, arg], [start, arg, close, stop, done, done]]) {
-    assert.equal(accept(toolStreamGuard("custom", false, "messages")!, ...events), "error");
+    assert.equal(accept(toolStreamGuard({ protocol: "messages" }), ...events), "error");
   }
   const item = { type: "function_call", id: "fc_a", name: "save", call_id: "A" };
   const added = { type: "response.output_item.added", output_index: 0, item };
   const delta = { type: "response.function_call_arguments.delta", output_index: 0, item_id: item.id, delta: "{}" };
   const closed = { type: "response.output_item.done", output_index: 0, item: { ...item, arguments: "{}", status: "completed" } };
   const completed = { type: "response.completed", response: { status: "completed" } };
-  assert.equal(accept(toolStreamGuard("custom", false, "responses")!, added, delta, closed, completed), "tool-calls");
-  assert.equal(accept(toolStreamGuard("openai.responses")!, added, { ...delta, delta: '{"n":1}' }, closed, completed), "error");
-  assert.equal(accept(toolStreamGuard("openai.responses")!, added, delta, closed, completed, completed), "error");
+  assert.equal(accept(toolStreamGuard({ protocol: "responses" }), added, delta, closed, completed), "tool-calls");
+  assert.equal(accept(toolStreamGuard({ protocol: "responses" }), added, { ...delta, delta: '{"n":1}' }, closed, completed), "error");
+  assert.equal(accept(toolStreamGuard({ protocol: "responses" }), added, delta, closed, completed, completed), "error");
   const message = { ...added, item: { id: "msg_1", type: "message" } };
-  assert.equal(accept(toolStreamGuard("openai.responses")!, message, added, delta, closed, completed), "error");
+  assert.equal(accept(toolStreamGuard({ protocol: "responses" }), message, added, delta, closed, completed), "error");
   for (const output of [[], [{ ...closed.item, call_id: "other" }], [{ ...closed.item, arguments: '{"n":1}' }]]) {
-    assert.equal(accept(toolStreamGuard("openai.responses")!, added, delta, closed,
+    assert.equal(accept(toolStreamGuard({ protocol: "responses" }), added, delta, closed,
       { ...completed, response: { status: "completed", output } }), "error");
   }
-  assert.equal(responseFinish("custom", { unified: "stop", raw: "end_turn" }, "complete", "messages").unified, "error");
-  assert.equal(responseFinish("custom", { unified: "tool-calls", raw: undefined }, "complete", "chat-completions").unified, "error");
+  assert.equal(responseFinish("messages", { unified: "stop", raw: "end_turn" }, "complete").unified, "error");
+  assert.equal(responseFinish("chat-completions", { unified: "tool-calls", raw: undefined }, "complete").unified, "error");
 });
 
 test("cancelling a guarded stream cancels the upstream reader", async () => {
   const reasons: unknown[] = [];
   const source = new ReadableStream<Part>({ cancel(reason) { reasons.push(reason); } });
-  const reader = toolStreamGuard("ria-gateway.chat")!.transform(source, tools).getReader();
+  const reader = toolStreamGuard({ protocol: "chat-completions" }).transform(source, tools).getReader();
   const reason = new DOMException("Stop", "AbortError");
   const pending = reader.read();
   await reader.cancel(reason);

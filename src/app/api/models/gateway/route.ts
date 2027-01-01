@@ -1,19 +1,18 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
 import { requireLocalWorkspace } from "@/lib/local/workspace";
-import { createApiErrorResponse } from "@/lib/server/api-error";
+import { ApiError, createApiErrorResponse } from "@/lib/server/api-error";
 import { readJsonBody } from "@/lib/server/request-body";
 import { enforceRateLimit } from "@/lib/server/rate-limit";
 import { protectDataOperation } from "@/lib/server/data-operations";
-import { gatewayCatalog, resolveGatewayDraft } from "@/lib/models/providers/gateway";
-import { checkGateway } from "@/lib/models/providers/gateway-checks";
-import { openAIChatCapabilities } from "@/lib/models/providers/openai";
-import { supportsOpenAIEmbedding, supportsOpenAIImage } from "@/lib/models/providers/openai-media";
+import { resolveGatewayDraft } from "@/lib/models/providers/gateway";
+import { checkGateway, currentProbeProvider, probeCatalog } from "@/lib/models/connection-probe";
+import { catalogAccess } from "@/lib/models/access";
 import { CatalogFetchError } from "@/lib/models/providers/types";
-import { describeProviderStatus, providerStatusOf, insufficientQuota } from "@/lib/models/provider-errors";
+import { describeProviderError, describeProviderStatus, providerStatusOf, insufficientQuota, providerAccessFailure } from "@/lib/models/provider-errors";
 import { setupServerProxy } from "@/lib/server/proxy";
 import { t } from "@/lib/locale";
-import { modelProviders, providerIds, supportsDirectProbe, type GatewayDraft } from "../../../../../electron/model-providers";
+import { modelProviders, normalizeProviderApiKey, providerIds, supportsDirectProbe, type GatewayDraft } from "../../../../../electron/model-providers";
 
 const request = z.strictObject({
   action: z.enum(["catalog", "test", "image", "edit", "embedding"]),
@@ -40,35 +39,29 @@ export const POST = protectDataOperation(async (req: NextRequest) => {
   if (official && (draft.id || draft.baseURL !== official.baseURL || draft.protocol !== official.protocol)) return invalid();
   const mode = action === "image" || action === "edit" ? "image" : action === "embedding" ? "embedding" : "chat";
   if (official && action !== "catalog" && !official.modes.some(value => value === mode)) return invalid();
-  const connection = resolveGatewayDraft(official ? { ...draft, apiKey: draft.apiKey || process.env[official.apiKeyEnv]?.trim() } : draft);
+  const key = official ? normalizeProviderApiKey(draft.apiKey) : undefined;
+  if (key === null) return invalid();
+  const connection = resolveGatewayDraft(official ? { ...draft, apiKey: key ?? process.env[official.apiKeyEnv]?.trim() } : draft);
   if (!connection) return invalid();
   const signal = AbortSignal.any([req.signal, AbortSignal.timeout(action === "catalog" ? 15000 : 120000)]);
+  const saved = action === "catalog" && currentProbeProvider(connection, providerId);
+  const recordRefusal = saved ? catalogAccess(saved) : undefined;
   try {
     setupServerProxy();
-    if (action === "catalog") {
-      const { models } = await gatewayCatalog(connection, signal);
-      const ids = models.map(model => model.modelId);
-      if (providerId === "openai") return reply({
-        models: ids.filter(openAIChatCapabilities), imageModels: ids.filter(supportsOpenAIImage),
-        embeddingModels: ids.filter(supportsOpenAIEmbedding),
-      });
-      return reply({ models: ids });
-    }
+    if (action === "catalog") return reply(await probeCatalog(connection, signal, providerId));
     const id = action === "test" ? connection.modelId : action === "embedding" ? connection.embeddingModelId : connection.imageModelId;
     if (!id) return invalid();
-    if (providerId === "openai") {
-      const supported = action === "test" ? openAIChatCapabilities(id)
-        : action === "embedding" ? supportsOpenAIEmbedding(id) : supportsOpenAIImage(id);
-      if (!supported) return reply({ error: t("settings.gateway.unsupportedModel") });
-    }
     return reply(await checkGateway(connection, id, action, signal, providerId));
   } catch (error) {
     // Upstream errors can include a request, credentials or a private URL.
     if (error instanceof CatalogFetchError) {
+      if (error.rejectedKey) await recordRefusal?.();
       if (error.reason === "unauthorized") return reply({ error: t("lib.models.catalogUnauthorized") });
       if (error.detail === "429") return reply({ error: describeProviderStatus(429, connection.name).message });
       return reply({ error: t("lib.models.catalogReadFailed") });
     }
+    if (error instanceof ApiError) return reply({ error: error.message });
+    if (providerAccessFailure(error)) return reply({ error: describeProviderError(error, connection.name).message });
     const status = insufficientQuota(error) ? 402 : providerStatusOf(error);
     return reply({ error: status ? describeProviderStatus(status, connection.name).message : t("settings.gateway.failed") });
   }

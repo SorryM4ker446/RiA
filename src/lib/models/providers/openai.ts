@@ -7,9 +7,12 @@ import { ApiError } from "@/lib/server/api-error";
 import { modelProviders } from "../../../../electron/model-providers";
 import { fetchPagedCatalog } from "./catalog-http";
 import { closestEffort } from "./reasoning-effort";
+import { checkEventStreamStart } from "./chat-failure";
 import { responsesError } from "./responses-failure";
-import { CatalogFetchError, type CatalogModel, type ModelProvider } from "./types";
-import type { ReasoningCapability } from "../preferences-schema";
+import { refusalFinish } from "../response-finish";
+import { hasRefusal } from "./responses-content";
+import { CatalogFetchError, type CatalogModel, type ModelProbe, type ModelProvider } from "./types";
+import type { LibraryMode, ReasoningCapability } from "../preferences-schema";
 
 const { apiKeyEnv, displayName, baseURL } = modelProviders.openai;
 export { baseURL as openAIBaseURL };
@@ -69,55 +72,70 @@ export const openaiProvider = {
   async fetchCatalog(mode, signal) {
     const key = apiKey();
     if (!key) throw new CatalogFetchError("unauthorized");
-    const url = new URL(`${baseURL}/models`);
-    const headers = { Authorization: "Bearer " + key };
-    return fetchPagedCatalog({
-      url, headers, signal, page, cursorParam: "after",
-      model(value): CatalogModel | null | undefined {
-        const row = listedModel.safeParse(value);
-        if (!row.success) return null;
-        const id = row.data.id;
-        if (mode !== "chat") {
-          const image = mode === "image";
-          if (!(image ? supportsOpenAIImage(id) : supportsOpenAIEmbedding(id))) return;
-          return {
-            providerId: "openai", modelId: id, name: id, description: "", modes: [mode], outputs: [mode],
-            supportsTools: false, supportsImageInput: image, endpointImageInput: image || null,
-            ...(image && { imageConstraints: { maxReferences: 4, outputSupported: true } }),
-            contextLength: null, providerSearch: false, pricing: {},
-          };
-        }
-        const supported = openAIChatCapabilities(id);
-        if (!supported) return;
-        return {
-          providerId: "openai", modelId: id, name: id, description: "", modes: ["chat"], outputs: ["text"],
-          supportsTools: true, supportsImageInput: true, providerSupportsImageInput: true, supportsWebSearch: supportsOpenAIWebSearch(id),
-          endpointImageInput: null, providerSearch: false, pricing: {}, ...supported,
-        };
-      },
-    });
+    return fetchOpenAICatalog(key, signal, mode);
   },
+  createProbe: openAIModels,
   probeImageInput: async id => supportsOpenAIImage(id),
-  createImageModel: id => openAIImage(destination(id, supportsOpenAIImage), id),
-  createEmbeddingModel: id => openAIEmbedding(destination(id, supportsOpenAIEmbedding), id),
-  createChatModel(id) {
-    const key = apiKey();
-    if (!key) throw new ApiError({ code: "CONFIGURATION_ERROR", message: tf("lib.chat.providerKeyMissing", { provider: displayName }), details: { fix: "apiKeys" } });
-    return createResponsesModel(id, key, baseURL);
-  },
+  createImageModel: id => openAIModels(requiredKey()).createImageModel(id),
+  createEmbeddingModel: id => openAIModels(requiredKey()).createEmbeddingModel(id),
+  createChatModel: id => openAIModels(requiredKey()).createChatModel(id),
 } satisfies ModelProvider;
 
-function destination(id: string, supported: (id: string) => boolean) {
+function requiredKey() {
   const key = apiKey();
   if (!key) throw new ApiError({ code: "CONFIGURATION_ERROR", message: tf("lib.chat.providerKeyMissing", { provider: displayName }), details: { fix: "apiKeys" } });
-  if (!supported(id)) throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.models.notInCatalog") });
-  return { apiKey: key, baseURL };
+  return key;
+}
+
+function modelFor(id: string): CatalogModel | undefined {
+  const supported = openAIChatCapabilities(id);
+  const base = { providerId: "openai" as const, modelId: id, name: id, description: "", providerSearch: false, pricing: {} };
+  if (supported) return {
+    ...base, modes: ["chat"], outputs: ["text"], supportsTools: true, supportsImageInput: true,
+    providerSupportsImageInput: true, supportsWebSearch: supportsOpenAIWebSearch(id), endpointImageInput: null, ...supported,
+  };
+  const image = supportsOpenAIImage(id);
+  if (!image && !supportsOpenAIEmbedding(id)) return;
+  const product = image ? "image" : "embedding";
+  return {
+    ...base, modes: [product], outputs: [product],
+    supportsTools: false, supportsImageInput: image, endpointImageInput: image || null,
+    ...(image && { imageConstraints: { maxReferences: 4, outputSupported: true } }), contextLength: null,
+  };
+}
+
+// Setup and saved accounts share pagination, row validation and product rules.
+function fetchOpenAICatalog(key: string, signal: AbortSignal, mode?: LibraryMode) {
+  return fetchPagedCatalog({
+    url: new URL(baseURL + "/models"), apiKey: key, protocol: modelProviders.openai.protocol, signal, page,
+    model(value) {
+      const row = listedModel.safeParse(value);
+      if (!row.success) return null;
+      const model = modelFor(row.data.id);
+      return !mode || model?.modes.includes(mode) ? model : undefined;
+    },
+  });
+}
+
+function openAIModels(key: string) {
+  const supportsModel = (id: string, mode: LibraryMode) => modelFor(id)?.modes.includes(mode) === true;
+  function destination(id: string, mode: LibraryMode) {
+    if (!supportsModel(id, mode)) throw new ApiError({ code: "VALIDATION_ERROR", message: t("lib.models.notInCatalog") });
+    return { apiKey: key, baseURL };
+  }
+  return {
+    fetchCatalog: signal => fetchOpenAICatalog(key, signal),
+    supportsModel,
+    createChatModel: id => createResponsesModel(id, key, baseURL),
+    createImageModel: id => openAIImage(destination(id, "image"), id),
+    createEmbeddingModel: id => openAIEmbedding(destination(id, "embedding"), id),
+  } satisfies ModelProbe;
 }
 
 export function createResponsesModel(id: string, key: string, baseURL: string) {
   const model = createOpenAI({
     apiKey: key, baseURL,
-    fetch: (input, init) => fetch(input, { ...init, redirect: "error", cache: "no-store" }),
+    fetch: async (input, init) => checkEventStreamStart(await fetch(input, { ...init, redirect: "error", cache: "no-store" }), "responses"),
   }).responses(id);
   return wrapLanguageModel({ model, middleware: {
     specificationVersion: "v3",
@@ -136,15 +154,24 @@ export function createResponsesModel(id: string, key: string, baseURL: string) {
       let result;
       try { result = await doGenerate(); }
       catch (error) { throw await responsesError(error); }
-      type Item = { type: string; status?: string; id?: string; call_id?: string };
+      type Item = { type: string; status?: string; id?: string; call_id?: string; content?: { type: string }[] };
       const body = result.response?.body as { status?: string; incomplete_details?: unknown; output?: Item[] } | undefined;
-      // A failed response without an error object can look like a normal stop.
-      if (body?.status === "failed") return { ...result, finishReason: { unified: "error", raw: "failed" } };
+      // The SDK derives stop from the absence of incomplete_details, even
+      // when the response or one of its messages is still in progress.
+      const partial = result.finishReason.unified === "length" || result.finishReason.unified === "content-filter";
+      const unfinished = (status?: string) => status != null && status !== "completed" && !(status === "incomplete" && partial);
+      if (unfinished(body?.status) || (!partial && body?.incomplete_details != null)
+        || body?.output?.some(item => (item.type === "message" || item.type === "reasoning") && unfinished(item.status))) {
+        return { ...result, finishReason: { unified: "error", raw: body?.status === "failed" ? "failed" : "incomplete-response" } };
+      }
+      if (hasRefusal(body?.output)) {
+        return { ...result, finishReason: refusalFinish(result.finishReason) };
+      }
       if (result.finishReason.unified !== "tool-calls") return result;
       // The SDK can expand one wire item into several calls. Validate the
       // original item IDs before assigning local IDs to the normalized calls.
       const ids = new Set<string>();
-      if (body?.status !== "completed" || body.incomplete_details != null || !body.output || body.output.some(item => {
+      if (body?.status !== "completed" || !body.output || body.output.some(item => {
         if (item.type !== "function_call") return false;
         if (item.status !== "completed" || !item.id?.trim() || ids.has(item.id) || !item.call_id?.trim()) return true;
         ids.add(item.id);

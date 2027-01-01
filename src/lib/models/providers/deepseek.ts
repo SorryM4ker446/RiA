@@ -21,7 +21,7 @@ const deepSeekModelId = z.string().min(1).max(200).regex(/^[a-zA-Z0-9][\w.-]{0,1
 const listedModel = z.object({
   id: z.string().min(1).max(200),
   owned_by: z.string().nullish(),
-  name: z.string().nullish(),
+  name: z.string().trim().max(240).nullish().catch(undefined),
   context_window: z.number().int().positive().nullish(),
   max_output_tokens: z.number().int().positive().nullish(),
   input_modalities: z.array(z.string()).nullish(),
@@ -136,13 +136,14 @@ async function fetchDeepSeekCatalog(_mode: LibraryMode, signal: AbortSignal) {
   return { models: models.filter(model => !generators.has(model.modelId)), invalidRows, generators: [...generators.values()] };
 }
 
-export const deepseekProvider: ModelProvider & { id: "deepseek" } = {
+export const deepseekProvider = {
   id: "deepseek",
   displayName: modelProviders.deepseek.displayName,
   isTrustedModelId: (value) => deepSeekModelId.safeParse(value).success,
   // Only chat. Declaring it is what makes the image and embedding
   // selectors stay empty instead of offering something that cannot be called.
   protocol: modelProviders.deepseek.protocol,
+  sdkFormat: "normalized",
   offeredModes: modelProviders.deepseek.modes,
   isConfigured: () => Boolean(deepSeekKey()),
   // The workspace preference is expressed in this provider's own vocabulary:
@@ -156,4 +157,4 @@ export const deepseekProvider: ModelProvider & { id: "deepseek" } = {
   createChatModel(modelId: string): LanguageModelV3 {
     return createDeepSeekChatModel({ modelId, getApiKey: deepSeekKey, baseURL: deepSeekBaseURL(), defaultThinking: defaultThinking() });
   },
-};
+} satisfies ModelProvider;

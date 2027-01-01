@@ -12,6 +12,12 @@ export function completedGeneration(reason: unknown): boolean {
   return reason === "stop" || reason === "tool-calls";
 }
 
+/** A structured refusal ends the response, even when the provider also
+ * sends an action or a length stop. Keep protocol errors intact. */
+export function refusalFinish(finish: LanguageModelV3FinishReason): LanguageModelV3FinishReason {
+  return completedGeneration(finish.unified) || finish.unified === "length" ? { ...finish, unified: "content-filter" } : finish;
+}
+
 /** Compatible endpoints can add a USD cost that the SDK's typed usage drops. */
 export function reportedCost(body: unknown) {
   const cost = (body as { usage?: { cost?: unknown } } | null)?.usage?.cost;
@@ -21,19 +27,16 @@ export function reportedCost(body: unknown) {
 export function withReportedCost<T extends { usage: LanguageModelV3Usage; response?: { body?: unknown } }>(
   result: T, cost = reportedCost(result.response?.body),
 ): T {
-  if (cost === undefined) return result;
+  if (cost === undefined) {
+    const raw = result.usage.raw;
+    if (raw?.cost === undefined || reportedCost({ usage: raw }) !== undefined) return result;
+    const { cost: _invalid, ...rest } = raw;
+    return { ...result, usage: { ...result.usage, raw: rest } };
+  }
   return { ...result, usage: { ...result.usage, raw: { ...result.usage.raw, cost } } };
 }
 
-/** Older callers identify an adapter by the SDK model's provider string. */
-export function sdkProtocol(provider: string): GatewayProtocol | undefined {
-  if (provider.endsWith(".responses")) return "responses";
-  if (provider.endsWith(".messages")) return "messages";
-  if (provider === "openrouter" || provider === "deepseek" || provider.endsWith(".chat")) return "chat-completions";
-}
-
-export function responseFinish(provider: string, finish: LanguageModelV3FinishReason, batch: LocalToolBatch,
-  protocol: GatewayProtocol | undefined = sdkProtocol(provider)): LanguageModelV3FinishReason {
+export function responseFinish(protocol: GatewayProtocol, finish: LanguageModelV3FinishReason, batch: LocalToolBatch): LanguageModelV3FinishReason {
   if (batch === "incomplete" && completedGeneration(finish.unified)) return { unified: "error", raw: "incomplete-tool-input" };
   if (protocol === "messages" && batch === "complete" && completedGeneration(finish.unified) && finish.raw !== "tool_use") {
     return { unified: "error", raw: "unexpected-tool-stop" };

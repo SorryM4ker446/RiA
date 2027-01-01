@@ -1,28 +1,30 @@
-import { notifyObserver } from "@/lib/agent/observer";
+import { notifyObserver } from "@/lib/observer";
 import { randomUUID } from "node:crypto";
 import { wrapLanguageModel, wrapEmbeddingModel, type LanguageModel, type EmbeddingModel } from "ai";
 import { t } from "@/lib/locale";
 import { dataRequestContext } from "@/lib/server/data-operations";
 import { ApiError } from "@/lib/server/api-error";
-import { acquireModelLease, getModelPreferences, modelInLibrary, withModelLease } from "@/lib/models/preferences";
-import { EmbeddingResponseError, getModelProvider, type ReasoningPreference } from "@/lib/models/providers";
+import { acquireModelLease, beforeLibrarySubmission, getModelPreferences, modelForCall, modelInLibrary, withModelLease } from "@/lib/models/preferences";
+import { EmbeddingResponseError, getModelProvider, type ReasoningPreference, type ToolHistory } from "@/lib/models/providers";
 import { canFallback, recordModelAttempt } from "@/lib/models/usage";
-import { isBackgroundCall, modelCallSource } from "./call-context";
+import { isBackgroundCall, modelCallObserver, modelCallSource } from "./call-context";
 import { beginModelAttempt } from "./call-controls";
-import { currentTurn } from "@/lib/agent/turn-context";
+import { assertCurrentCredential } from "./access";
+import { credentialRevision } from "./catalog-snapshot";
+import { replayTag } from "./replay-credentials";
 import { type ModelPreferences, type ModelRef } from "@/lib/models/preferences-schema";
-import { acceptsToolImages, modelRefKey, type ModelLibraryItem } from "@/lib/models/preferences-schema";
+import { acceptsToolImages, libraryModel, modelRefKey, type ModelLibraryItem } from "@/lib/models/preferences-schema";
 import { assertContextFits, contextBudget, estimateContextTokens, MIN_CALIBRATION, requestOutputCap, type ContextBudget } from "./context-budget";
 import { contextCalibration } from "./context-calibration";
+import { failureAfterOutput } from "./context-overflow";
 import { MODEL_RETRIES, QUICK_RETRIES, retryDelay, waitForRetry } from "./model-retry";
 import { continueTruncated } from "./continuation";
-import { completedGeneration, generationFailure, responseFinish, sdkProtocol, withReportedCost } from "./response-finish";
-import { distinguishToolCalls, inspectToolBatch, reserveToolIds, type LocalToolBatch } from "./response-tools";
+import { completedGeneration, generationFailure, responseFinish } from "./response-finish";
+import { checkedGeneration, distinguishToolCalls, inspectToolBatch, reserveToolIds, type LocalToolBatch } from "./response-tools";
 import { toolStreamGuard } from "./providers/tool-stream";
-import { ResponsesFailure } from "./providers/responses-failure";
+import { ChatResponseFailure } from "./providers/chat-failure";
 import { needsCacheBreakpoints, withCacheBreakpoints } from "./prompt-cache";
-import { projectReasoning, reasoningOrigin, tagGeneratedReasoning, tagReasoningPart } from "./reasoning-replay";
-import { anthropicToolHistory } from "./providers/anthropic-replay";
+import { projectReasoning, reasoningOrigin, streamedReasoning, tagGeneratedReasoning } from "./reasoning-replay";
 import { projectTerminalInputs, sanitizeTerminalToolCall } from "@/lib/terminal/model-input";
 
 type Model = Extract<LanguageModel, { specificationVersion: "v3" }>;
@@ -80,15 +82,19 @@ function checkInput(model: ModelLibraryItem, params: StreamParams) {
  * is tried first again once the window ends. A success clears it early.
  */
 export const DEGRADED_FOR_MS = 5 * 60_000;
-type Degradation = { fallback: string; until: number };
+type Degradation = { fallback: string; until: number; revision: string | null; fallbackRevision: string | null };
 // Shared by every request in the service; kept on globalThis so a module reload
 // in development does not forget an outage.
 const degradationStore = globalThis as typeof globalThis & { __riaChatDegradations?: Map<string, Degradation> };
 const degradations = degradationStore.__riaChatDegradations ??= new Map<string, Degradation>();
 function degradedTo(primary: ModelRef, fallback: ModelRef) {
   const key = modelRefKey(primary), entry = degradations.get(key);
-  if (entry && entry.until <= Date.now()) degradations.delete(key);
-  return Boolean(entry && entry.until > Date.now() && entry.fallback === modelRefKey(fallback));
+  if (!entry) return false;
+  if (entry.until <= Date.now() || entry.revision !== credentialRevision(primary.providerId)) {
+    degradations.delete(key);
+    return false;
+  }
+  return entry.fallback === modelRefKey(fallback) && entry.fallbackRevision === credentialRevision(fallback.providerId);
 }
 /** Forgets every degradation. */
 export function clearChatDegradations() { degradations.clear(); }
@@ -96,13 +102,23 @@ export function clearChatDegradations() { degradations.clear(); }
 /** Membership, persistent admission and accounting surround each provider attempt. */
 export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (ref: ModelRef) => Model, options: ObserveOptions = {}) {
   const modelRef = ref;
+  const credential = credentialRevision(ref.providerId);
+  const credentials = new Map([[ref.providerId, credential]]);
+  // Use the credential captured for the attempt, even if a different key
+  // becomes active while the response is in flight. Each item gets its own
+  // tag so no stable account identifier enters message history.
+  const originFor = (selected: ModelRef, modelId: string, id = randomUUID()) =>
+    reasoningOrigin(selected, modelId, id, replayTag(credentials.get(selected.providerId), id));
   // A wrapper serves one request. `current` is the model the caller has planned
   // it for: the selected one, until the fallback takes over and keeps the rest
   // of the request, or the selected one again if the fallback fails first.
   let current: ModelRef = modelRef;
+  // Planning a switch is reversible until a response is handed to the caller.
+  // A later tool result may only return to that fallback, after fresh admission.
+  let answeringFallback: ModelRef | undefined;
   // The SDK uses one ID namespace for all tool parts in an assistant message.
   const usedToolIds = new Set(options.reservedToolCallIds);
-  const toolHistory = anthropicToolHistory();
+  let toolHistory: ToolHistory | undefined;
   const callSource = modelCallSource();
   const background = isBackgroundCall(callSource, options.scheduled);
   // An unattended call under a money ceiling spends its allowance on every
@@ -115,8 +131,8 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
   };
   /** The wait before trying again, said on the turn's stream so the page can show it. */
   const announceRetry = (attempt: number, delay: number) => {
-    const turn = currentTurn();
-    if (turn) void notifyObserver("model.retry.notify_failed", () => turn.notify({ state: "retrying", attempt, seconds: Math.max(1, Math.round(delay / 1000)) }));
+    const observer = modelCallObserver();
+    if (observer) void notifyObserver("model.retry.notify_failed", () => observer.retry(attempt, delay));
   };
   // A background call under a monetary ceiling is priced from its output cap, so
   // one with no known limit, which otherwise sends none, is bounded by the
@@ -131,7 +147,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
    */
   const plannedCap = async (target: ModelRef, params: { prompt: unknown; tools?: unknown; maxOutputTokens?: number }) => {
     const settings = await getModelPreferences();
-    const capacity = contextBudget(await modelInLibrary("chat", target), settings.contextLimits[modelRefKey(target)]);
+    const capacity = contextBudget(modelForCall(settings, "chat", target), settings.contextLimits[modelRefKey(target)]);
     const input = { prompt: params.prompt, tools: params.tools };
     assertContextFits(capacity, input, MIN_CALIBRATION);
     const estimated = estimateContextTokens(input, await contextCalibration(target));
@@ -145,27 +161,37 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
    * is degraded, the fallback is tried first.
    */
   const candidatesFor = async (params: { prompt: Prompt; tools?: readonly unknown[] }): Promise<ModelRef[]> => {
+    if (answeringFallback) return [answeringFallback];
     if (options.singleAttempt) return [modelRef];
-    const configured = (await getModelPreferences()).chat.fallback;
+    const settings = await getModelPreferences();
+    if (!modelForCall(settings, "chat", modelRef)) return [modelRef];
+    const configured = settings.chat.fallback;
     const fallbackModel = configured && getModelProvider(configured.providerId).isConfigured()
-      ? await modelInLibrary("chat", configured) : null;
+      ? libraryModel(settings, "chat", configured) : null;
     const fallback = configured && fallbackModel && !sameRef(configured, modelRef)
       && (!params.tools?.length || fallbackModel.supportsTools) && !unsupportedImages(params.prompt, fallbackModel) ? configured : null;
     if (!fallback) return [modelRef];
-    if (sameRef(current, fallback)) return [fallback];
+    if (!credentials.has(fallback.providerId)) credentials.set(fallback.providerId, credentialRevision(fallback.providerId));
     return degradedTo(modelRef, fallback) ? [fallback, modelRef] : [modelRef, fallback];
   };
   /** The call as the model now answering should receive it, re-planned by the caller when that model changes. */
   const switchTo = async <T extends { prompt: Prompt }>(selected: ModelRef, params: T): Promise<T> => {
+    assertCurrentCredential(modelRef.providerId, credential);
+    assertCurrentCredential(selected.providerId, credentials.get(selected.providerId) ?? null);
     current = selected;
+    toolHistory = undefined;
     const prompt = await options.onSwitch?.(selected);
     return prompt ? { ...params, prompt } : params;
   };
   /** The selected model failing over to the fallback degrades it; the selected model answering ends that. */
   const noteFallingBack = (selected: ModelRef, next: ModelRef) => {
-    if (sameRef(selected, modelRef)) degradations.set(modelRefKey(modelRef), { fallback: modelRefKey(next), until: Date.now() + DEGRADED_FOR_MS });
+    if (sameRef(selected, modelRef)) degradations.set(modelRefKey(modelRef), { fallback: modelRefKey(next),
+      until: Date.now() + DEGRADED_FOR_MS, revision: credential, fallbackRevision: credentials.get(next.providerId) ?? null });
   };
-  const noteAnswered = (selected: ModelRef) => { if (sameRef(selected, modelRef)) degradations.delete(modelRefKey(modelRef)); };
+  const noteAnswered = (selected: ModelRef) => {
+    if (sameRef(selected, modelRef)) degradations.delete(modelRefKey(modelRef));
+    else answeringFallback = selected;
+  };
   const withReasoning = async <T extends { providerOptions?: Record<string, Record<string, unknown>> }>(selected: ModelRef, params: T): Promise<T> => {
     if (!options.reasoning) return params;
     const own = getModelProvider(selected.providerId).reasoningOptions?.(options.reasoning, await modelInLibrary("chat", selected));
@@ -175,15 +201,20 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
   // Generation and streaming use the same prompt projection, admission
   // estimate and retry policy. Only a provider failure can change models.
   const prepareRequest = async (selected: ModelRef, params: StreamParams, cachePrefix: boolean) => {
-    const base = await withReasoning(selected, { ...params, prompt: projectTerminalInputs(projectReasoning(params.prompt, selected, true)) });
-    const history = toolHistory(selected, base);
+    const prompt = projectReasoning(params.prompt, selected, true, id => replayTag(credentials.get(selected.providerId), id));
+    const base = await withReasoning(selected, { ...params, prompt: projectTerminalInputs(prompt) });
+    toolHistory ??= getModelProvider(selected.providerId).createToolHistory?.();
+    const history = toolHistory?.(selected, base);
     const projected = history ? { ...base, prompt: history.prompt } : base;
     return { history, selectedParams: { ...projected, maxOutputTokens: await plannedCap(selected, projected),
       ...(cachePrefix && needsCacheBreakpoints(selected) ? { prompt: withCacheBreakpoints(projected.prompt) } : {}) } };
   };
-  const admit = (ref: ModelRef, params: StreamParams, fallback: boolean) =>
+  // Once text has been delivered, a continuation belongs to that provider.
+  // A change to the fallback preference affects future handoffs only.
+  const admit = (ref: ModelRef, params: StreamParams, fallback: boolean, continuing = false) =>
     beginModelAttempt({ mode: "chat", ref, source: callSource, background, prompt: params.prompt, tools: params.tools,
-      maxOutputTokens: params.maxOutputTokens, fallback, signal: params.abortSignal });
+      maxOutputTokens: params.maxOutputTokens, fallback, signal: params.abortSignal, credential: credentials.get(ref.providerId) ?? null,
+      fallbackFrom: fallback && !continuing ? { ref: modelRef, revision: credential } : undefined });
   function attempts(candidates: ModelRef[], signal?: AbortSignal) {
     let index = 0, retries = 0;
     return {
@@ -201,6 +232,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
       },
       async recover(error: unknown) {
         if (signal?.aborted) throw error;
+        if (error instanceof ChatResponseFailure && error.outputStarted) throw failureAfterOutput(error);
         const next = candidates[index + 1];
         const delay = await retriable() ? retryDelay(error, retries, signal, next ? QUICK_RETRIES : MODEL_RETRIES) : null;
         if (delay !== null) {
@@ -210,6 +242,8 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
           return;
         }
         if (!next || !canFallback(error, signal)) throw error;
+        assertCurrentCredential(candidates[index].providerId, credentials.get(candidates[index].providerId) ?? null, signal);
+        assertCurrentCredential(next.providerId, credentials.get(next.providerId) ?? null, signal);
         noteFallingBack(candidates[index], next);
         index++;
         retries = 0;
@@ -223,9 +257,8 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
       const candidates = await candidatesFor(params);
       const context = dataRequestContext();
       let base = params;
-      // A generated result is delivered whole, so any failure precedes output:
-      // a transient one is retried as its own admitted, recorded attempt, and
-      // one the fallback may answer moves on to it.
+      // Even a non-streaming error can include evidence of generation.
+      // The attempt policy checks it before permitting another submission.
       const plan = attempts(candidates, params.abortSignal);
       for (;;) {
         const selected = plan.selected, started = Date.now();
@@ -240,28 +273,28 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
             admission = await admit(selected, selectedParams, isFallback);
             const provider = isFallback ? alternate(selected) : model;
             await options.beforeSubmit?.();
+            await beforeLibrarySubmission(admission.access, params.abortSignal, model => checkInput(model, selectedParams));
             params.abortSignal?.throwIfAborted();
             awaitingProvider = true;
-            const result = withReportedCost(await provider.doGenerate(selectedParams));
+            const result = await provider.doGenerate(selectedParams);
             awaitingProvider = false;
-            const batch = result.content.reduce<LocalToolBatch>(inspectToolBatch, "none");
-            return { ...result, finishReason: responseFinish(provider.provider, result.finishReason, batch, getModelProvider(selected.providerId).protocol) };
+            return checkedGeneration(getModelProvider(selected.providerId).protocol, result);
           });
           const failure = generationFailure(result.finishReason);
           if (!failure) history?.generated(result);
           const receipt = admission;
           admission = undefined;
-          if (receipt) await recordModelAttempt({ attemptId: receipt.id, requestId: context?.requestId, mode: "chat", modelId: selected.modelId, modelProvider: selected.providerId, started, usage: result.usage, metadata: result.providerMetadata, error: failure, fallback: isFallback, rate: receipt.rate });
+          if (receipt) await recordModelAttempt({ attemptId: receipt.id, access: receipt.access, requestId: context?.requestId, mode: "chat", modelId: selected.modelId, modelProvider: selected.providerId, started, usage: result.usage, metadata: result.providerMetadata, error: failure, fallback: isFallback, rate: receipt.rate });
           if (!failure) noteAnswered(selected);
           reserveToolIds(selectedParams.prompt, usedToolIds);
           const distinguish = distinguishToolCalls(usedToolIds);
-          const origin = result.response?.modelId ? reasoningOrigin(selected, result.response.modelId, randomUUID()) : undefined;
-          const content = tagGeneratedReasoning(result, origin).filter(part =>
+          const origin = result.response?.modelId ? originFor(selected, result.response.modelId) : undefined;
+          const content = tagGeneratedReasoning(result, origin, getModelProvider(selected.providerId).protocol).filter(part =>
             part.type !== "tool-call" || part.providerExecuted || completedGeneration(result.finishReason.unified));
           return { ...result, content: content.map(part => distinguish(part.type === "tool-call" ? sanitizeTerminalToolCall(part) : part)) };
         } catch (error) {
-          if (admission) await recordModelAttempt({ attemptId: admission.id, requestId: context?.requestId, mode: "chat", modelId: selected.modelId, modelProvider: selected.providerId, started, error, fallback: isFallback,
-            usage: awaitingProvider && error instanceof ResponsesFailure ? error.measurement.usage : undefined });
+          if (admission) await recordModelAttempt({ attemptId: admission.id, access: admission.access, requestId: context?.requestId, mode: "chat", modelId: selected.modelId, modelProvider: selected.providerId, started, error, fallback: isFallback,
+            usage: awaitingProvider && error instanceof ChatResponseFailure ? error.measurement.usage : undefined });
           if (!admission && !awaitingProvider && plan.skipUndersizedFallback(error)) continue;
           if (!awaitingProvider) throw error;
           await plan.recover(error);
@@ -269,8 +302,8 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
       }
     },
     wrapStream: async function stream({ params, continuing }: { params: StreamParams; continuing?: ModelRef }): Promise<StreamResult> {
-      const target = continuing ?? modelRef;
-      const libraryModel = await modelInLibrary("chat", target);
+      const target = continuing ?? answeringFallback ?? modelRef;
+      const libraryModel = modelForCall(await getModelPreferences(), "chat", target);
       if (!libraryModel) throw new ApiError({ code: "CONFIGURATION_ERROR", message: `${t("lib.models.modelWord")} ${target.modelId} ${t("lib.models.removedSuffix")}` });
       if (params.tools?.length && !libraryModel.supportsTools) throw new ApiError({ code: "VALIDATION_ERROR", message: `${t("lib.models.chatPrefix")} ${target.modelId} ${t("lib.models.chatNoTools")}` });
       // A continuation appends to text already delivered. Rebuilding the step
@@ -287,7 +320,7 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
         const selected = plan.selected, started = Date.now();
         const isFallback = !sameRef(selected, modelRef);
         let reader: ReadableStreamDefaultReader<Part> | undefined;
-        let guard: ReturnType<typeof toolStreamGuard>;
+        let guard: ReturnType<typeof toolStreamGuard> | undefined;
         let finished: Extract<Part, { type: "finish" }> | undefined;
         let streamError: unknown;
         let providerError = false;
@@ -302,21 +335,27 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
         const record = async (error?: unknown) => {
           try {
             if (!admission) return;
-            const receipt = awaitingProvider && !reader && error instanceof ResponsesFailure ? error.measurement : guard?.failedResponse ?? finished;
-            await recordModelAttempt({ attemptId: admission.id, requestId: context?.requestId, mode: "chat", modelId: selected.modelId, modelProvider: selected.providerId, started, usage: receipt?.usage, metadata: finished?.providerMetadata, error, fallback: isFallback, rate: admission.rate });
+            const receipt = awaitingProvider && !reader && error instanceof ChatResponseFailure ? error.measurement : guard?.failedResponse ?? finished;
+            // A disconnect can follow a verified usage frame but precede
+            // the SDK's finish. Only the guard knows which receipt matched.
+            const usage = receipt?.usage ?? guard?.receivedUsage;
+            await recordModelAttempt({ attemptId: admission.id, access: admission.access, requestId: context?.requestId, mode: "chat", modelId: selected.modelId, modelProvider: selected.providerId, started, usage, metadata: receipt?.providerMetadata, error, fallback: isFallback, rate: admission.rate });
           } finally { await releaseLease?.(); }
         };
         // EOF, failure and cancellation can overlap while usage is being saved.
         // The first outcome owns the reader and lease until settlement completes.
         const settle = (outcome: "ended" | "failed" | "cancelled", reason?: unknown) => {
           if (settlement) return settlement;
+          // A consumer can stop reading as soon as we publish the provider's
+          // error. Its cleanup cannot turn that refusal into a cancellation.
+          if (streamError !== undefined) { outcome = "failed"; reason = streamError; }
           signal?.removeEventListener("abort", stop);
           // Publish the shared promise before calling a provider that may re-enter cancellation.
           return settlement = Promise.resolve().then(async () => {
             // Some providers queue a billing receipt directly behind the
             // error. Cancel before yielding so this read can only consume
             // available data. Never forward a tail event to the SDK.
-            const tail = providerError && !finished && outcome !== "ended" ? (guard ? guard.readReceipt() : reader?.read().catch(() => undefined)) : undefined;
+            const tail = providerError && !finished && outcome !== "ended" ? guard?.readReceipt() : undefined;
             try {
               if (outcome !== "ended") await reader?.cancel(reason);
             } catch (error) {
@@ -349,15 +388,17 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
           releaseLease = lease.release;
           checkInput(lease.model, base);
           const { selectedParams, history } = await prepareRequest(selected, base, true);
-          admission = await admit(selected, selectedParams, isFallback);
+          admission = await admit(selected, selectedParams, isFallback, !!continuing);
           const provider = isFallback ? alternate(selected) : model;
-          const protocol = getModelProvider(selected.providerId).protocol;
-          guard = toolStreamGuard(provider.provider, selectedParams.includeRawChunks || !sdkProtocol(provider.provider), protocol);
+          const adapter = getModelProvider(selected.providerId);
+          const { protocol } = adapter;
+          guard = toolStreamGuard(adapter, selectedParams.includeRawChunks);
           await options.beforeSubmit?.();
+          await beforeLibrarySubmission(admission.access, params.abortSignal, model => checkInput(model, selectedParams));
           params.abortSignal?.throwIfAborted();
           awaitingProvider = true;
-          const result = await provider.doStream(guard ? { ...selectedParams, includeRawChunks: true } : selectedParams);
-          const source = (guard?.transform(result.stream, selectedParams.tools, history?.raw) ?? result.stream).getReader();
+          const result = await provider.doStream({ ...selectedParams, includeRawChunks: true });
+          const source = guard.transform(result.stream, selectedParams.tools, history?.raw).getReader();
           reader = source;
           const read = async (): Promise<ReadableStreamReadResult<Part>> => {
             const item = await source.read();
@@ -387,33 +428,22 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
           const responseId = randomUUID();
           // Some adapters publish the response ID and model as separate events.
           const metadataOrigin = (part: Part) => part.type === "response-metadata" && part.modelId
-            ? reasoningOrigin(selected, part.modelId, responseId) : undefined;
+            ? originFor(selected, part.modelId, responseId) : undefined;
           let origin = buffered.map(metadataOrigin).find(value => value !== undefined);
-          let capturedDetails: string | undefined;
+          const emitReasoning = streamedReasoning(protocol);
           const distinguish = distinguishToolCalls(usedToolIds);
           let batch: LocalToolBatch = "none";
           const emit = (controller: ReadableStreamDefaultController<Part>, part: Part) => {
             history?.observe(part);
             batch = inspectToolBatch(batch, part);
             if (part.type === "finish") {
-              finished = { ...part, finishReason: responseFinish(provider.provider, part.finishReason, batch, protocol) };
+              finished = { ...part, finishReason: responseFinish(protocol, part.finishReason, batch) };
               part = finished;
               streamError ??= generationFailure(finished.finishReason);
             }
             origin ??= metadataOrigin(part);
-            const details = "providerMetadata" in part ? part.providerMetadata?.openrouter?.reasoning_details : undefined;
-            if (origin?.providerId === "openrouter" && Array.isArray(details) && details.length) {
-              const snapshot = JSON.stringify(details);
-              if (part.type === "finish" && capturedDetails !== snapshot) {
-                // Encrypted details can arrive without a visible reasoning event or after a tool call.
-                const id = "openrouter-native-reasoning";
-                controller.enqueue(tagReasoningPart({ type: "reasoning-start", id }, origin));
-                controller.enqueue(tagReasoningPart({ type: "reasoning-end", id, providerMetadata: part.providerMetadata }, origin));
-              }
-              if (part.type === "reasoning-end" || part.type === "tool-call") capturedDetails = snapshot;
-            }
             const distinct = distinguish(part);
-            controller.enqueue(tagReasoningPart(distinct.type === "tool-call" ? sanitizeTerminalToolCall(distinct) : distinct, origin));
+            emitReasoning(controller, distinct.type === "tool-call" ? sanitizeTerminalToolCall(distinct) : distinct, origin);
           };
           const observed = new ReadableStream<Part>({
             start(controller) {
@@ -455,7 +485,8 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
         } catch (error) {
           await settle("failed", error);
           if (!admission && !awaitingProvider && plan.skipUndersizedFallback(error)) continue;
-          if (!awaitingProvider || guard?.preventsRetry) throw error;
+          if (!awaitingProvider) throw error;
+          if (guard?.preventsRetry) throw failureAfterOutput(error);
           await plan.recover(error);
         }
       }
@@ -465,20 +496,22 @@ export function observeLanguageModel(model: Model, ref: ModelRef, alternate: (re
 
 export function observeEmbeddingModel(model: Embed, ref: ModelRef, beforeSubmit?: () => Promise<void>) {
   const modelRef = ref;
+  const credential = credentialRevision(ref.providerId);
   return wrapEmbeddingModel({ model, middleware: { specificationVersion: "v3", async wrapEmbed({ doEmbed, params }) {
    const context = dataRequestContext();
    const started = Date.now();
    let admission: Awaited<ReturnType<typeof beginModelAttempt>> | undefined;
    return withModelLease("embedding", modelRef, async () => {
-     admission = await beginModelAttempt({ mode: "embedding", ref: modelRef, prompt: params.values, source: "embedding", signal: params.abortSignal });
+     admission = await beginModelAttempt({ mode: "embedding", ref: modelRef, prompt: params.values, source: "embedding", signal: params.abortSignal, credential });
      await beforeSubmit?.();
+     await beforeLibrarySubmission(admission.access, params.abortSignal);
      params.abortSignal?.throwIfAborted();
      return doEmbed();
    }).then(async result => {
-     if (admission) await recordModelAttempt({ attemptId: admission.id, source: "embedding", requestId: context?.requestId, mode: "embedding", modelId: modelRef.modelId, modelProvider: modelRef.providerId, started, usage: result.usage, metadata: result.providerMetadata, rate: admission!.rate });
+     if (admission) await recordModelAttempt({ attemptId: admission.id, access: admission.access, source: "embedding", requestId: context?.requestId, mode: "embedding", modelId: modelRef.modelId, modelProvider: modelRef.providerId, started, usage: result.usage, metadata: result.providerMetadata, rate: admission!.rate });
      return result;
    }).catch(async error => {
-     if (admission) await recordModelAttempt({ attemptId: admission.id, source: "embedding", requestId: context?.requestId, mode: "embedding", modelId: modelRef.modelId, modelProvider: modelRef.providerId, started, error,
+     if (admission) await recordModelAttempt({ attemptId: admission.id, access: admission.access, source: "embedding", requestId: context?.requestId, mode: "embedding", modelId: modelRef.modelId, modelProvider: modelRef.providerId, started, error,
        rate: admission.rate, usage: error instanceof EmbeddingResponseError ? error.measurement.usage : undefined,
        metadata: error instanceof EmbeddingResponseError ? error.measurement.providerMetadata : undefined });
      throw error;

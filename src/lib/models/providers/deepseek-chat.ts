@@ -1,5 +1,11 @@
 import { isContextOverflow } from "@/lib/models/context-overflow";
+import { readLimitedJson } from "@/lib/models/catalog-read";
+import { chatReceipt, emptyUsage } from "./chat-usage";
+import { providerAccessFailure } from "./access-failure";
+import { chatError, hasCompletionPayload } from "./chat-failure";
 import { indexedToolCalls } from "./tool-stream";
+import { chatContentStream } from "./chat-content";
+import { refusalFinish } from "../response-finish";
 import { z } from "zod";
 import { APICallError, InvalidResponseDataError, type LanguageModelV3, type LanguageModelV3CallOptions, type LanguageModelV3Content, type LanguageModelV3FinishReason, type LanguageModelV3GenerateResult, type LanguageModelV3Prompt, type LanguageModelV3StreamPart, type LanguageModelV3ToolResultOutput, type LanguageModelV3Usage } from "@ai-sdk/provider";
 import { createEventSourceResponseHandler, postJsonToApi, type ParseResult } from "@ai-sdk/provider-utils";
@@ -48,6 +54,18 @@ export function deepSeekBaseURL() {
   return override.replace(/\/+$/, "");
 }
 
+// A bad optional counter should neither discard the answer nor invalidate
+// the other independently reported amounts.
+const tokenCount = z.number().int().nonnegative().nullish().catch(undefined);
+const completionUsage = z.object({
+  prompt_tokens: tokenCount,
+  completion_tokens: tokenCount,
+  completion_tokens_details: z.object({ reasoning_tokens: tokenCount }).nullish().catch(undefined),
+  prompt_cache_hit_tokens: tokenCount,
+  prompt_cache_miss_tokens: tokenCount,
+  cost: z.unknown().optional(),
+}).nullish();
+
 const completionChunk = z.object({
   id: z.string().nullish(),
   model: z.string().nullish(),
@@ -57,6 +75,7 @@ const completionChunk = z.object({
     delta: z.object({
       role: z.string().nullish(),
       content: z.string().nullish(),
+      refusal: z.string().nullish(),
       reasoning_content: z.string().nullish(),
       tool_calls: z.array(z.object({
         index: z.number(),
@@ -66,13 +85,7 @@ const completionChunk = z.object({
       })).nullish(),
     }).nullish(),
   })),
-  usage: z.object({
-    prompt_tokens: z.number().nullish(),
-    completion_tokens: z.number().nullish(),
-    prompt_cache_hit_tokens: z.number().nullish(),
-    prompt_cache_miss_tokens: z.number().nullish(),
-    total_tokens: z.number().nullish(),
-  }).nullish(),
+  usage: completionUsage,
 }).passthrough();
 
 const completion = z.object({
@@ -84,6 +97,7 @@ const completion = z.object({
     message: z.object({
       role: z.string().nullish(),
       content: z.string().nullish(),
+      refusal: z.string().nullish(),
       reasoning_content: z.string().nullish(),
       tool_calls: z.array(z.object({
         id: z.string(),
@@ -92,12 +106,7 @@ const completion = z.object({
       })).nullish(),
     }).nullish(),
   })),
-  usage: z.object({
-    prompt_tokens: z.number().nullish(),
-    completion_tokens: z.number().nullish(),
-    prompt_cache_hit_tokens: z.number().nullish(),
-    prompt_cache_miss_tokens: z.number().nullish(),
-  }).nullish(),
+  usage: completionUsage,
 }).passthrough();
 
 export type DeepSeekThinking = { enabled: boolean; effort?: "low" | "high" | "max" };
@@ -120,14 +129,8 @@ function readThinking(options: LanguageModelV3CallOptions, fallback: DeepSeekThi
   return raw.enabled ? { enabled: true, ...(raw.effort ? { effort: raw.effort } : {}) } : { enabled: false };
 }
 
-function toUsage(usage: z.infer<typeof completion>["usage"]): LanguageModelV3Usage {
-  const input = usage?.prompt_tokens ?? undefined;
-  const cacheRead = usage?.prompt_cache_hit_tokens ?? undefined;
-  const noCache = usage?.prompt_cache_miss_tokens ?? (input !== undefined && cacheRead !== undefined ? input - cacheRead : undefined);
-  return {
-    inputTokens: { total: input, noCache, cacheRead, cacheWrite: undefined },
-    outputTokens: { total: usage?.completion_tokens ?? undefined, text: usage?.completion_tokens ?? undefined, reasoning: undefined },
-  };
+function toUsage(usage: z.infer<typeof completionUsage>, previous?: LanguageModelV3Usage): LanguageModelV3Usage {
+  return chatReceipt({ usage }, { previous }) ?? emptyUsage();
 }
 
 function toFinishReason(raw: string | null | undefined, hasToolCalls: boolean): LanguageModelV3FinishReason {
@@ -311,15 +314,15 @@ function toRequestBody(modelId: string, options: LanguageModelV3CallOptions, car
 }
 
 function createDeepSeekChatModel(options: { modelId: string; getApiKey: () => string; baseURL?: string; fetch?: typeof fetch; defaultThinking?: DeepSeekThinking }): LanguageModelV3 {
-  const baseURL = options.baseURL ?? deepSeekBaseURL();
+  const url = (options.baseURL ?? deepSeekBaseURL()) + "/chat/completions";
   const defaultThinking = options.defaultThinking ?? { enabled: true };
 
   type PostResult = { value: unknown; responseHeaders: Record<string, string> };
   const post = async (body: Record<string, unknown>, abortSignal: AbortSignal | undefined, stream: boolean): Promise<PostResult> => {
     const apiKey = options.getApiKey();
-    if (!apiKey) throw new APICallError({ message: "DeepSeek API key is not configured", url: `${baseURL}/chat/completions`, requestBodyValues: body, statusCode: undefined, isRetryable: false });
+    if (!apiKey) throw new APICallError({ message: "DeepSeek API key is not configured", url, requestBodyValues: body, statusCode: undefined, isRetryable: false });
     const result = await postJsonToApi({
-      url: `${baseURL}/chat/completions`,
+      url,
       headers: { Authorization: `Bearer ${apiKey}` },
       body: stream ? { ...body, stream: true, stream_options: { include_usage: true } } : { ...body, stream: false },
       abortSignal,
@@ -329,14 +332,15 @@ function createDeepSeekChatModel(options: { modelId: string; getApiKey: () => st
       // status code is kept, because that is what the retry and fallback rules
       // are written against.
       failedResponseHandler: async ({ response, url, requestBodyValues }) => {
-        // The body is read only to classify a context-window refusal, which
-        // the application recovers from by compacting; its text is not kept.
         const checkContext = response.status === 400 || response.status === 413;
-        const body = checkContext ? await response.text().catch(() => "") : "";
-        if (!checkContext) await response.body?.cancel().catch(() => console.error("deepseek.response.cancel_failed"));
+        const checkAccess = [403, 404, 422].includes(response.status);
+        const body = checkContext ? await response.text().catch(() => "")
+          : checkAccess ? await readLimitedJson(response, 64 * 1024).catch(() => undefined) : undefined;
+        if (!checkContext && !checkAccess) await response.body?.cancel().catch(() => console.error("deepseek.response.cancel_failed"));
         const contextOverflow = isContextOverflow({ statusCode: response.status, responseBody: body });
+        const accessFailure = providerAccessFailure({ statusCode: response.status, responseBody: body });
         return {
-          value: new APICallError({
+          value: Object.assign(new APICallError({
             message: `DeepSeek request failed with status ${response.status}`,
             url,
             requestBodyValues,
@@ -345,7 +349,7 @@ function createDeepSeekChatModel(options: { modelId: string; getApiKey: () => st
             responseHeaders: Object.fromEntries(response.headers.entries()),
             isRetryable: response.status === 429 || response.status >= 500,
             ...(contextOverflow ? { data: { contextOverflow: true } } : {}),
-          }),
+          }), { accessFailure }),
           responseHeaders: Object.fromEntries(response.headers.entries()),
         };
       },
@@ -365,6 +369,8 @@ function createDeepSeekChatModel(options: { modelId: string; getApiKey: () => st
       const carriesTools = (callOptions.tools ?? []).length > 0;
       const { body } = toRequestBody(options.modelId, callOptions, carriesTools, defaultThinking);
       const { value, responseHeaders } = await post(body, callOptions.abortSignal, false);
+      const failure = completionError(value);
+      if (failure) throw failure;
       const parsed = completion.safeParse(value as unknown);
       if (!parsed.success) throw new InvalidResponseDataError({ data: value, message: "DeepSeek returned a chat completion this adapter cannot read" });
       const choice = parsed.data.choices[0];
@@ -372,8 +378,11 @@ function createDeepSeekChatModel(options: { modelId: string; getApiKey: () => st
       const reasoning = choice?.message?.reasoning_content;
       if (reasoning) content.push({ type: "reasoning", text: reasoning });
       if (choice?.message?.content) content.push({ type: "text", text: choice.message.content });
+      const refusal = choice?.message?.refusal;
+      if (refusal) content.push({ type: "text", text: refusal });
       const toolCalls = choice?.message?.tool_calls ?? [];
-      const finishReason = toFinishReason(choice?.finish_reason, toolCalls.length > 0);
+      const finish = toFinishReason(choice?.finish_reason, toolCalls.length > 0);
+      const finishReason = refusal ? refusalFinish(finish) : finish;
       // The SDK dispatches any emitted tool call before consulting the finish reason.
       for (const call of finishReason.unified === "tool-calls" ? toolCalls : []) {
         const toolCall: LanguageModelV3Content = {
@@ -423,13 +432,20 @@ function createJsonResponseHandler() {
 type CompletionEvent = ParseResult<z.infer<typeof completionChunk>>;
 type Output = TransformStreamDefaultController<LanguageModelV3StreamPart>;
 
+// A refusal can arrive instead of choices or alongside an otherwise valid
+// completion. Check the envelope before accepting any generated actions.
+function completionError(value: unknown, stream = false) {
+  const error = (value as { error?: unknown } | null)?.error;
+  if (error != null || error === null && !hasCompletionPayload(value, stream)) return chatError(error, { usage: chatReceipt(value), body: value });
+}
+
 function streamResponse(source: ReadableStream<CompletionEvent>, tools: LanguageModelV3CallOptions["tools"], includeRawChunks = false): ReadableStream<LanguageModelV3StreamPart> {
   let responseId: string | undefined;
   let responseModel: string | undefined;
-  let textOpen = false;
-  let reasoningOpen = false;
+  const content = chatContentStream();
   let usage: LanguageModelV3Usage | undefined;
   let finishReason: LanguageModelV3FinishReason | null = null;
+  let refused = false;
   const toolCalls = indexedToolCalls(tools);
 
   function emit(parsed: z.infer<typeof completionChunk>, controller: Output) {
@@ -440,7 +456,7 @@ function streamResponse(source: ReadableStream<CompletionEvent>, tools: Language
       responseModel ??= model;
       controller.enqueue({ type: "response-metadata", ...(id ? { id, timestamp: new Date() } : {}), ...(model ? { modelId: model } : {}) });
     }
-    if (parsed.usage) usage = toUsage(parsed.usage);
+    if (parsed.usage && (!parsed.id || parsed.id === responseId)) usage = toUsage(parsed.usage, usage);
     const choice = parsed.choices[0];
     if (!choice) return;
     const delta = choice.delta;
@@ -448,22 +464,23 @@ function streamResponse(source: ReadableStream<CompletionEvent>, tools: Language
       // Usage trailers are harmless. Conflicting endings or further output
       // cannot complete a call which already ended with an error.
       if (choice.finish_reason
-        || delta?.content || delta?.reasoning_content || delta?.tool_calls?.length) {
+        || delta?.content || delta?.refusal || delta?.reasoning_content || delta?.tool_calls?.length) {
         finishReason = { unified: "error", raw: "invalid-stream-trailer" };
       }
       return;
     }
     if (choice.finish_reason) finishReason = toFinishReason(choice.finish_reason, toolCalls.size > 0 || !!delta?.tool_calls?.length);
 
-    if (delta?.reasoning_content) {
-      if (!reasoningOpen) { controller.enqueue({ type: "reasoning-start", id: "reasoning-0" }); reasoningOpen = true; }
-      controller.enqueue({ type: "reasoning-delta", id: "reasoning-0", delta: delta.reasoning_content });
+    if (delta?.reasoning_content) content.append("reasoning", delta.reasoning_content, controller);
+    if (delta?.content) content.append("text", delta.content, controller);
+    if (delta?.refusal) {
+      refused = true;
+      content.append("text", delta.refusal, controller);
     }
-    if (delta?.content) {
-      if (!textOpen) { controller.enqueue({ type: "text-start", id: "text-0" }); textOpen = true; }
-      controller.enqueue({ type: "text-delta", id: "text-0", delta: delta.content });
+    if (delta?.tool_calls?.length) {
+      content.end(controller);
+      toolCalls.add(delta.tool_calls, controller);
     }
-    if (delta?.tool_calls) toolCalls.add(delta.tool_calls, controller);
   }
 
   // A single pipe owns the SSE reader and propagates cancellation and parse
@@ -474,13 +491,19 @@ function streamResponse(source: ReadableStream<CompletionEvent>, tools: Language
     },
     transform(event, controller) {
       if (includeRawChunks) controller.enqueue({ type: "raw", rawValue: event.rawValue });
+      const failure = completionError(event.rawValue, true);
+      if (failure) {
+        controller.enqueue({ type: "error", error: failure });
+        controller.terminate();
+        return;
+      }
       if (event.success === false) throw event.error;
       emit(event.value, controller);
     },
     flush(controller) {
-      if (textOpen) controller.enqueue({ type: "text-end", id: "text-0" });
-      if (reasoningOpen) controller.enqueue({ type: "reasoning-end", id: "reasoning-0" });
-      const ended = toolCalls.finish(controller, finishReason ?? { unified: "error", raw: "stream-ended-without-finish" });
+      content.end(controller);
+      const finish = finishReason ?? { unified: "error", raw: "stream-ended-without-finish" };
+      const ended = toolCalls.finish(controller, refused ? refusalFinish(finish) : finish);
       controller.enqueue({ type: "finish", finishReason: ended, usage: usage ?? toUsage(null) });
     },
   }));

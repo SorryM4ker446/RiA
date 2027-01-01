@@ -1,13 +1,15 @@
 import { modelProviders } from "../../../../electron/model-providers";
-import { indexedEmbeddings } from "./indexed-embeddings";
+import { embeddingFetch, indexedEmbeddings } from "./indexed-embeddings";
+import { mediaFetch, mediaResponseFailed } from "./media-response";
 import { createOpenAI } from "@ai-sdk/openai";
-import { readResponseWithSizeLimit, safeParseJSON } from "@ai-sdk/provider-utils";
+import { safeParseJSON } from "@ai-sdk/provider-utils";
 import { APICallError } from "ai";
 import { z } from "zod";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
 import { GENERATED_IMAGE_RESPONSE_BYTES, MEDIA_LIMITS } from "@/lib/media/limits-constants";
 import { inspectImage } from "./image-bytes";
+import { providerAccessFailure } from "./access-failure";
 import { ImageResponseError, type ImageModelV3 } from "./types";
 
 type Destination = { apiKey: string; baseURL: string };
@@ -15,20 +17,10 @@ type Destination = { apiKey: string; baseURL: string };
 function client({ apiKey, baseURL }: Destination, imageReceipt?: { cost?: number }) {
   return createOpenAI({
     apiKey, baseURL,
-    fetch: async (input, init) => {
-      const response = await fetch(input, { ...init, redirect: "error", cache: "no-store" });
-      if (!imageReceipt || !response.body) return response;
-      // The SDK's default body limit is much larger than one stored image.
-      const body = await readResponseWithSizeLimit({ response, url: String(input), maxBytes: GENERATED_IMAGE_RESPONSE_BYTES });
-      // The SDK strips compatible gateways' usage.cost on success. Avoid
-      // parsing a large image twice for the ordinary response without it.
-      const bytes = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
-      if (response.ok && bytes.includes('"cost"')) {
-        const parsed = await safeParseJSON({ text: bytes.toString("utf8") });
-        if (parsed.success) imageReceipt.cost = receipt.safeParse(parsed.value).data?.usage.cost;
-      }
-      return new Response(body as BodyInit, response);
-    },
+    fetch: imageReceipt ? mediaFetch(GENERATED_IMAGE_RESPONSE_BYTES, (body, status) => {
+      if (mediaResponseFailed(body)) throw invalidImage(status, body);
+      imageReceipt.cost = receipt.safeParse(body).data?.usage.cost;
+    }) : embeddingFetch("openai"),
   });
 }
 
@@ -75,11 +67,15 @@ async function imageFailure(error: unknown) {
   const parsed = responseBody && await safeParseJSON({ text: responseBody });
   const body = parsed && parsed.success ? parsed.value : undefined;
   if (status && status >= 400 && status < 500 && status !== 408 && refusal.safeParse(body).success) return error;
+  return invalidImage(status, body);
+}
+
+function invalidImage(status: number | undefined, body: unknown) {
   const usage = receipt.safeParse(body).data?.usage;
   return new ImageResponseError(status, {
     usage: { inputTokens: usage?.input_tokens, outputTokens: usage?.output_tokens, totalTokens: usage?.total_tokens },
     ...(usage?.cost !== undefined && { providerMetadata: { openai: { images: [], cost: usage.cost } } }),
-  }, true);
+  }, true, providerAccessFailure({ statusCode: status, data: body }));
 }
 
 export function openAIImage(destination: Destination, id: string): ImageModelV3 {
@@ -103,6 +99,7 @@ export function openAIImage(destination: Destination, id: string): ImageModelV3 
         result = await client(destination, price).image(id)
           .doGenerate({ ...params, size, aspectRatio: undefined });
       } catch (error) {
+        if (error instanceof ImageResponseError) throw error;
         if (!APICallError.isInstance(error) || !error.responseBody) params.abortSignal?.throwIfAborted();
         throw await imageFailure(error);
       }

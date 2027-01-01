@@ -6,6 +6,8 @@ import { ApiError } from "@/lib/server/api-error";
 import { modelProviders } from "../../../../electron/model-providers";
 import { fetchPagedCatalog } from "./catalog-http";
 import { messagesStreamError } from "./messages-failure";
+import { anthropicToolHistory } from "./anthropic-replay";
+import { checkEventStreamStart, withChatFailures } from "./chat-failure";
 import { closestEffort } from "./reasoning-effort";
 import { CatalogFetchError, type CatalogModel, type ModelProvider } from "./types";
 
@@ -80,9 +82,9 @@ function chatModel(row: z.infer<typeof listedModel>): CatalogModel {
 export function createMessagesModel(id: string, key: string, address: string = baseURL) {
   const model = createAnthropic({
     apiKey: key, baseURL: address,
-    fetch: (input, init) => fetch(input, { ...init, redirect: "error", cache: "no-store" }),
+    fetch: async (input, init) => checkEventStreamStart(await fetch(input, { ...init, redirect: "error", cache: "no-store" }), "messages"),
   }).messages(id);
-  return wrapLanguageModel({ model, middleware: {
+  return wrapLanguageModel({ model: withChatFailures(model, modelProviders.anthropic), middleware: {
     specificationVersion: "v3",
     async wrapStream({ doStream }) {
       try { return await doStream(); }
@@ -91,10 +93,21 @@ export function createMessagesModel(id: string, key: string, address: string = b
   } });
 }
 
+function fetchAnthropicCatalog(key: string, signal: AbortSignal) {
+  return fetchPagedCatalog({
+    url: new URL(`${baseURL}/models?limit=1000`), apiKey: key, protocol: modelProviders.anthropic.protocol, signal, page,
+    model(value) {
+      const row = listedModel.safeParse(value);
+      return row.success ? chatModel(row.data) : null;
+    },
+  });
+}
+
 export const anthropicProvider = {
   id: "anthropic",
   displayName,
   protocol: modelProviders.anthropic.protocol,
+  createToolHistory: anthropicToolHistory,
   offeredModes: modelProviders.anthropic.modes,
   isConfigured: () => Boolean(apiKey()),
   isTrustedModelId: value => modelId.safeParse(value).success,
@@ -114,16 +127,13 @@ export const anthropicProvider = {
   async fetchCatalog(_mode, signal) {
     const key = apiKey();
     if (!key) throw new CatalogFetchError("unauthorized");
-    const headers = { "anthropic-version": "2023-06-01", "x-api-key": key };
-    const url = new URL(`${baseURL}/models?limit=1000`);
-    return fetchPagedCatalog({
-      url, headers, signal, page, cursorParam: "after_id",
-      model(value) {
-        const row = listedModel.safeParse(value);
-        return row.success ? chatModel(row.data) : null;
-      },
-    });
+    return fetchAnthropicCatalog(key, signal);
   },
+  createProbe: key => ({
+    fetchCatalog: signal => fetchAnthropicCatalog(key, signal),
+    supportsModel: (id, mode) => mode === "chat" && modelId.safeParse(id).success,
+    createChatModel: id => createMessagesModel(id, key),
+  }),
   createChatModel(id) {
     const key = apiKey();
     if (!key) throw new ApiError({ code: "CONFIGURATION_ERROR", message: tf("lib.chat.providerKeyMissing", { provider: displayName }), details: { fix: "apiKeys" } });

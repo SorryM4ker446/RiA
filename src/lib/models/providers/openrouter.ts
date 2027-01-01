@@ -1,4 +1,6 @@
-import { indexedEmbeddings } from "./indexed-embeddings";
+import { embeddingFetch, indexedEmbeddings } from "./indexed-embeddings";
+import { mediaResponseFailed } from "./media-response";
+import { chatCompletionResponse, withChatFailures } from "./chat-failure";
 import { closestEffort } from "./reasoning-effort";
 import { modelProviders } from "../../../../electron/model-providers";
 import { fetchCatalogJson } from "./catalog-http";
@@ -8,9 +10,10 @@ import { z } from "zod";
 import { GENERATED_IMAGE_RESPONSE_BYTES } from "@/lib/media/limits-constants";
 import { IMAGE_MEDIA_TYPES } from "@/lib/media/limits";
 import { ApiError } from "@/lib/server/api-error";
-import { t } from "@/lib/locale";
+import { t, tf } from "@/lib/locale";
 import { readLimitedJson } from "@/lib/models/catalog-read";
 import { inspectImage } from "./image-bytes";
+import { providerAccessFailure } from "./access-failure";
 import { libraryModes, reasoningEfforts, type ReasoningCapability } from "@/lib/models/preferences-schema";
 import { openRouterImagePrices } from "@/lib/models/catalog-prices";
 import { openRouterCatalogCapabilities, openRouterCatalogFields } from "@/lib/models/catalog-outputs";
@@ -19,12 +22,23 @@ import { CatalogFetchError, ImageResponseError, type CatalogGenerator, type Cata
 const catalogMaxBodyBytes = 8 * 1024 * 1024;
 const openRouterSettings = {
   baseURL: "https://openrouter.ai/api/v1",
-  apiKey: process.env[modelProviders.openrouter.apiKeyEnv],
-  headers: {
-    ...(process.env.OPENROUTER_HTTP_REFERER ? { "HTTP-Referer": process.env.OPENROUTER_HTTP_REFERER } : {}),
-    ...((process.env.OPENROUTER_SITE_NAME ?? process.env.OPENROUTER_X_TITLE)
-      ? { "X-OpenRouter-Title": process.env.OPENROUTER_SITE_NAME ?? process.env.OPENROUTER_X_TITLE! }
-      : {}),
+  fetch: async (input: RequestInfo | URL, init?: RequestInit) => chatCompletionResponse(await fetch(input, init), "openrouter"),
+  get apiKey() { return requiredOpenRouterKey(); },
+  get headers() {
+    const headers: Record<string, string> = {};
+    const title = (process.env.OPENROUTER_SITE_NAME ?? process.env.OPENROUTER_X_TITLE)?.trim();
+    // Fetch expects byte strings. Preserve the title's UTF-8 bytes across
+    // all three APIs without letting a malformed optional value block a call.
+    if (title && !/\p{Cc}/u.test(title)) headers["X-OpenRouter-Title"] = Buffer.from(title).toString("latin1");
+    const raw = process.env.OPENROUTER_HTTP_REFERER;
+    if (raw && URL.canParse(raw)) {
+      const url = new URL(raw);
+      if (["http:", "https:"].includes(url.protocol) && !url.username && !url.password) {
+        url.hash = "";
+        headers["HTTP-Referer"] = url.href;
+      }
+    }
+    return headers;
   },
 };
 const openrouter = createOpenRouter(openRouterSettings);
@@ -53,8 +67,7 @@ function createImageModel(modelId: string): ImageModelV3 {
     specificationVersion: "v3", provider: "openrouter", modelId, maxImagesPerCall: 1,
     async doGenerate({ prompt, files, n, mask, headers, size, aspectRatio, seed, abortSignal }) {
       abortSignal?.throwIfAborted();
-      const key = openRouterKey();
-      if (!key) throw new ImageResponseError(401);
+      const key = requiredOpenRouterKey();
       if (mask || n !== 1) throw new UnsupportedFunctionalityError({ functionality: mask ? "image mask" : "multiple images" });
       const references = [];
       for (const file of files ?? []) {
@@ -94,7 +107,7 @@ function createImageModel(modelId: string): ImageModelV3 {
         usage: { inputTokens: usage?.prompt_tokens, outputTokens: usage?.completion_tokens, totalTokens: usage?.total_tokens },
         ...(usage?.cost === undefined ? {} : { providerMetadata: { openrouter: { images: [{ requestCost: usage.cost }] } } }),
       };
-      const result = response.ok && imageOutput.safeParse(body).data?.data[0];
+      const result = response.ok && !mediaResponseFailed(body) && imageOutput.safeParse(body).data?.data[0];
       const image = result && await inspectImage(result.b64_json, result.media_type, true).catch(() => null);
       if (!image) {
         // OpenRouter distinguishes no eligible route (503) from invalid or
@@ -104,7 +117,7 @@ function createImageModel(modelId: string): ImageModelV3 {
         const rejection = imageRefusal.safeParse(body).data;
         const refused = !!rejection && (rejection.error.code ?? status) === status
           && (status === 503 || (status >= 400 && status < 500 && status !== 408 && status !== 499));
-        throw new ImageResponseError(status, measurement, !refused);
+        throw new ImageResponseError(status, measurement, !refused, providerAccessFailure({ statusCode: status, data: body }));
       }
       return { images: [image.bytes], warnings: [], response: { timestamp, modelId, headers: undefined }, ...measurement };
     },
@@ -113,6 +126,15 @@ function createImageModel(modelId: string): ImageModelV3 {
 
 function openRouterKey() {
   return process.env[modelProviders.openrouter.apiKeyEnv]?.trim() ?? "";
+}
+
+function requiredOpenRouterKey() {
+  const key = openRouterKey();
+  if (!key) throw new ApiError({
+    code: "CONFIGURATION_ERROR", message: tf("lib.chat.providerKeyMissing", { provider: modelProviders.openrouter.displayName }),
+    details: { fix: "apiKeys" },
+  });
+  return key;
 }
 
 const openRouterModelIdSchema = openRouterCatalogFields.shape.id;
@@ -127,11 +149,23 @@ const rawModel = openRouterCatalogFields.extend({
 
 const catalogEnvelope = z.object({ data: z.array(z.unknown()).max(20_000) }).passthrough();
 
-function hasPositiveReferenceLimit(value: unknown) {
-  if (value === true) return true;
-  if (!value || typeof value !== "object") return false;
+function referenceSupport(value: unknown) {
+  if (typeof value === "boolean") return value;
+  if (!value || typeof value !== "object") return null;
   const max = (value as { max?: unknown }).max;
-  return typeof max === "number" && max > 0;
+  return typeof max === "number" && Number.isInteger(max) && max >= 0 ? max > 0 : null;
+}
+
+const imageEndpoints = z.object({ endpoints: z.array(z.object({
+  supported_parameters: z.record(z.string(), z.unknown()).optional(),
+})).max(500) });
+
+function endpointImageInput(value: unknown) {
+  const parsed = imageEndpoints.safeParse(value);
+  if (!parsed.success || !parsed.data.endpoints.length) return null;
+  const support = parsed.data.endpoints.map(endpoint => referenceSupport(endpoint.supported_parameters?.input_references));
+  // Price-only details give no evidence for or against image editing.
+  return support.includes(true) ? true : support.includes(null) ? null : false;
 }
 
 const declaredReasoning = z.object({ mandatory: z.boolean(), supported_efforts: z.array(z.string()).nullish() });
@@ -257,7 +291,7 @@ async function fetchOpenRouterCatalog(mode: (typeof libraryModes)[number], signa
       while (next < models.length) {
         const model = models[next++];
         model.priceInfo = { rates: [], updatedAt: null, error: true };
-        if (signal.aborted) continue;
+        if (signal.aborted || key !== openRouterKey()) continue;
         const controller = new AbortController();
         const abort = () => controller.abort();
         signal.addEventListener("abort", abort, { once: true });
@@ -266,10 +300,12 @@ async function fetchOpenRouterCatalog(mode: (typeof libraryModes)[number], signa
           const [author, slug] = model.modelId.split("/");
           const response = await fetch(`https://openrouter.ai/api/v1/images/models/${encodeURIComponent(author)}/${encodeURIComponent(slug)}/endpoints`, {
             method: "GET", cache: "no-store", redirect: "error", signal: controller.signal,
-            headers: { Accept: "application/json", ...(openRouterKey() ? { Authorization: `Bearer ${openRouterKey()}` } : {}) },
+            headers: { Accept: "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
           });
           if (!response.ok) { await response.body?.cancel(); continue; }
-          const prices = openRouterImagePrices(await readLimitedJson(response, 512 * 1024));
+          const details = await readLimitedJson(response, 512 * 1024);
+          model.endpointImageInput = endpointImageInput(details);
+          const prices = openRouterImagePrices(details);
           model.priceInfo = { ...prices, updatedAt: new Date().toISOString() };
         } catch {
           // Missing optional prices must not make a usable model disappear.
@@ -283,11 +319,13 @@ async function fetchOpenRouterCatalog(mode: (typeof libraryModes)[number], signa
   return { models, invalidRows };
 }
 
-export const openRouterProvider: ModelProvider & { id: "openrouter" } = {
+const transport = { protocol: modelProviders.openrouter.protocol, sdkFormat: "openrouter" } as const;
+
+export const openRouterProvider = {
   id: "openrouter",
   displayName: modelProviders.openrouter.displayName,
   isTrustedModelId: (value) => openRouterModelIdSchema.safeParse(value).success,
-  protocol: modelProviders.openrouter.protocol,
+  ...transport,
   offeredModes: modelProviders.openrouter.modes,
   isConfigured: () => Boolean(openRouterKey()),
   // With no effort chosen nothing is sent, so the model's own default stands. A
@@ -303,9 +341,11 @@ export const openRouterProvider: ModelProvider & { id: "openrouter" } = {
     return preference.effort ? { openrouter: { reasoning: { effort: closestEffort(preference.effort, capability?.efforts) } } } : undefined;
   },
   fetchCatalog: fetchOpenRouterCatalog,
-  createChatModel: (modelId) => openrouter(modelId),
+  createChatModel: (modelId) => withChatFailures(openrouter(modelId), transport),
   createImageModel,
-  createEmbeddingModel: (modelId) => indexedEmbeddings(openrouter.textEmbeddingModel(modelId), "openrouter"),
+  createEmbeddingModel: (modelId) => indexedEmbeddings(createOpenRouter({
+    ...openRouterSettings, fetch: embeddingFetch("openrouter"),
+  }).textEmbeddingModel(modelId), "openrouter"),
   probeImageInput: async (modelId) => {
     if (!openRouterModelIdSchema.safeParse(modelId).success) return null;
     const [author, slug] = modelId.split("/");
@@ -316,12 +356,9 @@ export const openRouterProvider: ModelProvider & { id: "openrouter" } = {
         method: "GET", cache: "no-store", redirect: "error", signal: controller.signal,
         headers: { Accept: "application/json", ...(openRouterKey() ? { Authorization: `Bearer ${openRouterKey()}` } : {}) },
       });
-      if (!response.ok) return null;
-      const decoded = await readLimitedJson(response, 2 * 1024 * 1024);
-      const parsed = z.object({ endpoints: z.array(z.object({ supported_parameters: z.record(z.string(), z.unknown()).optional() }).passthrough()).max(500) }).safeParse(decoded);
-      if (!parsed.success || !parsed.data.endpoints.length) return false;
-      return parsed.data.endpoints.some(endpoint => hasPositiveReferenceLimit(endpoint.supported_parameters?.input_references));
+      if (!response.ok) { await response.body?.cancel(); return null; }
+      return endpointImageInput(await readLimitedJson(response, 2 * 1024 * 1024));
     } catch { return null; }
     finally { clearTimeout(timer); }
   },
-};
+} satisfies ModelProvider;
