@@ -2,6 +2,7 @@ import { NextRequest } from "next/server";
 import { localAccessCookie } from "../helpers/local-access";
 import assert from "node:assert/strict";
 import { after, beforeEach, test, type TestContext } from "node:test";
+import type { Prisma } from "@prisma/client";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 import { createTestDatabase } from "../helpers/database";
 
@@ -20,6 +21,7 @@ process.env.RIA_MODEL_GATEWAYS = JSON.stringify([{
 process.env.OPENAI_BASE_URL = "https://must-not-use.example/v1";
 const { GET: documents } = await import("@/app/api/documents/route");
 const { POST: rebuild } = await import("@/app/api/documents/embeddings/rebuild/route");
+const { POST: verify } = await import("@/app/api/models/verify/route");
 const { pendingEmbeddingChange } = await import("@/lib/models/embedding-space");
 const { db } = await import("@/db");
 const { getCatalog } = await import("@/lib/models/catalog");
@@ -113,6 +115,83 @@ test("an explicit SDK dimension override is honored only at the requested width"
   assert.equal(requests.length, 2);
 });
 
+for (const providerId of ["openai", "openrouter"] as const) {
+  test(`${providerId} rejects conflicting and malformed embedding responses once and retains measured charges`, async t => {
+    const ref = providerId === "openai" ? small : { providerId, modelId: "studio/embedding" };
+    const values = ['{"error":{"code":"invalid_api_key"}}'];
+    const data = [{ object: "embedding", index: 0, embedding: vector(providerId === "openai" ? 1536 : 3) }];
+    const usage = { prompt_tokens: 7, total_tokens: 7, cost: 0.012 };
+    const success = { model: ref.modelId, object: "list", data, usage };
+    const rejection = { error: { code: "model_not_found", message: "No access" } };
+    const responses = [
+      Response.json({ ...success, metadata: { error: rejection.error } }),
+      Response.json({ ...success, status: "failed" }),
+      Response.json({ ...success, data: [{}] }),
+      Response.json({ ...success, data: [{ ...data[0], error: { code: "failed" } }] }),
+      Response.json({ ...success, error: { message: "generation failed" } }),
+      Response.json({ usage, error: { message: "busy" } }, { status: 429 }),
+      Response.json({ ...success, ...rejection }),
+    ];
+    let calls = 0;
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      if (String(url).endsWith("/embeddings/models")) {
+        return Response.json({ data: [{ id: ref.modelId, architecture: { output_modalities: ["embeddings"] } }] });
+      }
+      calls++;
+      assert.deepEqual(JSON.parse(init.body).input, values);
+      assert.equal(init.redirect, "error");
+      assert.equal(init.cache, "no-store");
+      return responses.shift()!;
+    });
+    if (providerId === "openrouter") {
+      process.env.OPENROUTER_API_KEY = "offline-router-embedding-receipt";
+      await getCatalog(providerId, "embedding", true);
+      await addModel(ref);
+      await select(ref);
+    } else process.env.OPENAI_API_KEY = "offline-openai-embedding-receipt";
+    const total = responses.length;
+    const batch = () => embedTextsWithModel(values);
+    assert.deepEqual((await batch()).embeddings, [data[0].embedding]);
+    for (let i = 2; i <= total; i++) {
+      const invalid = await batch();
+      assert.ok(invalid.error);
+      assert.deepEqual(invalid.embeddings, [null]);
+      assert.equal(calls, i);
+    }
+    assert.equal(await db.modelRequest.count({ where: { status: "error", modelProvider: providerId,
+      mode: "embedding", inputTokens: 7, costUsd: 0.012, costSource: "provider" } }), total - 1);
+    assert.equal((await getModelPreferences()).library.find(item => item.modelId === ref.modelId && item.providerId === providerId)?.accessDenied?.embedding, "model");
+    assert.ok((await batch()).error);
+    assert.equal(calls, total);
+  });
+
+  test(`${providerId} stops reading oversized embedding responses before processing vectors`, async t => {
+    const { openRouterProvider } = await import("@/lib/models/providers/openrouter");
+    const { openAIEmbedding } = await import("@/lib/models/providers/openai-media");
+    process.env.OPENROUTER_API_KEY = "offline-router";
+    const model = providerId === "openai" ? openAIEmbedding({ apiKey: "offline", baseURL }, small.modelId)
+      : openRouterProvider.createEmbeddingModel!("studio/embedding");
+    const body = { object: "list", model: model.modelId, data: [{ object: "embedding", index: 0, embedding: [1, 0] }] };
+    const calls = t.mock.method(globalThis, "fetch", async () =>
+      Response.json(body, { headers: { "Content-Length": String(512 * 1024 * 1024) } }));
+    await assert.rejects(async () => model.doEmbed({ values: ["a"] }));
+    let cancelled = false;
+    const chunk = new Uint8Array(1024 * 1024);
+    let remaining = 34;
+    calls.mock.mockImplementation(async () => new Response(new ReadableStream({
+      pull(stream) { if (remaining-- > 0) stream.enqueue(chunk); else stream.close(); },
+      cancel() { cancelled = true; },
+    })));
+    await assert.rejects(async () => model.doEmbed({ values: ["b"] }));
+    assert.equal(cancelled, true);
+    calls.mock.mockImplementation(async () => new Response("truncated", { status: 401,
+      headers: { "Content-Length": String(512 * 1024 * 1024) } }));
+    const { providerAccessFailure } = await import("@/lib/models/providers/access-failure");
+    await assert.rejects(async () => model.doEmbed({ values: ["c"] }), error => providerAccessFailure(error) === "key");
+    assert.equal(calls.mock.callCount(), 3);
+  });
+}
+
 test("ambiguous rows and incompatible widths cannot publish a direct embedding batch", async () => {
   const row = { object: "embedding", index: 0, embedding: vector(1536) };
   for (const invalid of [
@@ -195,6 +274,205 @@ const confirmRebuild = (change: ModelRef & { dimensions: number; revision: strin
   }));
 const widthReply = (width: number) => (request: RequestRecord) =>
   response(request.model, request.input.map((_, index) => ({ index, embedding: vector(width) })));
+const verifyEmbedding = (model: ModelRef) => verify(new NextRequest("http://localhost/api/models/verify", {
+  method: "POST", headers: { cookie: localAccessCookie(), "content-type": "application/json" },
+  body: JSON.stringify({ model, mode: "embedding" }),
+}));
+
+test("a rejected key stops entry indexing without erasing earlier vectors or retrying on reads and saves", async () => {
+  const first = await saveKnowledgeEntry({ key: "west", value: "harbor hours" });
+  await saveKnowledgeEntry({ key: "east", value: "orchard hours" });
+  await select(large);
+  process.env.OPENAI_API_KEY = "offline-rejected";
+  requests.length = 0;
+  reply = () => Response.json({ error: { code: "invalid_api_key", message: "Invalid API key" } }, { status: 401 });
+  scheduleDocumentIndexing();
+  await documentIndexingSettled();
+  assert.equal(requests.length, 1);
+  assert.equal(documentIndexingStatus().failure?.fix, "apiKeys");
+  assert.equal(await db.memory.count({ where: { embeddingModelId: small.modelId } }), 2);
+  assert.deepEqual((await getModelPreferences()).embedding, large);
+  assert.equal((await staleEmbeddingSummary()).stale, 2);
+  const blocked = await reindexStaleEmbeddings();
+  assert.equal(blocked.embedding, "openai:" + large.modelId);
+  assert.equal(blocked.remaining, 2);
+  const again = await saveKnowledgeEntry({ key: "west", value: "harbor hours" });
+  assert.deepEqual(again.embedding, first.embedding);
+  assert.equal(again.embeddingModelId, small.modelId);
+  const edited = await saveKnowledgeEntry({ key: "east", value: "changed" });
+  assert.equal(edited.embedding, null);
+  assert.equal((await searchKnowledge({ query: "harbor", topK: 4 })).results[0]?.title, "west");
+  scheduleDocumentIndexing();
+  await documentIndexingSettled();
+  assert.equal((await plan()).indexing.failure?.fix, "apiKeys");
+  assert.equal(requests.length, 1);
+  assert.equal(await db.modelRequest.count({ where: { mode: "embedding", status: "error" } }), 1);
+
+  process.env.OPENAI_API_KEY = "";
+  await reindexStaleEmbeddings();
+  assert.deepEqual((await db.memory.findUniqueOrThrow({ where: { key: "west" } })).embedding, first.embedding);
+  process.env.OPENAI_API_KEY = "offline-replacement";
+  reply = success;
+  await plan();
+  await documentIndexingSettled();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].auth, "Bearer offline-replacement");
+  assert.equal(documentIndexingStatus().failed, null);
+  assert.equal(await db.memory.count({ where: { embeddingModelId: large.modelId } }), 2);
+});
+
+test("a replacement key cannot trigger a rebuild of already indexed text after a rejected query", async () => {
+  await document();
+  await saveKnowledgeEntry({ key: "west", value: "harbor hours" });
+  await index();
+  requests.length = 0;
+  process.env.OPENAI_API_KEY = "offline-query-denied";
+  reply = () => Response.json({ error: { code: "invalid_api_key", message: "Invalid API key" } }, { status: 401 });
+  for (let i = 0; i < 2; i++) {
+    const found = await searchKnowledge({ query: "harbor", topK: 4 });
+    assert.ok(found.results.some(row => row.source === "document"));
+    assert.ok(found.results.some(row => row.source === "entry"));
+    assert.equal(found.diagnostics.semanticCandidates, 0);
+  }
+  assert.equal((await plan()).indexing.failure?.fix, "apiKeys");
+  assert.equal(requests.length, 1);
+  process.env.OPENAI_API_KEY = "offline-query-restored";
+  reply = success;
+  const restored = await plan();
+  await documentIndexingSettled();
+  assert.equal(restored.data[0].semantic.indexed, 2);
+  assert.equal(restored.indexing.failed, null);
+  assert.equal(requests.length, 1);
+  assert.equal((await searchKnowledge({ query: "dock", topK: 4 })).diagnostics.semantic, "ready");
+  assert.deepEqual(requests[1].input, ["dock"]);
+});
+
+for (const refused of [false, true]) {
+  test(`a late ${refused ? "refusal" : "response"} cannot displace indexing queued for a replacement key`, async () => {
+    process.env.OPENAI_API_KEY = "offline-retiring-" + refused;
+    await document();
+    reply = request => {
+      if (requests.length > 1) return success(request);
+      process.env.OPENAI_API_KEY = "offline-new-" + refused;
+      scheduleDocumentIndexing();
+      return refused ? Response.json({ error: { message: "Invalid API key" } }, { status: 401 }) : widthReply(1536)(request);
+    };
+    await index();
+    assert.deepEqual(requests.map(row => row.auth), ["Bearer offline-retiring-" + refused, "Bearer offline-new-" + refused]);
+    const orchard = await db.documentChunk.findFirstOrThrow({ where: { text: { contains: "orchard" } } });
+    assert.equal(decodeDocumentVector(orchard.vector)?.[1], 1);
+  });
+}
+
+test("a model refusal on a replacement key suspends the rebuild prompt until the original connection returns", async () => {
+  await select(gateway);
+  const doc = await document();
+  await saveKnowledgeEntry({ key: "west", value: "harbor hours" });
+  await index();
+  reply = widthReply(4);
+  await embedTextsWithModel(["measure"]);
+  const { embeddingChange: change } = await plan();
+  const original = process.env.RIA_MODEL_GATEWAYS!;
+  const [connection] = JSON.parse(original);
+  requests.length = 0;
+  try {
+    process.env.RIA_MODEL_GATEWAYS = JSON.stringify([{ ...connection, apiKey: "offline-no-access", revision: "v2" }]);
+    reply = () => Response.json({ error: { code: "model_not_found", message: "You do not have access to this model." } }, { status: 404 });
+    const refused = await embedTextsWithModel(["query"]);
+    assert.ok(refused.error);
+    assert.equal(refused.superseded, undefined);
+    assert.equal(requests.length, 1);
+    const blocked = await plan();
+    assert.equal(blocked.embeddingChange, undefined);
+    assert.equal(blocked.indexing.failure?.fix, "models");
+    assert.equal(blocked.data[0].semantic.modelRef, null);
+    await assert.rejects(indexDocumentEmbeddings(doc.id, doc.contentHash, gateway), { code: "CONFIGURATION_ERROR", details: { fix: "models" } });
+    const expired = await confirmRebuild(change);
+    assert.equal(expired.status, 503);
+    assert.equal((await expired.json()).error.details.fix, "models");
+    await documentIndexingSettled();
+    assert.equal(await db.documentChunk.count({ where: { vector: { not: null } } }), 2);
+    assert.deepEqual((await db.memory.findFirstOrThrow()).embedding, vector(3));
+    assert.deepEqual((await getModelPreferences()).embedding, gateway);
+    const found = await searchKnowledge({ query: "harbor", topK: 4 });
+    assert.equal(found.diagnostics.semanticCandidates, 0);
+    assert.equal(found.results.find(row => row.source === "document")?.reference?.snippet, "harbor rules");
+    assert.equal(found.results.find(row => row.source === "entry")?.title, "west");
+    assert.equal(requests.length, 1);
+  } finally { process.env.RIA_MODEL_GATEWAYS = original; }
+  const restored = await plan();
+  assert.deepEqual(restored.embeddingChange, change);
+  assert.equal(restored.indexing.failed, null);
+  assert.equal(requests.length, 1);
+  reply = widthReply(4);
+  assert.equal((await confirmRebuild(change)).status, 200);
+  await documentIndexingSettled();
+  assert.equal(documentIndexingStatus().failed, null);
+  assert.deepEqual((await db.memory.findFirstOrThrow()).embedding, vector(4));
+});
+
+test("verification cannot start work on a different selection or approve a dimension change", async () => {
+  await select(gateway);
+  await document();
+  await db.memory.create({ data: { key: "west", value: "harbor hours" } });
+  assert.equal((await verifyEmbedding(small)).status, 200);
+  await documentIndexingSettled();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, official);
+  await index();
+  reply = widthReply(4);
+  await embedTextsWithModel(["measure"]);
+  const change = await pendingEmbeddingChange();
+  assert.equal(change?.change.entries, 1);
+  assert.equal(change?.change.documents, 1);
+  requests.length = 0;
+  assert.equal((await verifyEmbedding(gateway)).status, 200);
+  await documentIndexingSettled();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, baseURL + "/embeddings");
+  assert.deepEqual(await pendingEmbeddingChange(), change);
+});
+
+test("only a successful explicit verification resumes refused indexing on the same credential", async () => {
+  process.env.OPENAI_API_KEY = "offline-verify";
+  const doc = await document();
+  reply = () => Response.json({ error: { code: "model_access_denied", message: "This model is unavailable." } }, { status: 403 });
+  scheduleDocumentIndexing();
+  await documentIndexingSettled();
+  assert.equal(documentIndexingStatus().failure?.fix, "models");
+  assert.equal(requests.length, 1);
+  reply = () => Response.json({ error: { message: "busy" } }, { status: 503 });
+  assert.equal((await verifyEmbedding(small)).ok, false);
+  await documentIndexingSettled();
+  assert.equal((await plan()).indexing.failure?.fix, "models");
+  assert.equal(requests.length, 2);
+  reply = success;
+  assert.equal((await verifyEmbedding(small)).status, 200);
+  await documentIndexingSettled();
+  assert.equal(documentIndexingStatus().failed, null);
+  assert.equal((await semanticCoverage([doc.id])).counts.get(doc.id), 2);
+  assert.equal(requests.length, 4);
+  assert.deepEqual(requests[2].input, requests[1].input);
+  assert.deepEqual(requests[3].input, requests[0].input);
+  assert.ok(requests[2].input.every(text => !text.includes("harbor") && !text.includes("orchard")));
+  assert.equal(await db.modelRequest.count({ where: { mode: "embedding" } }), 4);
+});
+
+test("a successful verification supersedes a delayed refusal while indexing with the same key", async () => {
+  process.env.OPENAI_API_KEY = "offline-concurrent-verify";
+  const doc = await document();
+  let verified: number | undefined;
+  reply = async request => {
+    if (requests.length !== 1) return success(request);
+    verified = (await verifyEmbedding(small)).status;
+    return Response.json({ error: { code: "invalid_api_key", message: "Invalid API key" } }, { status: 401 });
+  };
+  await index();
+  assert.equal(verified, 200);
+  assert.equal(requests.length, 3);
+  assert.deepEqual(requests[2].input, requests[0].input);
+  assert.equal((await semanticCoverage([doc.id])).counts.get(doc.id), 2);
+});
 
 test("a gateway returning a new width cannot score old entries or report document search as ready", async () => {
   await select(gateway);
@@ -382,6 +660,90 @@ test("an entry save checks the selection again when publishing an already prepar
   const fields = await db.$transaction(tx => entryEmbeddingFields(tx, null, "hours", prepared));
   assert.equal(fields.embeddingModelProvider, null);
   assert.equal(fields.embeddingModelId, null);
+});
+
+function replaceGatewayKey(t: TestContext) {
+  const original = process.env.RIA_MODEL_GATEWAYS!;
+  const [connection] = JSON.parse(original);
+  t.after(() => { process.env.RIA_MODEL_GATEWAYS = original; });
+  process.env.RIA_MODEL_GATEWAYS = JSON.stringify([{ ...connection, apiKey: "offline-replacement", revision: "v2" }]);
+}
+
+for (const destination of ["dimensions", "entry", "document"] as const) {
+  test(`changing credentials between settlement and ${destination} publication retires the old response`, async t => {
+    await select(gateway);
+    await saveKnowledgeEntry({ key: "indexed", value: "unchanged" });
+    const previous = await embeddingTargetSpace();
+    const doc = destination === "document" ? await document() : null;
+    if (!doc) await db.memory.create({ data: { key: "stale", value: "pending", embedding: vector(1536),
+      embeddingModelProvider: small.providerId, embeddingModelId: small.modelId } });
+    await db.modelRequest.deleteMany();
+    requests.length = 0;
+    const transaction = db.$transaction;
+    t.after(() => { db.$transaction = transaction; });
+    let rotated = false;
+    reply = request => {
+      // Change the account at the first write after the attempt settled.
+      // No ordering assumption about the provider's HTTP callbacks is needed.
+      db.$transaction = (async (write: (tx: Prisma.TransactionClient) => Promise<unknown>) => {
+        if (await db.modelRequest.count({ where: { mode: "embedding", status: "success" } })) {
+          db.$transaction = transaction;
+          replaceGatewayKey(t);
+          rotated = true;
+        }
+        return transaction.call(db, write);
+      }) as typeof transaction;
+      return destination === "dimensions" ? widthReply(4)(request) : success(request);
+    };
+    if (doc) {
+      await assert.rejects(indexDocumentEmbeddings(doc.id, doc.contentHash, gateway), { code: "CONFLICT" });
+      assert.equal(await db.documentChunk.count({ where: { vector: { not: null } } }), 0);
+    } else {
+      const result = await reindexStaleEmbeddings();
+      assert.equal(result.reindexed, 0);
+      assert.equal(result.remaining, 1);
+      assert.equal(result.error, undefined);
+      assert.equal((await db.memory.findUniqueOrThrow({ where: { key: "stale" } })).embeddingModelProvider, small.providerId);
+    }
+    assert.ok(rotated);
+    assert.equal(requests.length, 1);
+    assert.deepEqual(await embeddingTargetSpace(), previous);
+    assert.equal(await pendingEmbeddingChange(), undefined);
+    assert.deepEqual((await db.memory.findUniqueOrThrow({ where: { key: "indexed" } })).embedding, vector(3));
+    reply = success;
+    await index();
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].auth, "Bearer offline-replacement");
+  });
+}
+
+async function embeddingTargetSpace() {
+  return (await getModelPreferences()).library.find(row => row.providerId === gateway.providerId)?.embeddingSpace;
+}
+
+test("a changed key retires a prepared entry without exposing its credential or clearing prior vectors", async t => {
+  await select(gateway);
+  const prepared = await embedEntry("harbor", "hours");
+  const { credentialRevision } = await import("@/lib/models/catalog-snapshot");
+  assert.ok(prepared.embedding);
+  assert.equal(JSON.stringify(prepared).includes(credentialRevision(gateway.providerId)!), false);
+  replaceGatewayKey(t);
+  const fields = await db.$transaction(tx => entryEmbeddingFields(tx, null, "hours", prepared));
+  assert.equal(fields.embeddingModelProvider, null);
+  const earlier = { value: "hours", embedding: vector(1536), embeddingModelId: small.modelId, embeddingModelProvider: small.providerId };
+  assert.deepEqual(await db.$transaction(tx => entryEmbeddingFields(tx, earlier, "hours", prepared)), {});
+});
+
+test("a credential change during write authorization preserves the text without publishing the retired embedding", async t => {
+  await select(gateway);
+  const saved = await saveKnowledgeEntry({ key: "harbor", value: "new hours" }, {
+    async writeRefusal() { replaceGatewayKey(t); return null; },
+  });
+  assert.equal(saved.value, "new hours");
+  assert.equal(saved.embedding, null);
+  assert.equal(saved.embeddingModelProvider, null);
+  assert.equal(saved.embeddingModelId, null);
+  assert.equal(requests.length, 1);
 });
 
 test("reselecting a model during a stale-entry scan retires that batch before submission", async t => {

@@ -15,22 +15,32 @@ export async function embedEntry(key: string, value: string, access?: { signal?:
   return { ...result, embedding: entryVector(result.embedding) };
 }
 
+const emptyEmbedding = { embedding: Prisma.DbNull, embeddingModelId: null, embeddingModelProvider: null };
+
+/** A text edit invalidates its previous vector even if a new request was superseded. */
+export function withoutNewEmbedding(current: Pick<Memory, "value" | "embedding"> | null, value: string): Partial<typeof emptyEmbedding> {
+  return current?.value === value && entryVector(current.embedding) ? {} : emptyEmbedding;
+}
+
 export async function entryEmbeddingFields(
   tx: Prisma.TransactionClient,
   current: Pick<Memory, "value" | "embedding" | "embeddingModelId" | "embeddingModelProvider"> | null,
   value: string,
-  { embedding, modelRef, revision, superseded }: Awaited<ReturnType<typeof embedEntry>>,
+  { embedding, modelRef, revision, superseded, connectionCurrent }: Awaited<ReturnType<typeof embedEntry>>,
 ) {
   // A rebuild or a selection change can finish while this save is in
   // flight. Keep the text, but publish only the current model's evidence.
-  const previous = current?.value === value && entryVector(current.embedding) ? current : null;
-  const settings = previous || embedding ? await readPreferences(tx) : null;
-  const selected = settings && libraryModel(settings, "embedding", settings.embedding);
-  const obsolete = superseded || (revision && selected?.embeddingSpace?.revision !== revision);
-  if (previous && (obsolete || (selected && selected.providerId === previous.embeddingModelProvider && selected.modelId === previous.embeddingModelId))) return {};
-  if (obsolete || !embedding || !selected || (selected.embeddingSpace?.dimensions && selected.embeddingSpace.dimensions !== embedding.length)
+  if (!embedding || superseded) return withoutNewEmbedding(current, value);
+  const settings = await readPreferences(tx);
+  const selected = libraryModel(settings, "embedding", settings.embedding);
+  if (connectionCurrent?.() === false || (revision && selected?.embeddingSpace?.revision !== revision)) return withoutNewEmbedding(current, value);
+  // Saving unchanged text while a replacement key or model is refused must
+  // keep its last usable vector. An edit still invalidates that evidence.
+  if (current?.value === value && selected && selected.providerId === current.embeddingModelProvider
+    && selected.modelId === current.embeddingModelId && entryVector(current.embedding)) return {};
+  if (!selected || (selected.embeddingSpace?.dimensions && selected.embeddingSpace.dimensions !== embedding.length)
     || selected.providerId !== modelRef?.providerId || selected.modelId !== modelRef.modelId) {
-    return { embedding: Prisma.DbNull, embeddingModelId: null, embeddingModelProvider: null };
+    return emptyEmbedding;
   }
   return {
     embedding, embeddingModelId: selected.modelId, embeddingModelProvider: selected.providerId,

@@ -380,8 +380,11 @@ test("a candidate stays a candidate until it is written by hand", async () => {
   assert.equal(accepted.source, "manual");
 });
 
-test("a rebuild reaches a memory older than one pass of rows", async () => {
+test("a rebuild reaches a memory older than one pass of rows", async t => {
   const smoke = process.env.DESKTOP_SMOKE_TEST;
+  const key = process.env.OPENROUTER_API_KEY;
+  process.env.OPENROUTER_API_KEY = "";
+  const calls = t.mock.method(globalThis, "fetch", () => assert.fail("Offline indexing must stay local"));
   process.env.DESKTOP_SMOKE_TEST = "1";
   try {
     await seedEmbeddingPreference();
@@ -410,7 +413,10 @@ test("a rebuild reaches a memory older than one pass of rows", async () => {
     const stored = await db.memory.findUnique({ where: { id: stale.id } });
     assert.equal(stored.embeddingModelId, EMBEDDING_REF.modelId);
     assert.ok(Array.isArray(stored.embedding), "the row is embedded again");
+    assert.equal(calls.mock.callCount(), 0);
   } finally {
+    if (key === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = key;
     if (smoke === undefined) delete process.env.DESKTOP_SMOKE_TEST;
     else process.env.DESKTOP_SMOKE_TEST = smoke;
   }

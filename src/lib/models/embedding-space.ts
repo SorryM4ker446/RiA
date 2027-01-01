@@ -6,8 +6,9 @@ import { db } from "@/db";
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { getModelProvider } from "./providers";
-import { libraryModel, modelRefKey, modelRefSchema, type ModelLibraryItem, type ModelPreferences, type ModelRef } from "./preferences-schema";
-import { readPreferences, saveEmbeddingSpace, withModelSettingsLock } from "./preferences";
+import { libraryModel, modelAccessIssue, modelRefKey, modelRefSchema, savedLibraryModel, type ModelLibraryItem, type ModelPreferences, type ModelRef } from "./preferences-schema";
+import { modelForCall, readPreferences, saveEmbeddingSpace, withModelSettingsLock } from "./preferences";
+import { modelAccessError } from "./provider-errors";
 
 export const embeddingRebuildSchema = modelRefSchema.extend({
   dimensions: z.number().int().positive().max(16_384),
@@ -16,9 +17,16 @@ export const embeddingRebuildSchema = modelRefSchema.extend({
 type Space = z.infer<typeof embeddingRebuildSchema>;
 type Selection = NonNullable<ModelLibraryItem["embeddingSpace"]>;
 
-function selected(settings: ModelPreferences, ref: ModelRef) {
-  return settings.embedding && modelRefKey(settings.embedding) === modelRefKey(ref)
-    ? libraryModel(settings, "embedding", ref) : undefined;
+export function embeddingAccessError(settings: ModelPreferences) {
+  const ref = settings.embedding;
+  const reason = modelAccessIssue(savedLibraryModel(settings, "embedding", ref), "embedding");
+  if (ref && reason) return modelAccessError(reason, ref);
+}
+
+function selected(settings: ModelPreferences, ref: ModelRef, requireAccess = false) {
+  // Losing the connection also invalidates an open rebuild confirmation.
+  if (!settings.embedding || modelRefKey(settings.embedding) !== modelRefKey(ref) || savedLibraryModel(settings, "embedding", ref)?.unconfigured) return;
+  return requireAccess ? modelForCall(settings, "embedding", ref) : libraryModel(settings, "embedding", ref);
 }
 
 function mismatched(space: Space) {
@@ -45,16 +53,16 @@ async function affected(tx: Prisma.TransactionClient, space: Space) {
 
 /** Capture the selection before preparing work. Older workspaces need one
  * shared revision for their first concurrent requests. */
-export async function embeddingTarget(signal?: AbortSignal) {
+export async function embeddingTarget(signal?: AbortSignal, { requireAccess = false } = {}) {
   const settings = await readPreferences(db);
   const model = settings.embedding;
-  const item = libraryModel(settings, "embedding", model);
+  const item = model && selected(settings, model, requireAccess);
   if (!model || !item) return null;
   if (item.embeddingSpace) return { model, space: item.embeddingSpace };
   return withModelSettingsLock(() => db.$transaction(async tx => {
     signal?.throwIfAborted();
     const current = await readPreferences(tx);
-    const selectedModel = selected(current, model);
+    const selectedModel = selected(current, model, requireAccess);
     if (!selectedModel) return null;
     const space: Selection = selectedModel.embeddingSpace ?? { revision: randomUUID() };
     if (!selectedModel.embeddingSpace) await saveEmbeddingSpace(tx, current, space);
@@ -64,12 +72,12 @@ export async function embeddingTarget(signal?: AbortSignal) {
 }
 
 /** A response started against the previous space cannot roll back a newer observation. */
-export async function observeEmbeddingSpace(ref: ModelRef, dimensions: number, expected: Selection, signal?: AbortSignal) {
+export async function observeEmbeddingSpace(ref: ModelRef, dimensions: number, expected: Selection, connectionCurrent: () => boolean, signal?: AbortSignal) {
   return withModelSettingsLock(() => db.$transaction(async tx => {
     signal?.throwIfAborted();
     const settings = await readPreferences(tx);
     const previous = selected(settings, ref)?.embeddingSpace;
-    if (previous?.revision !== expected.revision) return;
+    if (previous?.revision !== expected.revision || !connectionCurrent()) return;
     if (previous.dimensions === dimensions) return previous.revision;
     // Concurrent first measurements may agree. A different late result
     // cannot revise a width that was unknown at the time of submission.
@@ -80,8 +88,10 @@ export async function observeEmbeddingSpace(ref: ModelRef, dimensions: number, e
     // a first measurement from a real change, without erasing any vectors.
     const change = await affected(tx, space);
     signal?.throwIfAborted();
+    if (!connectionCurrent()) return;
     await saveEmbeddingSpace(tx, settings, { dimensions, revision: space.revision, ...(change && { review: true }) });
     signal?.throwIfAborted();
+    if (!connectionCurrent()) throw new ApiError({ code: "CONFLICT", message: t("server.documents.embeddingChanged") });
     return revision;
   }));
 }
@@ -89,8 +99,8 @@ export async function observeEmbeddingSpace(ref: ModelRef, dimensions: number, e
 export async function pendingEmbeddingChange() {
   const settings = await readPreferences(db);
   const ref = settings.embedding;
-  const space = ref && libraryModel(settings, "embedding", ref)?.embeddingSpace;
-  if (!ref || !space?.review || !space.dimensions || !getModelProvider(ref.providerId).isConfigured()) return;
+  const space = ref && selected(settings, ref)?.embeddingSpace;
+  if (!ref || !space?.review || !space.dimensions) return;
   const { dimensions, revision } = space;
   return affected(db, { ...ref, dimensions, revision });
 }
@@ -100,10 +110,10 @@ export async function prepareEmbeddingRebuild(space: Space, signal?: AbortSignal
   return withModelSettingsLock(() => db.$transaction(async tx => {
     signal?.throwIfAborted();
     const settings = await readPreferences(tx);
-    const item = selected(settings, space);
+    const item = selected(settings, space, true);
     const current = item?.embeddingSpace;
     const pending = current?.review && current.revision === space.revision && current.dimensions === space.dimensions
-      && getModelProvider(space.providerId).isConfigured() && await affected(tx, space);
+      && await affected(tx, space);
     if (!item || !pending) {
       throw new ApiError({ code: "CONFLICT", message: t("server.documents.embeddingChanged") });
     }

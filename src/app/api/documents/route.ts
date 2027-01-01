@@ -26,7 +26,11 @@ async function GETHandler(req: NextRequest) {
     const ocr = await documentOcrProgress(data.map(document => document.id));
     const owners = new Map((await db.knowledgeFolderFile.findMany({ where: { documentId: { in: data.map(document => document.id) } }, select: { documentId: true, folder: { select: { id: true, label: true } } } })).map(row => [row.documentId!, row.folder]));
     await resumeDocumentOcr();
-    resumeDocumentIndexing(!pending && Boolean(coverage.modelRef) && (data.some(document => (coverage.counts.get(document.id) ?? 0) < document._count.chunks || document.indexVersion !== DOCUMENT_INDEX_VERSION) || (await staleEmbeddingSummary()).stale > 0));
+    const incomplete = !pending && Boolean(coverage.modelRef) && (
+      data.some(document => (coverage.counts.get(document.id) ?? 0) < document._count.chunks || document.indexVersion !== DOCUMENT_INDEX_VERSION)
+      || (await staleEmbeddingSummary()).stale > 0
+    );
+    resumeDocumentIndexing(incomplete, coverage.accessError);
     return Response.json({ indexing: documentIndexingStatus(), embeddingChange: pending?.change, data: data.map(document => ({ ...document, semantic: {
       dimensionMismatch: pending?.counts.get(document.id),
       modelRef: coverage.modelRef, indexed: coverage.counts.get(document.id) ?? 0, total: document._count.chunks, lexicalCurrent: document.indexVersion === DOCUMENT_INDEX_VERSION,

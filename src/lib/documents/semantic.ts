@@ -1,12 +1,12 @@
 import { db } from "@/db";
 import { Prisma } from "@prisma/client";
 import { embedTextsWithModel } from "@/lib/ai/embedding";
-import { embeddingTarget } from "@/lib/models/embedding-space";
+import { embeddingAccessError, embeddingTarget } from "@/lib/models/embedding-space";
 import { readPreferences } from "@/lib/models/preferences";
 import { getModelProvider } from "@/lib/models/providers";
 import { libraryModel, type ModelRef } from "@/lib/models/preferences-schema";
 import { ApiError } from "@/lib/server/api-error";
-import { describeProviderFailure, providerNameOf, providerStatusOf } from "@/lib/models/provider-errors";
+import { describeProviderFailure, providerAccessFailure, providerNameOf, providerStatusOf } from "@/lib/models/provider-errors";
 import { documentEmbeddingText } from "@/lib/documents/lexical";
 import { hashDocumentContent } from "@/lib/documents/chunks";
 import { encodeDocumentVector, MAX_VECTOR_DIMENSIONS } from "@/lib/documents/vectors";
@@ -19,16 +19,16 @@ export function validDocumentVector(value: unknown): number[] | null {
   if (!Array.isArray(value) || !value.length || value.length > MAX_VECTOR_DIMENSIONS || value.some(item => typeof item !== "number" || !Number.isFinite(item))) return null;
   return value.some(item => item !== 0) ? value as number[] : null;
 }
-export async function selectedDocumentEmbeddingModel(tx: Prisma.TransactionClient = db): Promise<ModelRef | null> {
+export async function documentEmbeddingState(tx: Prisma.TransactionClient = db) {
   const settings = await readPreferences(tx);
   const ref = settings.embedding;
-  return ref && getModelProvider(ref.providerId).isConfigured() && libraryModel(settings, "embedding", ref) ? ref : null;
+  const modelRef = ref && getModelProvider(ref.providerId).isConfigured() && libraryModel(settings, "embedding", ref) ? ref : null;
+  return { modelRef, accessError: modelRef ? undefined : embeddingAccessError(settings) };
 }
-/** A query or batch must retain the revision it started preparing against. */
-export async function documentEmbeddingTarget(signal?: AbortSignal) {
-  const target = await embeddingTarget(signal);
-  return target && getModelProvider(target.model.providerId).isConfigured() ? target : null;
+export async function selectedDocumentEmbeddingModel(tx: Prisma.TransactionClient = db): Promise<ModelRef | null> {
+  return (await documentEmbeddingState(tx)).modelRef;
 }
+export { embeddingTarget as documentEmbeddingTarget };
 /**
  * Loads the chosen model's vectors into the search index ahead of the first
  * search, which otherwise waits for it: seconds for a library of a hundred
@@ -46,10 +46,10 @@ export async function warmDocumentSearch() {
  * actual vector and its contextual hash, rather than from non-empty columns.
  */
 export async function semanticCoverage(ids: string[], observed?: ModelRef & { dimensions: number }) {
-  const modelRef = await selectedDocumentEmbeddingModel();
+  const { modelRef, accessError } = await documentEmbeddingState();
   const counts = new Map<string, number>();
   const details = new Map<string, { stale: number; differentModel: number; invalid: number }>();
-  if (!modelRef || !ids.length) return { modelRef, counts, details };
+  if (!modelRef || !ids.length) return { modelRef, counts, details, accessError };
   const wanted = new Set(ids);
   const dimensions = observed?.providerId === modelRef.providerId && observed.modelId === modelRef.modelId ? observed.dimensions : undefined;
   for (const [id, coverage] of await documentVectorCoverage(modelRef, undefined, dimensions)) {
@@ -118,7 +118,7 @@ export async function indexDocumentEmbeddings(id: string, expectedHash: string, 
   activeIndexes.add(id);
   try {
     signal?.throwIfAborted();
-    const target = await documentEmbeddingTarget(signal);
+    const target = await embeddingTarget(signal, { requireAccess: true });
     if (!target) throw new ApiError({ code: "CONFIGURATION_ERROR", message: t("server.documents.chooseEmbedding") });
     const modelRef = target.model;
     if (modelRef.providerId !== expectedModel.providerId || modelRef.modelId !== expectedModel.modelId) throw new ApiError({ code: "CONFLICT", message: t("server.documents.embeddingChanged") });
@@ -141,7 +141,7 @@ export async function indexDocumentEmbeddings(id: string, expectedHash: string, 
     signal?.throwIfAborted();
     if (result.superseded) throw new ApiError({ code: "CONFLICT", message: t("server.documents.embeddingChanged") });
     // A provider that refused says why: a rejected key or a dropped model is a setting to fix.
-    if (!result.modelRef && providerStatusOf(result.error) !== undefined && !timeout.aborted) throw describeProviderFailure(result.error, providerNameOf(modelRef.providerId));
+    if (!result.modelRef && (providerStatusOf(result.error) !== undefined || providerAccessFailure(result.error)) && !timeout.aborted) throw describeProviderFailure(result.error, providerNameOf(modelRef.providerId));
     if (timeout.aborted) throw new ApiError({ code: "TIMEOUT", message: t("server.documents.embeddingTimeout") });
     const vectors = result.embeddings.map(encodeDocumentVector).filter(vector => vector !== null);
     const width = vectors[0]?.byteLength;
@@ -151,7 +151,7 @@ export async function indexDocumentEmbeddings(id: string, expectedHash: string, 
       signal?.throwIfAborted();
       const settings = await readPreferences(tx);
       const selected = libraryModel(settings, "embedding", settings.embedding);
-      if (selected?.providerId !== modelRef.providerId || selected.modelId !== modelRef.modelId || !getModelProvider(modelRef.providerId).isConfigured()
+      if (result.connectionCurrent?.() === false || selected?.providerId !== modelRef.providerId || selected.modelId !== modelRef.modelId || !getModelProvider(modelRef.providerId).isConfigured()
         || selected.embeddingSpace?.revision !== (result.revision ?? target.space.revision)
         || (width && selected.embeddingSpace?.dimensions && selected.embeddingSpace.dimensions * 4 !== width)) throw new ApiError({ code: "CONFLICT", message: t("server.documents.embeddingChanged") });
       if (result.modelRef?.providerId !== modelRef.providerId || result.modelRef.modelId !== modelRef.modelId) throw new ApiError({ code: "UPSTREAM_FAILED", message: t("server.documents.embeddingFailed") });
@@ -179,6 +179,7 @@ export async function indexDocumentEmbeddings(id: string, expectedHash: string, 
       await tx.documentVectorBatch.delete({ where: { documentId: id } });
       const updated = await tx.knowledgeDocument.findUniqueOrThrow({ where: { id }, select: { vectorRevision: true } });
       signal?.throwIfAborted();
+      if (result.connectionCurrent?.() === false) throw new ApiError({ code: "CONFLICT", message: t("server.documents.embeddingChanged") });
       return updated.vectorRevision;
     });
     // A different dimension needs a fresh block. Its new revision forces a

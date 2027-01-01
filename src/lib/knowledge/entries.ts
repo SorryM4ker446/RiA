@@ -1,6 +1,6 @@
 import { db } from "@/db";
 import { checkedWrite, type WriteAccess } from "@/db/checked-write";
-import { embedEntry, entryEmbeddingFields } from "./entry-embedding";
+import { embedEntry, entryEmbeddingFields, withoutNewEmbedding } from "./entry-embedding";
 import { getEntrySearchCandidates, LOOKUP_ENTRY_POLICY, rankByScore } from "@/lib/knowledge/entry-retrieval";
 import { recordWorkspaceEvent } from "@/lib/activity/events";
 import { ApiError } from "@/lib/server/api-error";
@@ -67,8 +67,10 @@ export async function saveKnowledgeEntry(input: SaveEntryInput, access?: EntryAc
     }
     const fields = !confirmed && existing?.confirmed ? {} : await entryEmbeddingFields(tx, existing, normalizedValue, embedded);
     return { key, existing, fields };
-  }, async (tx, { key, existing, fields }) => {
+  }, async (tx, { key, existing, fields: prepared }) => {
     if (!confirmed && existing?.confirmed) return existing;
+    // The permission check can await other work after the fields were prepared.
+    const fields = embedded.connectionCurrent?.() === false ? withoutNewEmbedding(existing, normalizedValue) : prepared;
     const saved = await tx.memory.upsert({
       where: { key },
       update: {

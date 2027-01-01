@@ -3,6 +3,7 @@ import { db } from "@/db";
 import { embedTextsWithModel } from "@/lib/ai/embedding";
 import { embeddingTarget } from "@/lib/models/embedding-space";
 import { readPreferences } from "@/lib/models/preferences";
+import { providerAccessFailure } from "@/lib/models/providers/access-failure";
 import { libraryModel, modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
@@ -50,7 +51,10 @@ const missingVectors = () => new ApiError({ code: "UPSTREAM_FAILED", message: t(
 
 export async function reindexStaleEmbeddings(): Promise<{ reindexed: number; remaining: number; embedding: string | null; error?: unknown }> {
   const selection = await embeddingTarget();
-  if (!selection) return { reindexed: 0, remaining: await db.memory.count(), embedding: null };
+  if (!selection) {
+    const { stale, embedding } = await staleEmbeddingSummary();
+    return { reindexed: 0, remaining: stale, embedding };
+  }
   const ref = selection.model;
   const expected = { ...ref, revision: selection.space.revision };
   const target = modelRefKey(ref);
@@ -65,12 +69,18 @@ export async function reindexStaleEmbeddings(): Promise<{ reindexed: number; rem
       select: { id: true, key: true, value: true, embeddingModelId: true, embeddingModelProvider: true },
     });
     if (!batch.length) break;
-    const { embeddings, modelRef, error, revision, superseded } = await embedTextsWithModel(batch.map(row => `${row.key} ${row.value}`), undefined, expected);
-    if (superseded) break;
+    const { embeddings, modelRef, error, revision, superseded, connectionCurrent } = await embedTextsWithModel(
+      batch.map(row => `${row.key} ${row.value}`), undefined, expected);
+    if (superseded || connectionCurrent?.() === false) break;
+    // A refusal belongs to the requested credential or model, not the
+    // existing rows. They remain valid if the user restores that selection.
+    if (providerAccessFailure(error)) { failure = error; break; }
+    const changed = new Error("Embedding connection changed during publication");
     const committed = await db.$transaction(async tx => {
       const settings = await readPreferences(tx);
       const selected = libraryModel(settings, "embedding", settings.embedding);
-      if (!selected || modelRefKey(selected) !== target || selected.embeddingSpace?.revision !== (revision ?? expected.revision)) return;
+      if (!selected || modelRefKey(selected) !== target || selected.embeddingSpace?.revision !== (revision ?? expected.revision)
+        || connectionCurrent?.() === false) return;
       const dimensions = selected.embeddingSpace?.dimensions;
       if (dimensions && embeddings.some(vector => vector && dimensions !== vector.length)) return;
       if (modelRef && modelRefKey(modelRef) !== target) return { indexed: 0, failed: true };
@@ -88,8 +98,9 @@ export async function reindexStaleEmbeddings(): Promise<{ reindexed: number; rem
         if (embedding) indexed += count;
         else if (count) failed = true;
       }
+      if (connectionCurrent?.() === false) throw changed;
       return { indexed, failed };
-    });
+    }).catch(error => { if (error !== changed) throw error; });
     if (!committed) break;
     if (revision) expected.revision = revision;
     reindexed += committed.indexed;
