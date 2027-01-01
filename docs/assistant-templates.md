@@ -27,7 +27,9 @@ Open **Assistant templates** from the sidebar. **New template**, **Edit** and **
 
 You can store up to 50 custom templates in addition to the defaults. Editing and deleting work the same way for both kinds. Deletion asks for confirmation. **Restore defaults** brings back deleted defaults and preserves edits to the remaining ones.
 
-A template stores its name, description, instructions, optional chat model, selected tools, knowledge topics and long-term memory switch. Without a bound model it follows the conversation's model. A bound model must be among the chat models in **My models**. After removing that model, update the conversation's template or detach it before continuing.
+A template stores its name, description, instructions, optional chat model, selected tools, knowledge topics and long-term memory switch. Without a bound model it follows the conversation's model. Choose a usable chat model from **My models** for a new binding.
+
+If a provider refuses access, you can still edit the template and keep its existing model. RiA checks access when applying the template or starting a reply. [Restore access](model-usage.md#after-changing-an-api-key) or select a different model. To change an existing conversation, apply the updated template or detach it. The [template store](../src/lib/assistants/store.ts) checks new bindings separately from unchanged ones.
 
 **New conversation** saves a snapshot of the configuration and uses the template name as the default title. Use the conversation title menu to apply a template to an existing chat. Changing templates updates an automatic title that still matches a placeholder or the old template name. A user-chosen title takes precedence. A [task's conversation](tasks.md) always uses the **General assistant**.
 

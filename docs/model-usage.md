@@ -8,11 +8,9 @@
 | How much space the latest input used | The [context ring](context-management.md#usage-indicator) in the chat composer |
 | Spending limits for automatic tasks | **Settings → Automation & notifications → Background task rules** |
 
-In **Settings → Models**, choose a provider, browse the catalog and add the models you want to **My models**. Only saved models can be selected or called. The first chat model or image model that can generate from text fills an empty default for that mode. Later additions leave existing choices alone. Select an embedding model separately. A conversation remembers its mode and model choices across desktop restarts.
+In **Settings → Models**, choose a provider, browse the catalog and add the models you want to **My models**. Save a model before selecting it for regular use. You can test a connection with a model ID before adding it. The first available chat or text-to-image model you add fills an empty default for that mode. Later additions leave existing choices alone. Select an embedding model separately. A conversation remembers its mode and model choices across desktop restarts.
 
-Search by provider name or ID. OpenRouter, OpenAI and Anthropic require an API key to browse. Without one, their catalog categories return no rows and make no upstream requests, including forced refreshes. DeepSeek can still show cached models and attempt a catalog read without a key. All providers require credentials for generation. Existing catalog snapshots are hidden but
-retained, so configuring a key restores normal cache and refresh behavior. Saved
-library entries and model preferences are preserved.
+Search by provider name or ID. OpenRouter, OpenAI and Anthropic require an API key to browse. DeepSeek can show a public listing without a key. Each provider requires a key for generation.
 
 A model reached through OpenRouter and the same model reached directly are separate entries. Each uses that provider's credentials, availability and prices. Check the provider when choosing a default, fallback or rate.
 
@@ -20,7 +18,18 @@ Catalogs are cached for 24 hours per provider and category. Search covers the lo
 
 A delisted model keeps its library entry, history and media recipes. Removing a model clears matching defaults and fallbacks. An active request can finish while removal waits. Before using a conversation that still names the removed model, select another one. See [model catalog maintenance](model-catalog.md) for capability changes and older entries.
 
-OpenRouter image models aggregate capabilities across providers. When a user adds an image-generation model, the app also requests its official per-endpoint records and marks reference-image support only when an endpoint advertises `input_references`. The catalog labels models that require references and disables adding models with no supported output format. Refresh the image catalog to update these restrictions for saved models. Endpoint availability and provider-specific limits can still change.
+### After changing an API key
+
+Saved models, defaults, fallbacks, prices and existing bindings stay in place. After restarting the desktop service, RiA requests fresh listings for affected categories already in use. Custom image and embedding IDs are entered manually. Refreshing a directory sends no prompts or generation samples.
+
+- **Missing key.** Configure the provider in **Settings → API keys**. Saved selections remain visible while unavailable.
+- **Unlisted model or unavailable directory.** You can still try the saved ID. Some gateways support models outside their directory.
+- **Key rejected.** A 401 or an explicit invalid-key response pauses calls using that credential across all modes.
+- **Model refused.** A specific permission or model-not-found response pauses that model for the affected use on that connection. A general 403 or 404 alone can have other causes and leaves future availability unchanged.
+
+An explicit access refusal stops retries and automatic switching. Choose another model, replace the key or verify access after the provider restores it. In **My models**, choose the affected use and confirm one potentially billable verification. RiA sends a fixed sample without your chat or files. Success clears a key rejection and confirms that use only. Other model refusals remain. An inconclusive result leaves the earlier restriction in place. A chat check needs a completed text answer. An unexpected tool request invalidates the sample even if the response also contains text. Verifying the selected embedding model can resume pending [indexing](document-knowledge.md), which can incur separate charges.
+
+OpenRouter image models aggregate capabilities across providers. RiA checks endpoint records during catalog refresh and can check again when adding a model if support is unknown. Reference images require an endpoint advertising `input_references` for the current credential. A price-only response preserves an earlier check for that credential. The catalog labels models that require references and disables adding models with no supported output format. Refresh the image catalog to update these restrictions for saved models.
 
 ## Direct connections
 
@@ -32,43 +41,46 @@ With a DeepSeek, OpenAI or Anthropic key alone, you can add a chat model and use
 - **Anthropic** uses Messages. RiA can request adaptive thinking or effort when the catalog confirms support. During a tool sequence the direct adapter can return a complete set of [signed and redacted thinking blocks](https://platform.claude.com/docs/en/build-with-claude/thinking/reference/tool-use) in order. This requires the same model, unchanged instructions, tools, preceding messages and calls, and matching results. Signatures and opaque blocks stay in memory for that request. Reopening a chat, resuming an approval or switching connections starts without them.
 - **DeepSeek** omits the effort setting when thinking is off. With thinking enabled, RiA uses automatic tool choice when it cannot force a particular tool. A request that disables tools keeps them disabled.
 
+For a proxy or offline fixture, `DEEPSEEK_BASE_URL` changes the destination for DeepSeek requests, including search. Configure the key separately. RiA [isolates the catalog and access checks](model-catalog.md#caching-and-failure) for the new address.
+
 ### Reasoning in a conversation
 
-RiA saves reasoning returned with the message so compatible tool requests can replay the information the provider requires. Workspace backups include this message data. During a reply, expand a section to read what the model shared. After [steering](conversation-management.md#changing-a-task-while-it-runs), the earlier reasoning and tool outcomes stay above your update. Later work appears below it. Hidden reasoning has no text to expand.
+Expand thinking during a reply to read the text or summary the provider shared. If the provider sends both, RiA labels each section. If the provider reports hidden reasoning alone, RiA shows its status without exposing encrypted data.
 
-`DEEPSEEK_BASE_URL` overrides the endpoint for a proxy or an offline fixture. It changes where a request goes, never what it means, and carries no credential.
+When a reply alternates between thinking, text and tool calls, the thinking panel keeps the sections in order and marks the tools used between them. The answer stays separate, including literal `<think>` examples. You can still read these sections after approving a tool or reopening the conversation. After [steering](conversation-management.md#changing-a-task-while-it-runs), earlier work stays above your update.
+
+Compatible tool steps can replay provider-specific reasoning data on the same connection. After a change of key or endpoint, ordinary conversation text and tool results remain available. RiA excludes private reasoning data tied to the previous connection, including older records with no verifiable connection. A [portable restore](workspace-backups.md) preserves what you can read and discards imported replay metadata.
 
 ## When web search is not configured
 
-RiA uses the selected chat provider's search route when available. A **Provider web search (extra cost)** badge identifies models with provider-side search. Check the tool picker for unavailable actions and their reasons. A template can also restrict which tools the model can use.
+RiA uses the selected chat provider's [search route](web-search-budget-and-quality.md) when available. The **Provider web search (extra cost)** badge marks OpenRouter `:online` models that can search automatically outside RiA's tool records. Check the tool picker for the separate `webSearch` action and reasons it may be unavailable. A template can also restrict which tools the model can use.
 
 If there is no search route, RiA leaves the search tool out of the request. A lookup that failed or was skipped is distinct from a completed search with no matches. Check the reply and its execution records before relying on current information. A **No web search this turn** notice, when recorded, stays with the saved reply.
 
-The chat model supplies the result count in its search call. RiA can still make a separate [planning call](web-search-budget-and-quality.md#limits-and-failure-handling) when a legacy tool caller omits the count. Provider limits and model call controls apply.
+The chat model supplies the result count in its search call. RiA can still make a separate [planning call](web-search-budget-and-quality.md#limits-and-failure-handling) when a legacy tool caller omits the count. Spending limits apply to the planning request and each lookup separately. For chat-based search, the estimate includes the provider prompt and search tool. For DeepSeek's standalone search endpoint, RiA uses the query and a 2,048-token output allowance for the estimate. The endpoint can return a different amount.
+
+For tool-free chat, use an [assistant template](assistant-templates.md#tools-and-permissions) with an empty tool allowlist. Choosing an individual action in the tool picker leaves automatic tools available in ordinary chats.
 
 ## Optional fallback
 
-Fallback is off by default. You can choose one different backup model per mode. Switching models and retrying a request can each incur additional charges. Open **Settings → Usage → View call details** to check which attempts were made.
+Fallback is off by default. You can choose one different backup model for chat and one for images. Embedding requests stay on the selected model. Switching models and retrying a request can each incur additional charges. Open **Settings → Usage → View call details** to check which attempts were made.
 
 - A chat request can switch before the model starts returning text, reasoning or tool input. Even a tool fragment received before the first visible preview prevents a retry or switch. The backup must support the tools and images the request needs. RiA checks the input against its [context window](context-management.md#request-budgets) and uses that model for the remaining steps of the request.
-- A chat request can switch after a missing model (404), a billing or credit limit (402), throttling (429), a server error or a connection failure. A 429 marked `insufficient_quota` skips transient retries. A fallback whose key has been cleared is skipped. Cancellation, invalid parameters, denied access and invalid credentials require a different response. Check **Settings → API keys** for a missing or rejected key.
+- After the backup takes over, each new tool step checks that the same backup is still selected and allowed. Removing it, choosing a different backup or losing access stops that step. A continuation of text cut off at the output limit stays with its original model and still requires access.
+- A chat request can switch after a billing or credit limit (402), a general 404 without a model refusal, throttling (429), a server error or a connection failure. A 429 marked `insufficient_quota` skips transient retries. A missing key, denied access, cancellation or invalid input stops the switch. RiA skips unavailable backups and rechecks permission before sending a queued request.
 - For transient failures before output, RiA can retry the same chat model up to three times while another model is available, or up to ten times otherwise. It honors a provider retry delay of up to a minute. Automatic calls under a spending ceiling skip these retries.
 - After a switch, the local service can try the compatible backup first for five minutes. If the backup cannot fit a new request, RiA can plan the request again for the selected model. A successful call to that model clears the preference early. Restarting the service clears it too.
-- RiA waits for a complete batch of tool calls and the protocol’s final response before executing local tools. A new tool ID alone cannot authorize repeating an earlier write after a retry or model switch. When the result is uncertain, review what happened before authorizing another attempt.
+- A new tool ID alone cannot authorize repeating an earlier write after a retry or model switch. When the result is uncertain, review what happened before authorizing another attempt.
 
-If a paid image request starts but returns no usable result, RiA keeps the need for confirmation when the conversation pauses for another question or approval. Older conversations can also require confirmation if the saved record does not show whether the request was sent. Check the provider’s usage before approving the same generation again.
-
-When a text answer reaches its output limit without starting a tool call, RiA can request up to three continuations and append them to the same answer. RiA reports a cut-off tool call as incomplete and never resumes its arguments as text. A continuation is a separate model call.
+When a streamed text answer reaches its output limit without starting a tool call, RiA can request up to three [continuations](../src/lib/models/continuation.ts) and append them to the same answer. RiA waits for the previous stream to close and settle its usage before opening the next call. A cut-off tool call is incomplete and its arguments cannot be continued as text.
 
 A streaming tool preview shows what the model is preparing. RiA waits for a complete response before sending local actions for approval or execution. If the connection breaks, a tool argument ends midway through its JSON, or the provider sends conflicting endings, RiA withholds the batch. Once a batch is complete, each tool still checks its own input and permissions. Independent calls with the same arguments remain separate actions.
 
-RiA rechecks access and cancellation after waiting for capacity. A local failure to record a chat attempt or confirm permission stops submission to both the selected model and its backup. Image generation also stops when permission is withdrawn.
+RiA rechecks access and cancellation after waiting for capacity. If RiA cannot create the pending chat attempt or confirm permission, it stops before sending the request to either the selected model or its backup. Image generation also stops when permission is withdrawn.
 
-Spending limits apply to each lookup. If a legacy call needs a separate planning request, that request is checked separately. For chat-based search, the estimate includes the provider prompt and search tool. For DeepSeek's standalone search endpoint, RiA uses the query and a 2,048-token output allowance for the estimate. The endpoint can return a different amount.
+An image fallback keeps the request's prompt and options. Choosing an explicit OpenAI quality, output format or mask pins the request to the selected model. For other requests, RiA can go directly to a compatible fallback if the primary cannot handle the selected references or requires an image for a text-only request. After submission, switching requires a retryable failure and a clear refusal such as [OpenRouter finding no eligible route](https://www.openrouter.ai/docs/api_reference/errors-and-debugging). A timeout, lost connection, uncertain output or reported charge stops automatic resubmission, even if a partial response lists a zero price.
 
-For tool-free chat, use an assistant template with an empty tool allowlist. Choosing an individual action in the tool picker leaves automatic tools available in ordinary chats.
-
-An image fallback keeps the request's prompt and options. Choosing an explicit OpenAI quality, output format or mask pins the request to the selected model. For other requests, RiA can go directly to a compatible fallback if the primary cannot handle the selected references or requires an image for a text-only request. After submission, switching requires a retryable failure and a clear refusal such as [OpenRouter finding no eligible route](https://www.openrouter.ai/docs/api_reference/errors-and-debugging). A timeout, lost connection, uncertain output or reported charge stops automatic resubmission, even if a partial response lists a zero price. Check provider usage before trying again. Only attempts actually made appear in usage.
+If a paid image request starts but returns no usable result, RiA keeps the need for confirmation when the conversation pauses for another question or approval. Older conversations can also require confirmation if the saved record does not show whether the request was sent. Check the provider’s usage before approving the same generation again.
 
 [Generating again from a saved media recipe](media-library.md#generate-again) is available only through `POST /api/media/:id/regenerate`. The API uses the provider and model recorded in the recipe. The desktop media library has no regeneration button.
 
@@ -86,19 +98,29 @@ Each row identifies the selected provider and model, mode, result, duration and 
 
 To estimate token costs, enter USD prices per million input and output tokens. Optional cache-read and cache-write rates apply when the provider reports the split. Each missing cache rate defaults to the ordinary input rate. The usage list shows totals. It does not show separate cache counts. [Catalog prices](model-catalog.md) are for comparison and do not populate your configured rates.
 
-A failed call can still have a reported charge. Missing records, interrupted calls and provider omissions can leave gaps. Check the provider's bill for the amount due. The usage records contain no copy of prompts, credentials or provider error bodies.
+A failed call can still have a reported charge. Without a reported charge, a failed attempt has unknown cost even when you configured a rate. Missing records, interrupted calls and provider omissions can leave gaps. Check the provider's bill for the amount due. The usage records contain no copy of prompts, credentials or provider error bodies.
 
 RiA retains up to 5,000 completed attempts for up to 90 days, with cleanup as new attempts are recorded. Portable backups include retained call history.
 
-RiA uses the [OpenAI Images API](https://developers.openai.com/api/docs/guides/image-generation) or the [OpenRouter Images API](https://openrouter.ai/docs/guides/overview/multimodal/image-generation). It sends approved references as multipart files or inline data and decodes the returned image before storing it locally. Images from the chat tool, image mode and the regeneration API share this accounting. RiA records a reported charge even if the image is corrupt or exceeds the [storage limits](media-storage.md). A malformed success stops generation. Existing rows with unknown costs remain unknown.
+RiA uses the [OpenAI Images API](https://developers.openai.com/api/docs/guides/image-generation), a [compatible gateway](model-catalog.md#custom-connections) or the [OpenRouter Images API](https://openrouter.ai/docs/guides/overview/multimodal/image-generation). It sends approved references as multipart files or inline data and decodes the returned image before storing it locally. Images from the chat tool, image mode and the regeneration API share this accounting.
+
+If RiA can read the provider's charge, it records the amount even when the image is corrupt or exceeds the [storage limits](media-storage.md#limits-and-checks). If the response is interrupted or exceeds the [response size limit](../src/lib/media/limits-constants.ts) before the charge can be read, the cost remains unknown. A malformed success or uncertain charge blocks automatic resubmission.
 
 ## Local API and configuration
 
 A prompt [task](tasks.md) uses chat model calls. The main model calls in an automatic run are recorded as `scheduled`. With **Run now**, they are recorded as `chat`. Daily briefs and weekly summaries can read [workspace activity](workspace-reviews.md) through a tool. Viewing the review in settings requires no model call.
 
-`GET /api/models/catalog?mode=chat|image|embedding` returns the normalized catalogs grouped by provider (`{ catalogs: { openrouter: { chat, image, embedding } } }`) together with `providers`, which reports each provider's display name and whether this instance holds its credentials. `POST /api/models/catalog` refreshes one category (`{ "mode": "image" }`) or everything (`{}`); both accept an optional `providerId`. `POST /api/models/library` accepts `{ "action": "add"|"remove", "model": { "providerId", "modelId" } }`. `GET /api/models` returns `{ data, availability, recentFailures }`, where `availability` is keyed by `provider:model`; `PUT /api/models` accepts a complete strict preference object within 128 KiB and returns `{ data }`. Selected models and fallbacks must be compatible library members, fallback must differ from primary, and prices must be finite nonnegative numbers (maximum 1,000,000) or null. At most 100 model rate entries are accepted. `GET /api/usage` returns `{ data: { recent, totals, days } }`; it cannot query outside the local workspace. Responses are private/no-store and follow the normal local access checks.
+`GET /api/models/catalog?mode=chat|image|embedding` returns normalized catalogs grouped by provider and a `providers` list with display names and configuration status. `POST /api/models/catalog` refreshes one category with `{"mode":"image"}` or all categories with `{}`. Both accept an optional `providerId`. `POST /api/models/library` accepts `{ "action": "add"|"remove", "model": { "providerId", "modelId" } }`.
 
-The home page uses `GET /api/models?view=chat-default` to check whether a default chat model is selected. It returns only `{ data: { hasModel: boolean } }` and skips catalog and failure history reads. This flag does not check credentials or provider availability.
+`GET /api/models` returns `data`, `providers` and `availability` keyed by `provider:model`. Check `byMode` when uses differ. Library entries can carry derived `unconfigured`, `accessDenied` and `verifiedModes` fields. Writing preferences cannot change these fields. Historical 404s remain in usage records. The former `recentFailures` list is no longer part of the settings response.
+
+`PUT /api/models` accepts a complete preference object within 128 KiB. New selections require compatible, usable library entries. The fallback must differ from the primary. Prices must be finite nonnegative numbers up to 1,000,000 or null. At most 100 model rate entries are accepted.
+
+`GET /api/usage` returns `{ data: { controls, recent, totals, days: 30 } }`. The optional `source` filter narrows both the 30-day totals and the list of up to 100 most recent matching attempts. The [usage summary](../src/lib/models/usage.ts) keeps `controls` workspace-wide. It reports the limits and the budget day in the configured time zone. `calls` counts automatic prompt runs admitted that day and `estimatedUsd` tracks the day's reserved amount. `active` counts all pending attempts. Responses are private and use the standard local access checks.
+
+The home page reads `GET /api/models?view=chat-default`. The `data.hasModel` flag checks the saved chat selection, local credentials and known refusals. Optional `canChoose`, `rejected` and `model` fields guide recovery. This read makes no provider calls and skips usage history. Current preferences need no catalog lookup. Upgrading older preferences can read local catalog snapshots.
+
+`POST /api/models/verify` takes `{"mode":"chat","model":{"providerId":"openai","modelId":"<saved ID>"}}` within 2 KiB. It supports chat, image and embedding. The caller must obtain confirmation for a paid sample. Success returns `{"data":{"passed":true}}`.
 
 Settings pages use `PATCH /api/models` to send an atomic list of edits within the same 128 KiB limit. For example, changing the retention period sends the following request.
 
@@ -120,6 +142,8 @@ The local server contacts the selected provider using its own key. For browser d
 ## Turn usage
 
 In a conversation, open **Execution records** and expand an answer. **Turn usage** shows the call count, cumulative input and output tokens and known USD cost. Each admitted attempt counts once, including retries, fallbacks and continuations. Sending the same input three times counts it three times. The total can therefore exceed the model's [context window](context-management.md#usage-indicator).
+
+When a successful reply has a recorded answering model, the local file section identifies that model. The initial selection may differ after a fallback. The available records cannot identify which file excerpts reached each attempt.
 
 - [Steering](conversation-management.md#changing-a-task-while-it-runs), answering a question and resuming after approval keep the same answer. An update can lead to more model calls. Several updates can also reach the model in one call.
 - A queued message, **Decline & steer**, regeneration or a new message after stopping starts a separate answer.
@@ -154,7 +178,7 @@ In **Settings → Usage**, filter by source to narrow the recent attempts and th
 | `memory-topics` | [Sorting notes into topics](long-term-memory.md#topics) for browsing in Settings, including retries |
 | `embedding` | Indexing and semantic queries |
 | `media` | Image generation and historical video calls |
-| `unattributed` | Older attempts with no recorded source |
+| `unattributed` | Connection samples, saved model verification and older attempts with no recorded source |
 
 A summary is attributed to the model that wrote it. That may be the [internal sub-agent model](context-management.md#internal-sub-agent-model).
 
@@ -164,9 +188,11 @@ Under **Settings → Automation & notifications → Background task rules**, set
 
 An automatic turn shares its spending allowance with calls it needs for summaries, sub-agent handoffs, search, embeddings and media. Each keeps its source label. Independent history maintenance after the turn and manual compaction do not use the task allowance. An approval keeps the spending rules of the turn that requested it, even when a task starts waiting for the same conversation.
 
-Under **Settings → Models → Model call limits**, set **Image generation requests per 60 seconds** from 1 to 1,000. The default is 12. Image requests in chat, image mode and the regeneration API share one 60-second window. Changing the limit keeps the count already used in that window. Admitted requests can finish. Automatic tasks also keep their spending limits.
+Under **Settings → Models → Model call limits**, set **Image generation requests per 60 seconds** from 1 to 1,000. The default is 12. Chat, image mode, the regeneration API and image samples for connection tests or model verification [share one window](../src/lib/media/image-attempt.ts). A fallback within one generation gets its own usage record without consuming another place in that window. Changing the limit keeps the count already used. Admitted requests can finish. Automatic tasks also keep their spending limits.
 
-A call waiting for a free place can be stopped. Once admitted, the attempt is recorded as pending before submission. Each retry, fallback and continuation goes through the same checks. Failure or cancellation releases the place but a submitted call can still consume its estimated allowance. Restart marks outstanding attempts interrupted without sending them again.
+A call waiting for a free place can be stopped. Once [admitted](model-catalog.md#availability-and-routing), the attempt is recorded as pending before submission. Each retry, fallback and continuation goes through the same checks.
+
+[Usage settlement](../src/lib/models/usage.ts) releases the estimate against the original budget day only when it commits an error for the matching pending attempt, confirms the request was never submitted and has no usage to record. A submitted attempt keeps its reservation even on failure or cancellation because the provider may still bill for it. On restart, [recovery](../src/lib/models/call-controls.ts) marks outstanding attempts interrupted and keeps their reservations. It sends no new requests.
 
 Spending limits use an estimate of the request, including text, tools, images and output capacity. When a monetary limit is active, missing prices can block an automatic call. A model with no known output limit uses a planning cap for these calls. Provider token counts, routing and additional fees can differ. Use provider-side controls for a strict billing cap.
 

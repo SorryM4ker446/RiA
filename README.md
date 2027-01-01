@@ -68,6 +68,8 @@ Within one long conversation, RiA can summarize earlier turns as the context fil
 
 Search for a provider, add models from its catalog and choose defaults for each type of work. A chat model without tool support can still answer in text. You can configure a fallback and choose an **Internal sub-agent model** for summaries and approval reviews.
 
+Changing a key keeps your library and defaults. RiA refreshes the relevant directories. If a provider refuses access, the affected selection pauses. [Verify access](docs/model-usage.md#after-changing-an-api-key) sends one potentially billable sample after confirmation.
+
 Check usage by request or by reply. Totals include calls made by delegated tasks and distinguish provider charges, estimates and unknown costs. Independent background indexing appears in usage history. [Models and usage](docs/model-usage.md)
 
 ## Extend it

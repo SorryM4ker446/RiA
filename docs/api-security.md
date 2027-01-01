@@ -24,9 +24,11 @@ Business handlers generally return JSON errors with `Cache-Control: no-store`. A
 | `NOT_FOUND` | 404 | Missing resource |
 | `CONFLICT` | 409 | Duplicate identifier, stale tool approval, concurrent edit or referenced media |
 | `PAYLOAD_TOO_LARGE` | 413 | Request bytes, extracted document or conversation export limits exceeded |
+| `CONTEXT_LIMIT` | 413 | Required input cannot fit the [model request budget](context-management.md#request-budgets) |
 | `UNSUPPORTED_MEDIA_TYPE` | 415 | A JSON or multipart endpoint received the wrong Content-Type |
 | `RANGE_NOT_SATISFIABLE` | 416 | Invalid media byte range; includes Content-Range |
 | `RATE_LIMITED` | 429 | Local quota exhausted; includes Retry-After and details.retryAfterSeconds |
+| `BACKGROUND_LIMIT` | 429 | A background call exceeds a configured allowance or its cost cannot be estimated under a spending limit |
 | `INTERNAL_ERROR` | 500 | Unexpected application/storage failure, without internal diagnostics |
 | `UPSTREAM_FAILED` | 502 | Model or external service failure |
 | `CONFIGURATION_ERROR` | 503 | Required service configuration is missing or invalid |
@@ -65,14 +67,14 @@ Each operation has a fixed window shared by local callers in the same service pr
 | Assistant template changes | 30 attempts / minute |
 | Task changes, manual runs and stops | 30 attempts / minute |
 | Document export and layout preview, shared | 20 attempts / minute |
-| Image generation, shared by chat, image mode and library regeneration | 12 requests / 60 seconds by default, adjustable under **Settings → Models → Model call limits** |
+| [Image requests](../src/lib/media/image-attempt.ts) from chat, image mode, library regeneration, connection samples and model verification | 12 requests / 60 seconds by default, adjustable under **Settings → Models → Model call limits** |
 | Attachment upload | 120 requests / minute |
 | Document import, reindex, edits and OCR retry, shared | 60 attempts / minute |
 | Document preview and standalone parsing, shared | 30 attempts / minute |
 | Synced folder management and manual scans | 30 attempts / minute |
 | Document reference checks | 120 attempts / minute |
 | Document evaluations | 2 attempts / minute |
-| Explicit document semantic indexing | 60 requests / minute, up to 32 chunks per request |
+| Document embedding batches and rebuild confirmations, shared | 60 requests / minute. A single-document batch covers up to 32 chunks. |
 | Notice changes and desktop notification claims, shared | 10 attempts / minute, up to 10 notices per claim |
 | Conversation text search | 30 requests / minute |
 | Conversation export | 6 requests / minute |
@@ -80,7 +82,7 @@ Each operation has a fixed window shared by local callers in the same service pr
 | Backup creation, export copy, restore, deletion and import begin/finish, shared | 6 attempts / minute |
 | Backup import chunks | 120 chunks / minute, each at most 8 MiB |
 | Model preference and library updates | 20 attempts / minute |
-| Model catalog reads and manual refreshes | 8 attempts / minute |
+| Model catalog reads, manual refreshes, connection checks and model verification, shared | 8 attempts / minute |
 | Memory document, knowledge entry and retrieval operations using the memory quota | 30 attempts / minute |
 
 Document-only search shares the tool request quota. Document uploads reuse the limited stream reader with a 33 MiB body and 32 MiB file allowance. Proxy buffering uses the larger of the media and document envelopes. Extraction has worker, timeout, expanded-size and per-workspace document limits. [Document knowledge](document-knowledge.md)
@@ -99,7 +101,11 @@ Business requests and background work hold the workspace while in progress. An i
 
 Send the version from the event stream's `ready` event in `X-RiA-Workspace` to bind a request to the workspace that owns the draft or action. A mismatch returns `409`. After replacement, reload the workspace and reconcile outstanding operations. Avoid resending a request with the new version automatically. [Workspace replacement](local-api.md#workspace-replacement)
 
-Model settings accept up to 128 KiB of JSON per write. Partial updates and full replacements share the same local access, origin, workspace version and rate limit checks. Selecting a new embedding model schedules knowledge indexing. Saving unrelated preferences leaves the index alone. Catalog bodies use a shared limiter (8 MiB, 12 s timeout, redirects refused). [Model settings and usage](model-usage.md)
+Model settings accept up to 128 KiB of JSON per write. Partial updates and full replacements share the same local access, origin, workspace version and rate limit checks. Selecting a new embedding model schedules knowledge indexing. Saving unrelated preferences leaves the index alone. See [model settings and usage](model-usage.md).
+
+A [catalog refresh](../src/lib/models/catalog.ts) has a 12-second deadline. The [catalog HTTP reader](../src/lib/models/providers/catalog-http.ts) rejects redirects and limits each response to 2 MiB by default. [OpenRouter listings](../src/lib/models/providers/openrouter.ts) allow 8 MiB. The paged reader accepts up to ten pages and rejects repeated or missing continuation cursors.
+
+[Model verification](local-api.md#model-settings-and-usage) accepts a saved model reference and mode within 2 KiB. The server supplies the sample and resolves the configured connection. The client asks for confirmation before a potentially billable call. The request shares normal concurrency limits and usage accounting. A successful embedding check can resume pending indexing for the same selection.
 
 ## Access credential and origins
 
