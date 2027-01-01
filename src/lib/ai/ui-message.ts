@@ -1,6 +1,7 @@
 import { steeringRecords } from "@/lib/chat/steering";
 import { thinkingRecordSchema, type ThinkingRecord } from "@/lib/chat/thinking";
-import { readReasoningReplay, readTextPhase, reasoningReplaySchema, textPhaseSchema } from "@/lib/models/reasoning-replay";
+import { readReasoningReplay, readTextPhase } from "@/lib/models/reasoning-replay";
+import { persistedSteps, type PersistedStep } from "./message-steps";
 import { messageNoticeSchema, readMessageInvocation, readMessageNotice, type MessageInvocation, type MessageNotice } from "@/lib/chat/invocation-schema";
 import { documentDiagnosticsSchema, type DocumentDiagnostics } from "@/lib/documents/diagnostics";
 import { UIMessage } from "ai";
@@ -109,13 +110,23 @@ export type PersistedAssistantToolMessagePayload = {
   runId?: string;
   runIds?: string[];
   usageId?: string;
+  /** Display label. Older replies and unfinished turns can name only the requested model. */
   modelLabel?: string;
+  /** The model that completed this answer, independent of earlier attempts. */
   answeredBy?: ModelRef;
   contextBudget?: ContextReport;
 };
 
 export const USER_MESSAGE_PREFIX = "__USER_MESSAGE__:";
 export const ASSISTANT_TOOL_MESSAGE_PREFIX = "__ASSISTANT_TOOL_MESSAGE__:";
+
+export function chatModelLabel(ref: ModelRef) {
+  return `${ref.providerId}/${ref.modelId}`;
+}
+
+export function answerModelMetadata(answeredBy: ModelRef) {
+  return { modelLabel: chatModelLabel(answeredBy), answeredBy };
+}
 
 /** The model's chain of thought for a message, if it produced one. */
 export function getReasoningFromUIMessage(message: UIMessage): string {
@@ -228,16 +239,6 @@ export function decodePersistedUserMessage(content: string, options?: { authorOn
   }
 }
 
-const persistedStepSchema = z.object({
-  reasoning: z.string().optional(), text: z.string().optional(), calls: z.array(z.string()),
-  // Multiple Responses messages can share one tool step. Keep their ranges
-  // in the existing step text, including any whitespace between items.
-  textPhases: z.array(textPhaseSchema.extend({ start: z.int().nonnegative(), end: z.int().positive() })).optional().catch(undefined),
-  reasoningParts: z.array(z.object({ text: z.string(), replay: reasoningReplaySchema.optional() })).optional().catch(undefined),
-  toolReasoning: z.array(z.object({ id: z.string(), replay: reasoningReplaySchema })).optional().catch(undefined),
-});
-export type PersistedStep = z.infer<typeof persistedStepSchema>;
-
 /** The SDK allocates a tool part when its preview starts. A split name or
  * interleaved stream can make a later preview appear first. Once validated,
  * place calls in dispatch order without moving text, unfinished previews or
@@ -265,13 +266,15 @@ export function partsInCallOrder(parts: UIMessage["parts"], ids: unknown) {
   return result ?? parts;
 }
 
-/** Where the steps of a response begin and what each held. A single step needs no record. */
-export function stepsOfMessage(parts: UIMessage["parts"]): PersistedStep[] | undefined {
+/** A plain answer needs no replay record. A single step can still contain
+ * separate commentary, reasoning and final-answer items. */
+export function stepsOfMessage(parts: UIMessage["parts"], incomplete = false): PersistedStep[] | undefined {
   const steps: PersistedStep[] = [{ calls: [] }];
   for (const part of parts) {
     const step = steps.at(-1)!;
     if (part.type === "step-start") { if (step.calls.length || step.text || step.reasoningParts?.length) steps.push({ calls: [] }); }
     else if (part.type === "reasoning") {
+      (step.order ??= []).push("reasoning");
       step.reasoning = `${step.reasoning ?? ""}${part.text}`;
       const replay = readReasoningReplay(part.providerMetadata);
       (step.reasoningParts ??= []).push({ text: part.text, ...(replay ? { replay } : {}) });
@@ -279,17 +282,34 @@ export function stepsOfMessage(parts: UIMessage["parts"]): PersistedStep[] | und
     else if (part.type === "text") {
       const start = step.text?.length ?? 0;
       step.text = `${step.text ?? ""}${part.text}`;
+      if (part.text) (step.order ??= []).push(step.text.length);
       const phase = readTextPhase(part.providerMetadata);
       if (phase && part.text) (step.textPhases ??= []).push({ ...phase, start, end: step.text.length });
     }
     else if ("toolCallId" in part && typeof part.toolCallId === "string") {
+      (step.order ??= []).push("call");
       step.calls.push(part.toolCallId);
       const replay = "callProviderMetadata" in part ? readReasoningReplay(part.callProviderMetadata, "tool-call") : undefined;
       if (replay) (step.toolReasoning ??= []).push({ id: part.toolCallId, replay });
     }
   }
-  for (const step of steps) if (!step.reasoningParts?.some(part => part.replay)) delete step.reasoningParts;
-  return steps.some(step => step.calls.length || step.reasoningParts) ? steps : undefined;
+  if (incomplete) {
+    // Preserve partial output for display, but never continue a native
+    // provider item whose completion was not observed.
+    const last = steps.at(-1)!;
+    delete last.textPhases;
+    delete last.toolReasoning;
+    for (const part of last.reasoningParts ?? []) delete part.replay;
+  }
+  for (const step of steps) {
+    const interleaved = step.order?.some((item, i, order) => {
+      const previous = order[i - 1];
+      return previous === "call" && item !== "call" || typeof previous === "number" && item === "reasoning";
+    });
+    if (!interleaved) delete step.order;
+    if (!interleaved && !step.reasoningParts?.some(part => part.replay)) delete step.reasoningParts;
+  }
+  return steps.some(step => step.calls.length || step.textPhases || step.reasoningParts?.some(part => part.replay)) ? steps : undefined;
 }
 
 export function interruptedApprovalError() {
@@ -377,8 +397,9 @@ export function decodePersistedAssistantToolMessage(
     const completion = completionSchema.safeParse(parsed.completion);
     const progressBoundary = parsed.progressBoundary && progressBoundarySchema.safeParse(parsed.progressBoundary);
     const answeredBy = modelRefSchema.safeParse(parsed.answeredBy);
+    const steps = persistedSteps.safeParse(parsed.steps);
     const report = contextReportSchema.safeParse(parsed.contextBudget);
-    if (report.success && answeredBy.success) report.data.modelLabel ??= `${answeredBy.data.providerId}/${answeredBy.data.modelId}`;
+    if (report.success && answeredBy.success) report.data.modelLabel ??= chatModelLabel(answeredBy.data);
     return closeInterruptedApprovals({
       type: "assistant-tool-message",
       text: parsed.text,
@@ -389,12 +410,14 @@ export function decodePersistedAssistantToolMessage(
       ...(typeof parsed.usageId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(parsed.usageId) ? { usageId: parsed.usageId } : {}),
       ...(typeof parsed.runId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(parsed.runId) ? { runId: parsed.runId } : {}),
       ...(Array.isArray(parsed.runIds) ? { runIds: [...new Set(parsed.runIds.filter((id): id is string => typeof id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(id)))].slice(-100) } : {}),
-      ...(typeof parsed.modelLabel === "string" ? { modelLabel: parsed.modelLabel.slice(0, 240) } : {}),
-      ...(answeredBy.success ? { answeredBy: answeredBy.data } : {}),
+      // Earlier fallbacks saved the requested label beside the actual answerer.
+      // A legacy gateway label can include a 44-character id, '/' and a 200-character model id.
+      ...(answeredBy.success ? answerModelMetadata(answeredBy.data)
+        : typeof parsed.modelLabel === "string" ? { modelLabel: parsed.modelLabel.slice(0, 245) } : {}),
       ...(report.success ? { contextBudget: report.data } : {}),
       ...(reasoning ? { reasoning } : {}),
       ...(thinkingRecordSchema.safeParse(parsed.thinking).success ? { thinking: thinkingRecordSchema.parse(parsed.thinking) } : {}),
-      ...(z.array(persistedStepSchema).safeParse(parsed.steps).success ? { steps: z.array(persistedStepSchema).parse(parsed.steps) } : {}),
+      ...(steps.success ? { steps: steps.data } : {}),
       ...(unavailableTools?.length ? { unavailableTools } : {}),
       ...(typeof parsed.skippedTool === "string" ? { skippedTool: parsed.skippedTool.slice(0, 100) } : {}),
       tools,

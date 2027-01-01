@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { convertToModelMessages, type TextPart, type ToolApprovalResponse, type UIMessage } from "ai";
-import { buildChatContext, isToolApprovalContinuation } from "@/lib/chat/context";
+import { convertToModelMessages, readUIMessageStream, type TextPart, type ToolApprovalResponse, type UIMessage, type UIMessageChunk } from "ai";
+import { buildChatContext, isToolApprovalContinuation, withSteps } from "@/lib/chat/context";
 import { estimateTextTokens } from "@/lib/models/context-budget";
-import { encodePersistedAssistantToolMessage } from "@/lib/ai/ui-message";
+import { encodePersistedAssistantToolMessage, stepsOfMessage } from "@/lib/ai/ui-message";
+import { displaySteps } from "@/lib/ai/message-steps";
+import { projectReasoning, reasoningOrigin, reasoningReplayMetadata } from "@/lib/models/reasoning-replay";
+import { readThinking, thinkingMarks } from "@/lib/chat/thinking";
 import { mapStoredMessagesToUI, type ToolPart } from "@/features/chat/page-utils";
 
 type TextUIPart = Extract<UIMessage["parts"][number], { type: "text" }>;
@@ -32,6 +35,29 @@ test("normal follow-up retains the previous assistant answer", async () => {
   const model = await convertToModelMessages(context.messages);
   assert.equal(model[1].role, "assistant");
   assert.equal((model[1].content[0] as TextPart).text, "A: SQLite; B: PostgreSQL");
+});
+
+test("trailing reasoning preserves a visible answer while tool-only history still needs a closing reply", async () => {
+  const ref = { providerId: "openrouter", modelId: "author/test" } as const;
+  const origin = reasoningOrigin(ref, ref.modelId, crypto.randomUUID())!;
+  const hidden = { type: "reasoning" as const, text: "", providerMetadata: reasoningReplayMetadata({
+    origin, details: [{ type: "reasoning.encrypted", data: "opaque" }],
+  }) };
+  const tool = { type: "tool-readFile" as const, toolCallId: "read", state: "output-available" as const, input: {}, output: "Result" };
+  const visible = { type: "text" as const, text: "Actual answer." };
+  const turn = async (parts: UIMessage["parts"]) => {
+    const restored = withSteps({ role: "assistant", id: "a1", parts }, stepsOfMessage(parts));
+    const context = buildChatContext([message("u1", "user", "Answer."), restored, message("u2", "user", "Continue.")],
+      { toolRecords: { reasoningModel: ref } });
+    const history = projectReasoning(await convertToModelMessages(context.messages), ref, true);
+    assert.match(JSON.stringify(history), /opaque/);
+    return history.flatMap(item => item.role === "assistant" && Array.isArray(item.content)
+      ? item.content.flatMap(part => part.type === "text" ? [part.text] : []) : []);
+  };
+  assert.deepEqual(await turn([visible, hidden]), [visible.text]);
+  assert.deepEqual(await turn([tool, { type: "step-start" }, visible, hidden]), [visible.text]);
+  assert.deepEqual(await turn([hidden]), ["(no reply text)"]);
+  assert.deepEqual(await turn([visible, tool, { type: "step-start" }, hidden]), [visible.text, "(no reply text)"]);
 });
 
 test("historical tool facts survive without replaying old approvals", async () => {
@@ -72,6 +98,124 @@ test("approval metadata survives storage and reloading", () => {
   const stored = { id: "row", clientMessageId: "a1", role: "assistant" as const, content, status: "success" as const };
   const result = mapStoredMessagesToUI([stored]);
   assert.deepEqual((result.uiMessages[0].parts[0] as ToolPart).approval, { id: "approval-1" });
+});
+
+test("history exposes only display fields even when a new adapter adds private step data", () => {
+  const visible = { calls: ["call-1"], text: "First", reasoning: "Summary" };
+  const step = { ...visible, order: ["reasoning" as const, 5, "call" as const], reasoningParts: [{ text: "native" }],
+    nextProtocol: { token: "private" } };
+  assert.deepEqual(displaySteps.parse([step]), [visible]);
+  const content = encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: visible.text,
+    tools: [{ toolName: "createTask", toolCallId: "call-1", state: "approval-requested", input: approvalRecord.input,
+      approval: { id: "approval-1" } }], steps: [step] });
+  const [message] = mapStoredMessagesToUI([{ id: "1", clientMessageId: "a1", role: "assistant", content, status: "success" }]).uiMessages;
+  assert.deepEqual((message.metadata as { steps: unknown }).steps, [visible]);
+  const restored = withSteps({ ...message, metadata: { steps: [step] } });
+  assert.doesNotMatch(JSON.stringify(restored.parts), /native|private/);
+});
+
+test("approval resumes public summary paragraphs without creating private replay data", async () => {
+  const summary = (text: string) => ({ type: "reasoning" as const, text,
+    providerMetadata: { riaDisplay: { reasoning: "summary" }, anthropic: { signature: "private" } } });
+  const pending = { toolName: "createTask", toolCallId: approvalRecord.toolCallId, state: "approval-requested" as const,
+    input: approvalRecord.input, approval: { id: "approval-1" } };
+  const prefix: UIMessage["parts"] = [summary("  First"), summary(" \n "), summary("Second "), summary(""),
+    { ...pending, type: "tool-createTask" }];
+  const steps = stepsOfMessage(prefix);
+  assert.deepEqual(steps, [{ calls: ["call-1"], reasoning: "  First \n Second " }]);
+  assert.equal(stepsOfMessage([summary("ordinary"), { type: "text", text: "Answer" }]), undefined);
+  const content = encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "", tools: [pending],
+    reasoning: "First \n Second", thinking: { kind: "summary", marks: thinkingMarks(prefix) }, steps });
+  const [stored] = mapStoredMessagesToUI([{ id: "row", clientMessageId: "a1", role: "assistant", content, status: "success" }]).uiMessages;
+  assert.doesNotMatch(JSON.stringify(stored), /private|signature|riaReasoning/);
+  // The SDK updates tool parts in place as the approval result arrives.
+  const decision = { ...stored, parts: stored.parts.map(part => part.type === "tool-createTask" ? structuredClone(approval) : part) };
+  const resumed = withSteps(decision, steps);
+  const prompt = projectReasoning(await convertToModelMessages([resumed]), { providerId: "openai", modelId: "gpt-5.4" }, true);
+  assert.doesNotMatch(JSON.stringify(prompt), /First|Second|private|signature|riaReasoning/);
+  const parts: UIMessage["parts"] = [...resumed.parts.map(part => part.type === "tool-createTask" ? {
+    type: "tool-createTask" as const, toolCallId: "call-1", state: "output-available" as const, input: pending.input, output: { ok: true },
+  } : part), { type: "step-start" }, { type: "reasoning", text: "Details." }, summary("Third"), { type: "text", text: "Done." }];
+  const text = parts.flatMap(part => part.type === "reasoning" ? [part.text] : []).join("");
+  assert.equal(text, "  First \n Second Details.Third");
+  const restored = readThinking({ id: "a1", role: "assistant", parts: [{ type: "reasoning", text: text.trim() }],
+    metadata: { thinking: { kind: "full", marks: thinkingMarks(parts) } } });
+  const expected = [
+    { text: "First", tools: [], summary: true }, { text: "Second", tools: ["createTask"], summary: true },
+    { text: "Details.", tools: [] }, { text: "Third", tools: [], summary: true },
+  ];
+  assert.deepEqual(restored?.segments, expected);
+  const stream = new ReadableStream<UIMessageChunk>({ start(controller) {
+    controller.enqueue({ type: "start", messageId: decision.id });
+    controller.enqueue({ type: "tool-output-available", toolCallId: "call-1", output: { ok: true } });
+    controller.enqueue({ type: "start-step" });
+    for (const [id, delta] of [["full", "Details."], ["brief", "Third"]]) {
+      controller.enqueue({ type: "reasoning-start", id, ...(id === "brief" && { providerMetadata: { riaDisplay: { reasoning: "summary" } } }) });
+      controller.enqueue({ type: "reasoning-delta", id, delta });
+      controller.enqueue({ type: "reasoning-end", id });
+    }
+    controller.enqueue({ type: "finish-step" });
+    controller.enqueue({ type: "finish", messageMetadata: { thinking: { kind: "full" } } });
+    controller.close();
+  } });
+  const updates = [];
+  for await (const message of readUIMessageStream({ message: decision, stream })) {
+    const live = readThinking(message);
+    if (live?.text.endsWith("Third")) updates.push(live.segments);
+  }
+  assert.ok(updates.length > 1);
+  for (const segments of updates) assert.deepEqual(segments, expected);
+});
+
+test("a newly approved tool does not move earlier tools to the end of a flattened prefix", () => {
+  const prior = { type: "tool-webSearch" as const, toolCallId: "old", state: "output-available" as const,
+    input: {}, output: {}, approval: { id: "a", approved: true as const } };
+  const approved = { ...prior, type: "tool-createTask" as const, toolCallId: "new", approval: { id: "b", approved: true as const } };
+  const metadata = { steps: [{ calls: ["old"] }, { calls: ["new"] }],
+    thinking: { kind: "summary", marks: [{ at: 3, tools: ["webSearch"], summary: true }, { at: 6, tools: [], summary: true }] } };
+  const live: UIMessage = { id: "a", role: "assistant", metadata,
+    parts: [{ type: "reasoning", text: "OneTwo" }, prior, approved, { type: "step-start" },
+      { type: "reasoning", text: "Three", providerMetadata: { riaDisplay: { reasoning: "summary" } } }] };
+  assert.deepEqual(readThinking(live)?.segments, [
+    { text: "One", tools: ["webSearch"] }, { text: "Two", tools: ["createTask"] }, { text: "Three", tools: [] },
+  ]);
+  assert.deepEqual(metadata.thinking.marks[1].tools, []);
+});
+
+for (const last of ["summary", "full"] as const) {
+  test("cumulative OpenRouter replay data preserves a final " + last + " block on approval", async () => {
+    const ref = { providerId: "openrouter", modelId: "author/test" } as const;
+    const details = last === "summary"
+      ? [{ type: "reasoning.text", text: "First" }, { type: "reasoning.summary", summary: "Second" }]
+      : [{ type: "reasoning.summary", summary: "First" }];
+    const replay = reasoningReplayMetadata({ origin: reasoningOrigin(ref, ref.modelId, crypto.randomUUID())!, details });
+    const parts: UIMessage["parts"] = [
+      { type: "reasoning", text: "First", providerMetadata: { riaDisplay: { reasoning: last === "summary" ? "full" : "summary" } } },
+      { type: "reasoning", text: "Second", providerMetadata: { ...replay, riaDisplay: { reasoning: last } } },
+      approval,
+    ];
+    const marks = thinkingMarks(parts);
+    const resumed = withSteps({ id: "a", role: "assistant", parts: [approval],
+      metadata: { thinking: { kind: "full", marks } } }, stepsOfMessage(parts));
+    assert.deepEqual(thinkingMarks(resumed.parts), marks);
+    const history = projectReasoning(await convertToModelMessages([resumed]), ref, true);
+    assert.deepEqual(history[0].providerOptions?.openrouter?.reasoning_details, details);
+  });
+}
+
+test("display marks cannot divide a native item and old approvals keep their readable text", () => {
+  const ref = { providerId: "openai", modelId: "gpt-5.4" } as const;
+  const replay = { origin: reasoningOrigin(ref, ref.modelId, crypto.randomUUID())!,
+    openai: { itemId: "rs-1", reasoningEncryptedContent: "opaque" } };
+  const message: UIMessage = { id: "a", role: "assistant", parts: [approval] };
+  const step = { calls: ["call-1"], reasoning: "One block" };
+  const signed = withSteps({ ...message, metadata: { thinking: { kind: "summary", marks: [{ at: 3, tools: [] }] } } },
+    [{ ...step, reasoningParts: [{ text: step.reasoning, replay }] }]);
+  assert.deepEqual(signed.parts.filter(part => part.type === "reasoning"), [
+    { type: "reasoning", text: step.reasoning, providerMetadata: reasoningReplayMetadata(replay) },
+  ]);
+  assert.deepEqual(withSteps(message, [step]).parts.filter(part => part.type === "reasoning"),
+    [{ type: "reasoning", text: step.reasoning }]);
 });
 
 test("a window anchored to the summary keeps its start across turns and refills to a target when it overflows", () => {

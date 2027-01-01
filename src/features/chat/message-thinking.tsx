@@ -95,6 +95,7 @@ export function MessageThinking({ thinking, live, reasoning, answering, toolName
   const body = useRef<HTMLDivElement>(null);
   const following = useRef(true);
   const hidden = thinking?.kind === "hidden";
+  const mixed = thinking?.segments.some(segment => segment.summary);
   const readable = Boolean(thinking && !hidden);
   const open = live && readable && !answering;
   const elapsed = useElapsed(reasoning);
@@ -150,6 +151,9 @@ export function MessageThinking({ thinking, live, reasoning, answering, toolName
       {thinking?.segments.map((segment, index) => {
         const tools = receipts ? [] : segment.tools.flatMap(id => toolName(id) ?? []);
         return <div key={index}>
+          {mixed && segment.text ? <p className="message-reasoning-step">
+            {t(segment.summary ? "chat.thinking.summary" : "chat.messages.reasoningTitle")}
+          </p> : null}
           {segment.text ? <p className="whitespace-pre-wrap">{segment.text}</p> : null}
           {tools.length ? <p className="message-reasoning-step">{tf("chat.thinking.usedTools", { tools: tools.join(t("chat.composer.attachmentSeparator")) })}</p> : null}
         </div>;

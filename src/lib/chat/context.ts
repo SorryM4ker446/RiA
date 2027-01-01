@@ -1,15 +1,15 @@
 import type { UIMessage } from "ai";
-import { z } from "zod";
 import { historicalToolText, historyTextExcerpt, previousToolPart } from "./tool-history";
 import { readMessageNotice } from "./invocation-schema";
+import { restoreSummaryParts } from "./thinking";
 import { estimateTextTokens } from "@/lib/models/context-budget";
-import type { PersistedStep } from "@/lib/ai/ui-message";
+import { displaySteps, type PersistedStep } from "@/lib/ai/message-steps";
 import { currentToolId } from "@/tools/legacy-names";
 import { isTerminalOutputTool, terminalResultForModel } from "@/lib/terminal/model-output";
 import { projectInstructionReadReference, readEvidence, readEvidenceReference } from "./tool-read-evidence";
 import type { ProjectInstructionFile } from "@/lib/local-files/project-instructions";
 import { generatedImageReceipt } from "@/tools/definitions/generate-image";
-import { canReplayReasoning, readReasoningReplay, reasoningReplayMetadata, textPhaseMetadata, withoutReasoningReplay } from "@/lib/models/reasoning-replay";
+import { canReplayReasoning, readReasoningReplay, readTextPhase, reasoningReplayMetadata, textPhaseMetadata, withoutReasoningReplay } from "@/lib/models/reasoning-replay";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 
 type ContextOptions = {
@@ -99,6 +99,7 @@ function referencedProjectReads(message: UIMessage, source?: ProjectInstructionF
 
 const HISTORY_INPUT_CHARACTERS = 8000;
 const finished = (part: UIMessage["parts"][number]) => "state" in part && (part.state === "output-available" || part.state === "output-error");
+const phasedText = (part: UIMessage["parts"][number]) => part.type === "text" && Boolean(readTextPhase(part.providerMetadata));
 
 /**
  * An assistant turn as later requests carry it: its finished calls and results,
@@ -109,7 +110,7 @@ const finished = (part: UIMessage["parts"][number]) => "state" in part && (part.
 function historyTurn(message: UIMessage): UIMessage {
   const tools = message.parts.filter(isToolPart);
   const replay = (part: UIMessage["parts"][number]) => part.type === "reasoning" && Boolean(readReasoningReplay(part.providerMetadata));
-  if (!tools.some(finished) && (tools.length || !message.parts.some(replay))) {
+  if (!tools.some(finished) && (tools.length || !message.parts.some(part => replay(part) || phasedText(part)))) {
     return { id: message.id, role: "assistant", parts: [{ type: "text", text: historicalText(message) || "(empty response)" }] };
   }
   // An approval already settled; the result it led to is what remains of it. A
@@ -133,7 +134,15 @@ function historyTurn(message: UIMessage): UIMessage {
     if (notes.length) parts.push({ type: "text", text: notes.join("\n") });
     // A request ending on results reads to a provider as a tool loop still running.
     while (parts.at(-1)?.type === "step-start") parts.pop();
-    if (parts.at(-1)?.type !== "text") parts.push({ type: "step-start" }, { type: "text", text: "(no reply text)" });
+    // Encrypted reasoning may arrive after the answer. Only a later tool
+    // result requires a new closing reply.
+    let answered = false;
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const part = parts[i];
+      if (isToolPart(part)) break;
+      if (part.type === "text" && part.text.trim()) { answered = true; break; }
+    }
+    if (!answered) parts.push({ type: "step-start" }, { type: "text", text: "(no reply text)" });
     return { id: message.id, role: "assistant", parts };
   }
   const text = [...message.parts.flatMap(part => part.type === "text" && part.text.trim() ? [part.text] : []), ...notes].join("\n");
@@ -151,8 +160,6 @@ function withCurrentToolNames(message: UIMessage): UIMessage {
   return { ...message, parts: message.parts.map(part => part.type.startsWith("tool-") ? { ...part, type: `tool-${currentToolId(part.type.slice(5))}` } as UIMessage["parts"][number] : part) };
 }
 
-const displaySteps = z.array(z.object({ calls: z.array(z.string()), text: z.string().optional(), reasoning: z.string().optional() }));
-
 function stepTextParts({ text, textPhases }: PersistedStep): UIMessage["parts"] {
   if (!text) return [];
   const parts: UIMessage["parts"] = [];
@@ -168,6 +175,35 @@ function stepTextParts({ text, textPhases }: PersistedStep): UIMessage["parts"] 
   return parts;
 }
 
+/** Restore only a complete ordering. A malformed index cannot duplicate a
+ * tool, change its identity or move an authenticated phase to different text. */
+function orderedStepParts(step: PersistedStep, reasoning: UIMessage["parts"], calls: (UIMessage["parts"][number] | undefined)[]) {
+  if (!step.order) return;
+  const text = step.text ?? "";
+  const parts: UIMessage["parts"] = [];
+  let start = 0, phase = 0, thought = 0, call = 0;
+  for (const item of step.order) {
+    if (item === "reasoning") {
+      if (thought >= reasoning.length) return;
+      parts.push(reasoning[thought++]);
+    } else if (item === "call") {
+      const part = calls[call++];
+      if (part) parts.push(part);
+    } else {
+      if (item <= start || item > text.length) return;
+      const span = step.textPhases?.[phase];
+      const value = text.slice(start, item);
+      if (span && span.start < item) {
+        if (span.start !== start || span.end !== item) return;
+        parts.push({ type: "text", text: value, providerMetadata: textPhaseMetadata(span) });
+        phase++;
+      } else parts.push({ type: "text", text: value });
+      start = item;
+    }
+  }
+  if (start === text.length && call === calls.length && thought === reasoning.length && phase === (step.textPhases?.length ?? 0)) return parts;
+}
+
 /** A message read back from storage, laid out in the steps it was recorded with. */
 export function withSteps(message: UIMessage, savedSteps?: PersistedStep[]): UIMessage {
   const display = (message.metadata as { steps?: unknown } | undefined)?.steps;
@@ -175,23 +211,25 @@ export function withSteps(message: UIMessage, savedSteps?: PersistedStep[]): UIM
   const steps: PersistedStep[] | undefined = savedSteps ?? displaySteps.safeParse(display).data;
   if (!steps?.length) return message;
   const calls = new Map(message.parts.flatMap(part => "toolCallId" in part && typeof part.toolCallId === "string" ? [[part.toolCallId, part] as const] : []));
-  const parts = steps.flatMap((step, index): UIMessage["parts"] => [
-    ...(index || savedSteps ? [{ type: "step-start" as const }] : []),
-    ...(savedSteps && step.reasoningParts ? step.reasoningParts.map(part => ({ type: "reasoning" as const, text: part.text,
+  const parts = steps.flatMap((step, index): UIMessage["parts"] => {
+    const reasoning = savedSteps && step.reasoningParts ? step.reasoningParts.map(part => ({ type: "reasoning" as const, text: part.text,
       ...(part.replay ? { providerMetadata: reasoningReplayMetadata(part.replay) } : {}) }))
-      : step.reasoning ? [{ type: "reasoning" as const, text: step.reasoning }] : []),
-    ...stepTextParts(step),
-    ...step.calls.flatMap(id => {
+      : step.reasoning ? [{ type: "reasoning" as const, text: step.reasoning }] : [];
+    const tools = step.calls.map(id => {
       const call = calls.get(id);
-      if (!call) return [];
+      if (!call) return;
       const replay = savedSteps && step.toolReasoning?.find(part => part.id === id)?.replay;
-      return [replay ? { ...call, callProviderMetadata: reasoningReplayMetadata(replay) } : call];
-    }),
-  ]);
+      return replay ? { ...call, callProviderMetadata: reasoningReplayMetadata(replay) } : call;
+    });
+    const content = orderedStepParts(step, reasoning, tools)
+      ?? [...reasoning, ...stepTextParts(step), ...tools.filter(part => part !== undefined)];
+    return index || savedSteps ? [{ type: "step-start" }, ...content] : content;
+  });
   // A call the record does not name, such as one resumed after it was written, still counts.
   const named = new Set(steps.flatMap(step => step.calls));
   parts.push(...[...calls].filter(([id]) => !named.has(id)).map(([, part]) => part));
-  return { ...message, parts };
+  const resumed = savedSteps && isToolApprovalContinuation([message]);
+  return { ...message, parts: resumed ? restoreSummaryParts(parts, message.metadata) : parts };
 }
 
 /** A message as it counts toward the window. */
@@ -249,6 +287,9 @@ export function buildChatContext(messages: UIMessage[], options: ContextOptions 
     if (approvalResume && index === conversation.length - 1) return withSteps(message);
     if (message.role === "user") return message;
     if (options.toolRecords) return historyTurn(message);
+    if (message.parts.some(phasedText) && !message.parts.some(isToolPart)) {
+      return { id: message.id, role: "assistant", parts: message.parts.filter(part => part.type === "text") };
+    }
     return { id: message.id, role: "assistant", parts: [{ type: "text", text: historicalText(referencedProjectReads(message, options.projectInstructions)) || "(empty response)" }] };
   });
 

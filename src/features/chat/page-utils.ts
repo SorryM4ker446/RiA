@@ -2,6 +2,7 @@ import type { AssistantSnapshot } from "@/lib/assistants/schema";
 import type { GenerationMode, ModelRef } from "@/lib/models/preferences-schema";
 import type { ChatModelPreferences } from "@/lib/chat/model-preferences";
 import type { ApprovalRule } from "@/lib/approvals/rules";
+import { displaySteps } from "@/lib/ai/message-steps";
 import {
   decodePersistedAssistantToolMessage,
   decodePersistedUserMessage,
@@ -304,14 +305,16 @@ export function mapStoredMessagesToUI(messages: StoredMessage[]): {
               ...(parsedAssistantToolMessage.usageId ? { usageId: parsedAssistantToolMessage.usageId } : {}),
               ...(parsedAssistantToolMessage.runIds?.length ? { runIds: parsedAssistantToolMessage.runIds } : {}),
               ...(parsedAssistantToolMessage.modelLabel ? { modelLabel: parsedAssistantToolMessage.modelLabel } : {}),
-                ...(parsedAssistantToolMessage.contextBudget ? { contextBudget: parsedAssistantToolMessage.contextBudget } : {}),
+              ...(parsedAssistantToolMessage.answeredBy && (!message.status || message.status === "success")
+                ? { answeredBy: parsedAssistantToolMessage.answeredBy } : {}),
+              ...(parsedAssistantToolMessage.contextBudget ? { contextBudget: parsedAssistantToolMessage.contextBudget } : {}),
               ...(parsedAssistantToolMessage.documentDiagnostics ? { documentDiagnostics: parsedAssistantToolMessage.documentDiagnostics } : {}),
               ...(parsedAssistantToolMessage.documentSources?.length ? { documentSources: parsedAssistantToolMessage.documentSources } : {}),
               ...(parsedAssistantToolMessage.unavailableTools?.length ? { unavailableTools: parsedAssistantToolMessage.unavailableTools } : {}),
               ...(parsedAssistantToolMessage.steering ? { steering: parsedAssistantToolMessage.steering } : {}),
               ...(parsedAssistantToolMessage.skippedTool ? { skippedTool: parsedAssistantToolMessage.skippedTool } : {}),
               ...(parsedAssistantToolMessage.thinking ? { thinking: parsedAssistantToolMessage.thinking } : {}),
-              ...(parsedAssistantToolMessage.steps ? { steps: parsedAssistantToolMessage.steps.map(({ reasoningParts: _native, toolReasoning: _toolNative, textPhases: _phases, ...display }) => display) } : {}),
+              ...(parsedAssistantToolMessage.steps ? { steps: displaySteps.parse(parsedAssistantToolMessage.steps) } : {}),
             } }
           : {}),
         parts: parts.length > 0 || parsedAssistantToolMessage.steering?.length ? parts : [{ type: "text", text: t("chat.messages.toolCallFallback") }],

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, beforeEach, test, type TestContext } from "node:test";
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import { readUIMessageStream, type ProviderMetadata, type UIMessage, type UIMessageChunk } from "ai";
 import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
@@ -18,7 +19,7 @@ const { createChat } = await import("@/lib/chat/store");
 const { decodePersistedAssistantToolMessage } = await import("@/lib/ai/ui-message");
 const { mapStoredMessagesToUI } = await import("@/features/chat/page-utils");
 const { createThinkingClock, readThinking, reasoningKindOf, thinkingMarks } = await import("@/lib/chat/thinking");
-const { currentTurn } = await import("@/lib/models/call-slots");
+const { currentTurn } = await import("@/lib/agent/turn-context");
 
 beforeEach(async (t: TestContext) => {
   t.mock.method(console, "error", () => {}); t.mock.method(console, "info", () => {});
@@ -31,7 +32,7 @@ after(async () => { await db.$disconnect(); cleanup(); });
 
 const usage = (reasoning = 0) => ({ inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 10 + reasoning, text: 10, reasoning } });
 const post = (body: unknown) => chatRoute.POST(new NextRequest("http://localhost/api/chat", { method: "POST", headers: { cookie: localAccessCookie(), "content-type": "application/json" }, body: JSON.stringify(body) }));
-type Step = { reasoning?: string; reasoningMetadata?: Record<string, Record<string, never[] | unknown>>; tool?: string; text?: string; reasoningTokens?: number; updates?: string[] };
+type Step = { reasoning?: string; reasoningMetadata?: Record<string, Record<string, never[] | unknown>>; tool?: string; text?: string; reasoningTokens?: number; updates?: string[]; providerMetadata?: ProviderMetadata };
 function script(t: TestContext, steps: Step[]) {
   let index = 0;
   t.mock.method(languageModel, "doStream", async () => {
@@ -49,7 +50,8 @@ function script(t: TestContext, steps: Step[]) {
       }
       if (step.tool) controller.enqueue({ type: "tool-call", toolCallId: `call-${index}`, toolName: step.tool, input: JSON.stringify({ query: "周报" }) });
       if (step.text) { controller.enqueue({ type: "text-start", id: "a" }); controller.enqueue({ type: "text-delta", id: "a", delta: step.text }); controller.enqueue({ type: "text-end", id: "a" }); }
-      controller.enqueue({ type: "finish", finishReason: { unified: step.tool ? "tool-calls" : "stop", raw: undefined }, usage: usage(step.reasoningTokens) });
+      controller.enqueue({ type: "finish", finishReason: { unified: step.tool ? "tool-calls" : "stop", raw: undefined },
+        usage: usage(step.reasoningTokens), providerMetadata: step.providerMetadata });
       controller.close();
     } }) };
   });
@@ -96,6 +98,55 @@ test("live reasoning preserves summary labels without exposing replay items", ()
   }
 });
 
+test("display metadata exposes only portable labels and gives them priority over SDK inference", () => {
+  const cases: [ProviderMetadata, "summary" | "full"][] = [
+    [{ openai: {} }, "summary"],
+    [{ anthropic: { signature: "private" } }, "summary"],
+    [{ openrouter: { reasoning_details: [{ type: "reasoning.summary", summary: "private" }] } }, "summary"],
+    [{ riaDisplay: { reasoning: "full", extra: "private" }, openai: { itemId: "private" } }, "full"],
+    [{ riaDisplay: { reasoning: "summary" }, openrouter: { reasoning_details: [{ type: "reasoning.text" }] } }, "summary"],
+    [{ riaDisplay: { reasoning: "summary" }, another: { payload: "private" } }, "summary"],
+  ];
+  for (const [metadata, reasoning] of cases) {
+    const display = displayReasoningMetadata(metadata);
+    assert.deepEqual(display, { riaDisplay: { reasoning } });
+    assert.equal(reasoningKindOf([{ type: "reasoning", text: "Visible", providerMetadata: metadata }]), reasoning);
+    assert.deepEqual(displayReasoningMetadata(display), display);
+  }
+  assert.equal(displayReasoningMetadata({ another: { payload: "private" }, riaDisplay: { reasoning: "private" } }), undefined);
+});
+
+test("private blocks without token counts are hidden across SDK formats", () => {
+  const samples: ProviderMetadata[] = [
+    { openai: { reasoningEncryptedContent: "private" } },
+    { anthropic: { redactedData: "private" } },
+    { openrouter: { reasoning_details: [{ type: "reasoning.encrypted", data: "private" }] } },
+    { riaDisplay: { hidden: true }, another: { details: "private" } },
+  ];
+  for (const providerMetadata of samples) {
+    const filtered = displayReasoningMetadata(providerMetadata);
+    assert.equal(filtered?.riaDisplay?.hidden, true);
+    assert.deepEqual(Object.keys(filtered!), ["riaDisplay"]);
+    assert.doesNotMatch(JSON.stringify(filtered), /private/);
+    const empty = { type: "reasoning" as const, text: "", providerMetadata };
+    assert.equal(readThinking({ id: "m", role: "assistant", parts: [empty] })?.kind, "hidden");
+    const clock = createThinkingClock();
+    clock.stepStarted();
+    clock.stepFinished({ reasoning: [empty], hiddenReasoning: false });
+    assert.equal(clock.report()?.kind, "hidden");
+  }
+  assert.equal(readThinking({ id: "m", role: "assistant", parts: [
+    { type: "reasoning", text: "", providerMetadata: { anthropic: { signature: "private" }, openai: { itemId: "private" } } },
+  ] }), null);
+});
+
+test("finish metadata alone can confirm hidden thinking after reload", async t => {
+  const { ui, payload } = await ask(t, [{ text: "Reply.", providerMetadata: { anthropic: { redactedData: "private" } } }]);
+  assert.equal(payload?.thinking?.kind, "hidden");
+  assert.equal(readThinking(ui)?.kind, "hidden");
+  assert.doesNotMatch(JSON.stringify(ui), /redactedData|private/);
+});
+
 test("a provider that sent only summary details is not presented as the reasoning itself", () => {
   const details = (...types: string[]) => ({ openrouter: { reasoning_details: types.map(type => ({ type })) } });
   assert.equal(reasoningKindOf([]), null);
@@ -104,6 +155,127 @@ test("a provider that sent only summary details is not presented as the reasonin
   assert.equal(reasoningKindOf([{ type: "reasoning", text: "想", providerMetadata: details("reasoning.text") }]), "full");
   assert.equal(reasoningKindOf([{ type: "reasoning", text: "摘要", providerMetadata: details("reasoning.summary") }]), "summary");
   assert.equal(reasoningKindOf([{ type: "reasoning", text: "摘要", providerMetadata: details("reasoning.summary", "reasoning.text") }]), "full");
+});
+
+test("a summary, later full text and intervening output stay distinct live and in flattened history", () => {
+  const summary = { type: "reasoning" as const, text: "Brief.", providerMetadata: { riaDisplay: { reasoning: "summary" } } };
+  const parts = [
+    summary, { type: "reasoning" as const, text: "Details." },
+    { type: "text" as const, text: "Update." }, { type: "reasoning" as const, text: "More." },
+    { ...summary, text: "End." },
+  ];
+  assert.equal(reasoningKindOf(parts), "full");
+  const live = readThinking({ id: "answer", role: "assistant", parts })!;
+  const saved = readThinking({ id: "answer", role: "assistant", parts: [{ type: "reasoning", text: live.text }],
+    metadata: { thinking: { kind: live.kind, marks: thinkingMarks(parts) } } });
+  assert.deepEqual(live.segments, [
+    { text: "Brief.", tools: [], summary: true }, { text: "Details.", tools: [] },
+    { text: "More.", tools: [] }, { text: "End.", tools: [], summary: true },
+  ]);
+  assert.deepEqual(saved?.segments, live.segments);
+});
+
+test("independent summary blocks stay separate live and after reload while deltas within a block join", async t => {
+  const { id } = await createChat({ title: "Summary blocks" });
+  t.mock.method(languageModel, "doStream", async () => ({
+    stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      const blocks = [["  Fi", "rst"], ["Second"], [], [" \n "], ["Th", "ird  "]];
+      for (const [index, chunks] of blocks.entries()) {
+        const id = "rs-1:" + index;
+        const providerMetadata = { riaDisplay: chunks.length ? { reasoning: "summary" } : { hidden: true } };
+        controller.enqueue({ type: "reasoning-start", id, providerMetadata });
+        for (const delta of chunks) controller.enqueue({ type: "reasoning-delta", id, delta });
+        controller.enqueue({ type: "reasoning-end", id, providerMetadata });
+      }
+      controller.enqueue({ type: "text-start", id: "t" });
+      controller.enqueue({ type: "text-delta", id: "t", delta: "Answer." });
+      controller.enqueue({ type: "text-end", id: "t" });
+      controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: usage(10) });
+      controller.close();
+    } }),
+  }));
+  const response = await post({ chatId: id, messages: [{ id: "user", role: "user", parts: [{ type: "text", text: "Think." }] }] });
+  assert.equal(response.status, 200);
+  const chunks = (await response.text()).split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+  let live: UIMessage | undefined;
+  for await (const message of readUIMessageStream({ stream: new ReadableStream<UIMessageChunk>({ start(controller) {
+    for (const chunk of chunks) controller.enqueue(chunk);
+    controller.close();
+  } }) })) live = message;
+  assert.ok(live);
+  const restored = await saved(id);
+  for (const message of [live, restored.ui]) {
+    const thinking = readThinking(message)!;
+    assert.equal(thinking.kind, "summary");
+    assert.equal(thinking.text, "FirstSecond \n Third");
+    assert.deepEqual(thinking.segments.map(segment => segment.text), ["First", "Second", "Third"]);
+  }
+});
+
+test("opaque empty blocks are hidden evidence only when there is no readable reasoning", () => {
+  for (const riaDisplay of [{ reasoning: "hidden" }, { reasoning: "summary", hidden: true }]) {
+    const providerMetadata = { riaDisplay, openai: { reasoningEncryptedContent: "private" } };
+    const empty = { type: "reasoning" as const, text: "", providerMetadata };
+    const shown = { type: "reasoning" as const, text: "Overview.", providerMetadata: { riaDisplay: { reasoning: "summary" } } };
+    const clock = createThinkingClock();
+    clock.stepStarted();
+    clock.stepFinished({ reasoning: [empty], hiddenReasoning: false });
+    assert.equal(clock.report()?.kind, "hidden");
+    const metadata = displayReasoningMetadata(providerMetadata);
+    assert.doesNotMatch(JSON.stringify(metadata), /private/);
+    assert.equal(readThinking({ id: "m", role: "assistant", parts: [{ ...empty, providerMetadata: metadata }] })?.kind, "hidden");
+    clock.stepStarted();
+    clock.stepFinished({ reasoning: [empty, shown], hiddenReasoning: false });
+    assert.equal(clock.report()?.kind, "summary");
+  }
+});
+
+test("long reasoning retains every summary boundary after reload", () => {
+  const parts = Array.from({ length: 300 }, (_, index) => ({
+    type: "reasoning" as const, text: index + " 🔎 " + "字".repeat(256),
+    ...(index % 2 && { providerMetadata: { riaDisplay: { reasoning: "summary" } } }),
+  }));
+  const live = readThinking({ id: "answer", role: "assistant", parts })!;
+  const restored = readThinking({ id: "answer", role: "assistant", parts: [{ type: "reasoning", text: live.text }],
+    metadata: { thinking: { kind: live.kind, durationMs: 90000, marks: thinkingMarks(parts) } } });
+  assert.equal(live.segments.length, parts.length);
+  assert.equal(restored?.durationMs, 90000);
+  assert.deepEqual(restored?.segments, live.segments);
+});
+
+test("stopping while the provider is summarizing preserves the public summary and its duration", async t => {
+  const { stopTurn } = await import("@/lib/chat/live-turns");
+  const id = (await createChat({ title: "Stopped summary" })).id;
+  let release = () => {};
+  t.mock.method(languageModel, "doStream", async () => ({
+    stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      release = () => controller.close();
+      const providerMetadata = { riaDisplay: { reasoning: "summary" } };
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      controller.enqueue({ type: "reasoning-start", id: "r", providerMetadata });
+      controller.enqueue({ type: "reasoning-delta", id: "r", delta: "Progress", providerMetadata });
+    } }),
+  }));
+  const response = await post({ chatId: id, messages: [{ id: "user", role: "user", parts: [{ type: "text", text: "Check." }] }] });
+  const reader = response.body!.getReader();
+  let wire = "";
+  try {
+    while (!wire.includes("reasoning-delta")) {
+      const chunk = await reader.read();
+      assert.equal(chunk.done, false);
+      wire += new TextDecoder().decode(chunk.value);
+    }
+    assert.equal(stopTurn(id), true);
+  } finally {
+    release();
+    while (!(await reader.read()).done) { /* Finish persistence. */ }
+    reader.releaseLock();
+  }
+  const { ui, payload } = await saved(id);
+  assert.equal(readThinking(ui)?.kind, "summary");
+  assert.equal(payload?.reasoning, "Progress");
+  assert.equal(typeof payload?.thinking?.durationMs, "number");
 });
 
 test("tool calls split the reasoning into stretches, live and from what was stored", () => {
