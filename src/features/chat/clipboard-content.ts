@@ -5,10 +5,58 @@ import { IMAGE_MEDIA_TYPES, MEDIA_LIMITS } from "@/lib/media/limits";
 const ignoredContent = "[data-chat-copy-ignore], .answer-fold-toggle, .code-block-head, .chat-picture-actions";
 const imageType = (type: string) => (IMAGE_MEDIA_TYPES as readonly string[]).includes(type);
 
+function formulaAt(node: Node) {
+  const element = node instanceof Element ? node : node.parentElement;
+  return element?.closest(".katex-display") ?? element?.closest(".katex");
+}
+
+// Only the two ends can cut a formula. Compare the actual selection with its
+// visible text, since the hidden MathML also contains the *entire* equation.
+function partialFormula(range: Range, formula: Element) {
+  const visible = formula.querySelector(".katex-html");
+  if (!visible) return;
+  const selected = range.cloneRange();
+  const last = visible.childNodes.length;
+  const start = range.comparePoint(visible, 0), end = range.comparePoint(visible, last);
+  if (start > 0 || end < 0) return "";
+  if (start === 0) selected.setStart(visible, 0);
+  if (end === 0) selected.setEnd(visible, last);
+  const text = selected.toString();
+  return text === visible.textContent ? undefined : text;
+}
+
+function selectionFragment(range: Range) {
+  // Clone whole wrappers even for a drag between individual glyphs. Never
+  // move the user's selection, and substitute only the selected glyphs at a cut.
+  const first = formulaAt(range.startContainer);
+  const last = formulaAt(range.endContainer);
+  const copy = range.cloneRange();
+  if (first) copy.setStartBefore(first);
+  if (last) copy.setEndAfter(last);
+  const fragment = copy.cloneContents();
+  const formulas = fragment.querySelectorAll(".katex");
+  formulas.forEach((formula, index) => {
+    const source = formula.querySelector('.katex-mathml annotation[encoding="application/x-tex"]')?.textContent;
+    if (source == null) return;
+    const boundary = (index === 0 && first) || (index === formulas.length - 1 && last);
+    const partial = boundary ? partialFormula(range, boundary) : undefined;
+    const display = formula.closest(".katex-display");
+    const delimiter = display ? "$$" : "$";
+    formula.replaceWith(partial ?? delimiter + source + delimiter);
+  });
+  return { fragment, hasFormula: formulas.length > 0 };
+}
+
 export function capturedSelection(selection: Selection, range: Range, body: HTMLElement) {
   const content = document.createElement("template");
+  let hasFormula = false;
+  function append(part: Range) {
+    const result = selectionFragment(part);
+    hasFormula ||= result.hasFormula;
+    content.content.append(result.fragment);
+  }
   const withinBody = body.contains(range.commonAncestorContainer);
-  if (withinBody) content.content.append(range.cloneContents());
+  if (withinBody) append(range);
   else {
     // A drag can span several messages, or start outside the transcript. Copy
     // the selected body fragments in order and leave the surrounding UI out.
@@ -20,7 +68,7 @@ export function capturedSelection(selection: Selection, range: Range, body: HTML
       if (!selected.contains(part.endContainer)) part.setEnd(selected, selected.childNodes.length);
       if (part.collapsed) continue;
       if (content.content.childNodes.length) content.content.append(document.createElement("br"));
-      content.content.append(part.cloneContents());
+      append(part);
     }
   }
   const hasControls = content.content.querySelector(ignoredContent) !== null;
@@ -29,18 +77,20 @@ export function capturedSelection(selection: Selection, range: Range, body: HTML
 
   // Preserve rendered line breaks. When a selection spans controls, omit their
   // text and derive the breaks from the remaining prose and code structure.
-  const plain = withinBody && !hasControls ? selection.toString() : proseText(content.content).replace(/^\n+|\n+$/g, "");
-  return { content, plain, hasImages: content.content.querySelector("img") !== null };
+  const plain = withinBody && !hasControls && !hasFormula ? selection.toString() : proseText(content.content).replace(/^\n+|\n+$/g, "");
+  return { content, plain, hasFormula, hasImages: content.content.querySelector("img") !== null };
 }
 
 function proseText(node: Node): string {
   if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? "";
   if (node instanceof HTMLBRElement) return "\n";
   if (node instanceof HTMLElement && node.matches("pre")) return `\n${node.textContent}\n`;
-  if (node instanceof HTMLTableRowElement) {
-    return Array.from(node.cells, cell => proseText(cell).replace(/\n+$/, "")).join("\t") + "\n";
+  // cloneContents omits the row itself when a selection stays in that row.
+  if (node instanceof HTMLTableRowElement || (node instanceof DocumentFragment && node.firstChild instanceof HTMLTableCellElement)) {
+    return Array.from(node.children, cell => proseText(cell).replace(/\n+$/, "")).join("\t") + "\n";
   }
   const text = Array.from(node.childNodes, proseText).join("");
+  if (node instanceof HTMLElement && node.matches(".katex-display") && !node.closest("td, th")) return `\n${text}\n`;
   return node instanceof HTMLElement && node.matches("p, li, blockquote, h1, h2, h3, h4, h5, h6") ? `${text}\n` : text;
 }
 

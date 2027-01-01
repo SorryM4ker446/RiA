@@ -1,4 +1,4 @@
-import { useRef, useState, type KeyboardEvent, type MouseEvent, type UIEvent } from "react";
+import { useRef, useState, type ClipboardEvent as ReactClipboardEvent, type KeyboardEvent, type MouseEvent, type UIEvent } from "react";
 import { createPortal } from "react-dom";
 import { ClipboardPaste, Copy, Image, ImagePlus, Redo2, Scissors, SquareDashed, Trash2, Undo2 } from "lucide-react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -71,12 +71,12 @@ async function pasteInto(input: HTMLTextAreaElement) {
   return !insert || !text || document.execCommand("insertText", false, text);
 }
 
-function messageBodyFor(target: HTMLElement) {
+function messageBodyFor(target: Element) {
   if (target.closest("[data-chat-copy-ignore], .answer-fold-toggle, .code-block-head, .chat-picture-actions")) return null;
   return target.closest<HTMLElement>("[data-chat-copy-body]");
 }
 
-function bodyTarget(target: HTMLElement, attachImage?: (url: string) => Promise<void>): Target | null {
+function bodyTarget(target: Element, attachImage?: (url: string) => Promise<void>): Target | null {
   const body = messageBodyFor(target);
   if (!body) return null;
   const scope = target.closest("pre") ?? body;
@@ -135,7 +135,7 @@ export function useChatContextMenu(conversationId: string | null, attachImage?: 
   const toast = useToast();
   const current = opening?.conversationId === conversationId ? opening : null;
 
-  function show(target: HTMLElement, event: MouseEvent | KeyboardEvent, point?: { x: number; y: number }) {
+  function show(target: Element, event: MouseEvent | KeyboardEvent, point?: { x: number; y: number }) {
     const menu = target instanceof HTMLTextAreaElement && target.hasAttribute("data-chat-draft") ? textareaTarget(target) : bodyTarget(target, attachImage);
     if (!menu) return;
     event.preventDefault();
@@ -160,8 +160,28 @@ export function useChatContextMenu(conversationId: string | null, attachImage?: 
 
   return {
     events: {
+      onCopy(event: ReactClipboardEvent<HTMLElement>) {
+        // Only replace native copy for a selection of chat math. In particular,
+        // an editor, a portal or a selection outside the transcript keeps its own copy behaviour.
+        if (event.defaultPrevented || !event.clipboardData || !(event.target instanceof Element) ||
+          event.target.closest("input, textarea, [contenteditable]")) return;
+        const body = messageBodyFor(event.target);
+        const selection = window.getSelection();
+        if (!body || !event.currentTarget.contains(body) || !selection || selection.isCollapsed) return;
+        const range = selection.getRangeAt(0);
+        if (!body.closest(".chat-transcript")?.contains(range.commonAncestorContainer)) return;
+        const captured = capturedSelection(selection, range, body);
+        if (!captured.hasFormula) return;
+        event.preventDefault();
+        if (captured.hasImages) {
+          void copyChatSelection(captured).catch(() => toast({ title: t("chat.messages.copyAnswerRefused"), tone: "error" }));
+        } else {
+          event.clipboardData.setData("text/plain", captured.plain);
+          event.clipboardData.setData("text/html", captured.content.innerHTML);
+        }
+      },
       onMouseDownCapture(event: MouseEvent) {
-        if (event.button !== 2 || !(event.target instanceof HTMLElement)) return;
+        if (event.button !== 2 || !(event.target instanceof Element)) return;
         const target = event.target;
         if (target instanceof HTMLTextAreaElement && target.hasAttribute("data-chat-draft")) {
           if (target.selectionStart !== target.selectionEnd) event.preventDefault();
@@ -170,10 +190,10 @@ export function useChatContextMenu(conversationId: string | null, attachImage?: 
         if (messageBodyFor(target) && window.getSelection()?.isCollapsed === false) event.preventDefault();
       },
       onContextMenu(event: MouseEvent) {
-        if (event.target instanceof HTMLElement) show(event.target, event, { x: event.clientX, y: event.clientY });
+        if (event.target instanceof Element) show(event.target, event, { x: event.clientX, y: event.clientY });
       },
       onKeyDownCapture(event: KeyboardEvent) {
-        if (event.nativeEvent.isComposing || !(event.target instanceof HTMLElement)) return;
+        if (event.nativeEvent.isComposing || !(event.target instanceof Element)) return;
         if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) show(event.target, event);
       },
       onScrollCapture(event: UIEvent<HTMLElement>) {

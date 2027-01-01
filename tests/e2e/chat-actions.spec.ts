@@ -213,6 +213,85 @@ test("portrait and landscape attachments keep their controls over the image at d
   }
 });
 
+test("copying a chat formula keeps one TeX source and respects partial selections", async ({ page }) => {
+  await page.addInitScript(() => {
+    navigator.clipboard.writeText = async text => { document.documentElement.dataset.menuCopy = text; };
+    window.addEventListener("copy", event => {
+      document.documentElement.dataset.keyboardCopy = event.defaultPrevented ? event.clipboardData!.getData("text/plain") : "native";
+      event.preventDefault(); // Observe the browser command without changing the system clipboard.
+    });
+  });
+  const sentence = "第 3 位由 $0$ 翻转为 $1$。仍为 $00101$。";
+  const content = [sentence, "", "\\[\\sqrt{x^2}\\]", "", "|步骤|值|", "|---|---|", "|结果|$00101$|",
+    "", "```text", "keep $1$", "```"].join("\n");
+  await mockHistory(page, [userMessage, { ...assistantMessage, content }]);
+  await page.goto("/chat?conversationId=chat-actions");
+  const body = page.locator('[data-message-role="assistant"] [data-chat-copy-body]');
+  const html = page.locator("html");
+  const menu = page.getByRole("menu", { name: "右键菜单" });
+  await expect(body.locator(".katex annotation")).toHaveText(["0", "1", "00101", "\\sqrt{x^2}", "00101"]);
+  await body.press("Shift+F10");
+  await menu.getByRole("menuitem", { name: "全选" }).click();
+  await body.press("Shift+F10");
+  await menu.getByRole("menuitem", { name: "复制", exact: true }).click();
+  const expected = sentence + "\n\n$$\\sqrt{x^2}$$\n步骤\t值\n结果\t$00101$\n\nkeep $1$";
+  await expect(html).toHaveAttribute("data-menu-copy", expected);
+  await expect(body).toBeFocused();
+  await page.keyboard.press("Control+c");
+  await expect(html).toHaveAttribute("data-keyboard-copy", expected);
+  await body.locator("tbody tr").evaluate(row => window.getSelection()!.selectAllChildren(row));
+  await page.keyboard.press("Control+c");
+  await expect(html).toHaveAttribute("data-keyboard-copy", "结果\t$00101$");
+
+  const display = body.locator(".katex-display");
+  await display.evaluate(node => window.getSelection()!.selectAllChildren(node));
+  await display.locator("svg").click({ button: "right", position: { x: 2, y: 2 } });
+  await menu.getByRole("menuitem", { name: "复制", exact: true }).click();
+  await expect(html).toHaveAttribute("data-menu-copy", "$$\\sqrt{x^2}$$");
+
+  const digits = body.locator(".katex").nth(2).locator(".katex-html .mord");
+  await digits.evaluate(node => window.getSelection()!.setBaseAndExtent(node.firstChild!, 4, node.firstChild!, 1));
+  await page.keyboard.press("Control+c");
+  await expect(html).toHaveAttribute("data-keyboard-copy", "010");
+  await digits.evaluate(node => window.getSelection()!.selectAllChildren(node));
+  await page.keyboard.press("Control+c");
+  await expect(html).toHaveAttribute("data-keyboard-copy", "$00101$");
+  await digits.evaluate(node => window.getSelection()!.setBaseAndExtent(node.closest("p")!, 0, node.firstChild!, 3));
+  await body.press("Shift+F10");
+  await menu.getByRole("menuitem", { name: "复制", exact: true }).click();
+  await expect(html).toHaveAttribute("data-menu-copy", "第 3 位由 $0$ 翻转为 $1$。仍为 001");
+
+  const draft = page.locator("textarea[data-chat-draft]");
+  await draft.fill("keep my selection");
+  await draft.selectText();
+  await draft.press("Control+c");
+  await expect(html).toHaveAttribute("data-keyboard-copy", "native");
+});
+
+test("copying a formula with an image keeps the picture and one TeX source", async ({ page }) => {
+  const url = "/api/media/11111111-1111-4111-8111-111111111111";
+  await page.addInitScript(() => {
+    window.addEventListener("copy", event => event.preventDefault());
+    navigator.clipboard.write = async items => {
+      const html = document.documentElement;
+      html.dataset.plainCopy = await (await items[0].getType("text/plain")).text();
+      html.dataset.richCopy = await (await items[0].getType("text/html")).text();
+    };
+  });
+  await mockHistory(page, [userMessage, { ...assistantMessage, content: "结果 $x$。![图](" + url + ")" }]);
+  await page.route("**" + url, route => route.fulfill({ contentType: "image/png", body: testPng }));
+  await page.goto("/chat?conversationId=chat-actions");
+  const body = page.locator('[data-message-role="assistant"] [data-chat-copy-body]');
+  await expect(body.locator(".katex annotation")).toHaveText("x");
+  await expect(body.locator("img")).toBeVisible();
+  await body.focus();
+  await body.evaluate(node => window.getSelection()!.selectAllChildren(node));
+  await page.keyboard.press("Control+c");
+  const html = page.locator("html");
+  await expect(html).toHaveAttribute("data-plain-copy", "结果 $x$。");
+  await expect(html).toHaveAttribute("data-rich-copy", /结果 \$x\$。.*data:image\/png;base64,/s);
+});
+
 test("the chat context menu preserves table columns and reports excess pasted images", async ({ page }) => {
   await page.addInitScript(() => {
     navigator.clipboard.writeText = async text => { document.documentElement.dataset.copiedText = text; };
