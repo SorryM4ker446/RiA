@@ -4,7 +4,9 @@ These rules apply to all Codex work in this repository.
 
 ## 1. Repository and collaboration rules
 
-RiA ships as an Electron desktop application. Use the desktop runtime as the baseline for design, implementation, and acceptance. Limit browser-specific logic to supported use cases.
+RiA is a desktop AI agent that helps users complete real-world tasks through model reasoning, tool calls, and reliable execution. Making RiA powerful, reliable, and easy to use takes priority over building a general-purpose agent framework.
+
+Use the Electron desktop runtime as the baseline for design, implementation, and acceptance. Limit browser-specific logic to supported use cases.
 
 ### Workspace and publication
 
@@ -34,8 +36,9 @@ Keep small, isolated changes lightweight. Investigate and verify more deeply whe
 
 Use engineering judgment to adapt design and validation to the requirements, evidence, and risks. Treat examples, implementation patterns, and verification methods as guidance unless the task, behavior contract, or repository rules require them. Avoid work or complexity added solely to demonstrate compliance.
 
+- Use [the documentation index](docs/README.md) to find the architecture, behavior contracts, and validation guides relevant to the task. Check them against the current source.
 - Before implementation, identify the intended outcome, acceptance criteria, and existing behavior to preserve. Change established behavior only when the requested outcome requires it.
-- Within the user's stated scope, check comparable workflows and shared contracts for capabilities and lifecycle behavior the requested outcome reasonably implies. Include these in the acceptance criteria even when the user has not listed each one. Explain material differences from established behavior.
+- Within the user's stated scope, check comparable workflows and shared contracts for capabilities and lifecycle behavior the requested outcome reasonably implies. Include implied behavior in the acceptance criteria when the requested outcome or an applicable contract depends on it. Explain material differences from established behavior.
 - Trace the relevant flow across components or services when behavior spans those boundaries. Identify who owns the authoritative data and state, which interfaces and consumers are affected, and how the change could affect them.
 - Distinguish observed facts and confirmed causes from hypotheses and unverified assumptions. Treat a screenshot, failing test, or reported symptom as a starting point for investigation.
 - For bugs, use reversible experiments as needed to test hypotheses. Identify the failure mechanism before choosing a lasting fix. State when the cause remains uncertain.
@@ -43,7 +46,7 @@ Use engineering judgment to adapt design and validation to the requirements, evi
 
 ## 3. Choose the simplest design that satisfies the contract
 
-Do not narrow the required behavior to reduce implementation effort. Reuse established mechanisms when their contracts fit. Judge simplicity by the state, coupling, special cases, and long-term maintenance burden each option leaves in the system. A broader change can be simpler when it removes workarounds or addresses the cause directly. Prefer the narrower change only when the options meet the same acceptance criteria and their tradeoffs are otherwise comparable.
+Do not narrow the required behavior to reduce implementation effort. Reuse established mechanisms when their contracts fit. Judge simplicity by the state, coupling, special cases, and long-term maintenance burden each option leaves in the system. Weigh the scope, risk, and maintenance cost of each option against its benefits. A broader change can be simpler when it removes workarounds or addresses a shared cause. Prefer the narrower change when it meets the same requirements without introducing unnecessary complexity.
 
 - Keep one authoritative source for each fact. Avoid unnecessary duplicated state, hidden synchronization, and fragile execution-order dependencies.
 - Before writing custom code to address an apparent limitation of a dependency, check whether the current version or a newer release meets the requirement. Weigh the benefits of upgrading, compatibility risks, and migration effort alongside the long-term cost of maintaining custom code.
@@ -57,8 +60,8 @@ Do not narrow the required behavior to reduce implementation effort. Reuse estab
 ### Model autonomy and reliable execution
 
 - Let the model interpret intent, weigh evidence, and choose an approach when decisions depend on context. Provide the capabilities, context, execution environment, and feedback needed to make those decisions reliably.
-- Prefer reusable capabilities. Before adding a mechanism, identify the gap in capability, evidence, feedback, or enforcement. Consider whether improving an existing mechanism would close that gap more simply.
-- Use individual cases to improve the model's ability to solve a class of problems. Avoid hardcoding case-specific solutions or assumptions about user intent, task strategy, or completion in code or prompts. Use specialized implementations when material gains in correctness, reliability, efficiency, or safety justify any loss of generality.
+- Reuse capabilities where workflows share the same requirements. Before adding a mechanism, identify the gap in capability, evidence, feedback, or enforcement. Consider whether improving an existing mechanism would close that gap more simply.
+- Use individual cases to improve the model's ability to solve a class of problems. Avoid hardcoding case-specific solutions or assumptions about user intent, task strategy, or completion in code or prompts. Choose specialized implementations when they better serve user needs or improve correctness, reliability, usability, efficiency, or safety.
 - When diagnosing agent failures, check which instructions, context, evidence, and feedback the model actually received. Consider model capability, tool interfaces, and execution behavior. Fix the problem at the layer responsible for it.
 - Use prompts to guide judgment. Do not rely on prompt changes to compensate for missing capabilities, incomplete evidence, or unreliable execution.
 - Enforce permissions, safety boundaries, and other mandatory constraints in code independently of model judgment.
