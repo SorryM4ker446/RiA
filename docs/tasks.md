@@ -22,7 +22,7 @@ A task made from the brief or the summary remembers its template. The model answ
 
 ## One conversation per task
 
-The first run of a prompt task creates a conversation named after the task. Every later run adds its prompt and answer to that same conversation, so the model sees what earlier runs said and you find all of the task's output in one place. Repeated runs never leave a trail of new conversations.
+The first admitted prompt creates a conversation named after the task. Later runs use that conversation, so the model can see earlier work and you find the task's output in one place.
 
 The row's name opens the conversation, and so does **Open conversation** in its ⋯ menu, a run in the run history, the task's notice in the reminder center and a click on its system notification. Each opens that conversation even when chat last had another one open. If you delete the conversation, the next run starts a new one. Deleting the task keeps its conversation and its run history. You can still answer a pending request there. Answering it closes the wait in the run history and marks the corresponding notice as read.
 
@@ -36,7 +36,7 @@ A task's conversation uses the **General assistant**. You cannot apply an assist
 
 Besides its prompt and schedule, a task decides how every turn in its conversation runs, a run and a message you type there alike. These are under **Advanced** in the task form. A built-in action has no conversation and takes none of them.
 
-- **Model**: the task's own model, or, while it is set to **Follow the default chat model** (the default), the default chat model at the time of each turn. A template's bound model plays no part. The model picker in the conversation shows the task's model, and choosing one there changes the task; **Default** hands it back to the default chat model. A model that has since been removed from the library is refused when a run starts, rather than replaced with another.
+- **Model** uses the task's own model or, with **Follow the default chat model**, the default at the time of each turn. Choosing a model in the conversation changes the task. **Default** returns it to the workspace default. You can edit other fields while a saved model is unavailable. A removed model or [access refusal](model-usage.md#after-changing-an-api-key) blocks the run until you resolve the problem or change the selection.
 - **Working folder**: none by default, so a task starts as a conversation without a workspace. A folder chosen for the task is the one its turns work in, from the first run on, and it stays with the task if the conversation is deleted. The folder picker in the conversation changes the task's folder. Withdrawing the folder's permission clears it.
 - **Approval rule** defaults to **Ask**. An edit or command that needs approval waits in the task's conversation. **Accept edits** permits edits to workspace files. **Auto** also allows reviewed commands and extension calls that pass review. **Full access** permits these actions without review. See [approval rules](terminal-tools.md#approval-rules) and [Approvals](#approvals).
 - **Long-term memory**: off by default: a task repeats the same instruction by itself, and what it says is not something you said about yourself. Turned on, the task's conversation reads and adds to MEMORY.md like any other; turned back on after a while off, nothing said while it was off is read for notes. The memory switch in the conversation changes the task's.
@@ -94,14 +94,16 @@ If the model calls a tool that needs your approval, RiA saves the request in the
 
 Approve or reject it in the conversation, and the turn carries on as it would have with you present. Until you answer, later runs of that task do not send another message past the open request; each one records **Needs approval** and does nothing else.
 
-Answering the request, declining it or sending a new message past it closes that wait and marks the matching notice read. An older response cannot close a newer request. Approving a call that came from an automatic run keeps its background spending limits and external file restrictions.
+Answering the request, declining it or sending a new message past it closes that wait and marks the matching notice read. An older response cannot close a newer request. A [resumed approval](../src/lib/chat/turn.ts) from an automatic run keeps its background spending limits and external file restrictions. Since the user is now present, the resumed turn can ask an interactive question.
 
 ## Background task rules
 
 **Settings → Automation & notifications → Background task rules** covers prompt tasks that start on their own. **Run now** uses the normal interactive limits. Backups and backup reminders use no model calls.
 
 - **Runs a day** accepts 0–1,000 and defaults to 1,000. Each automatic prompt takes one place, even if it needs several model calls. A task still waiting for approval sends no new prompt and uses no additional place. At the limit, RiA records **Skipped**, sends a notice and advances the schedule. A skipped one-off occurrence is used up.
-- **Estimated limit per call** and **Estimated daily limit** are optional USD limits. RiA reserves the estimate before sending each attempt. With either limit set, missing prices or an estimate above the remaining allowance can block a call with `BACKGROUND_LIMIT`. A failed attempt keeps its reservation. Concurrent calls cannot both spend the same remaining allowance.
+- **Estimated limit per call** and **Estimated daily limit** are optional USD limits. RiA reserves the estimate before sending each attempt. With either limit set, missing prices or an estimate above the remaining allowance can block a call with `BACKGROUND_LIMIT`. RiA releases a reservation only when [settlement](model-usage.md#call-attribution-and-admission) confirms a local failure or stop before submission. Submitted calls and attempts still pending at restart keep their reservations. Concurrent calls cannot both spend the same remaining allowance.
+
+The [scheduler](../src/lib/scheduler/jobs.ts) claims the occurrence before the [chat caller](../src/lib/chat/unattended.ts) acquires the conversation and checks for a pending approval. For automatic prompts, [`admitTaskPrompt`](../src/lib/scheduler/runner.ts) then checks the current model binding in the same transaction that reserves the daily place and links a new conversation if needed. If the task follows a missing default or the selected model already has an access refusal, this check leaves no empty conversation and uses no daily place. A refusal from the provider after admission still counts as a run.
 
 Estimates include visual input and tool definitions when present. The same spending limits cover [sub-agent](subagents.md) calls, summaries needed during the turn and follow-ups on automatic reports. Each image attempt, including a fallback, needs its own rate and allowance when a money limit is set. Estimates can differ from provider charges.
 
@@ -195,6 +197,9 @@ A conversation reads back with `task`: `{ id, model }` for a task's conversation
 
 ## Verification
 
-Server tests cover cron parsing and daylight saving, one-off times, concurrent claims, catch-up, late and missed runs, interruption, restore deferral, one conversation across runs, a deleted conversation, a message from a page that missed a run, provider failure, approvals that stop a run and settle once answered, stopping, notification claims, rewording into the interface language, the task's model deciding run and typed turns, the task's folder, a refused template, an unchanged schedule on edit, tasks run only by hand, the task's memory switch, effort and notification choice, settings refused for built-in actions, and the route boundaries. A desktop migration test converts to-dos and every old schedule kind, and moves a folder chosen in a task's conversation onto its task. Browser tests create, edit, run, pause and delete tasks through the page, and run a due task through the real desktop startup scheduler against the offline model fixture.
+- [Task lifecycle](../tests/server/tasks.test.ts) covers schedules and clock changes, concurrent claims, settings, conversation ownership, approval waits, cancellation, restart and settlement without replay. Check [scheduler races](../tests/server/scheduler-fixes.test.ts) for overlapping polls and stale notifications.
+- [Model access](../tests/server/model-access.test.ts) checks that an unavailable binding survives unrelated edits and that refusal at admission leaves both the conversation list and daily count unchanged.
+- [Desktop migration](../tests/desktop/unified-task-migration.test.ts) converts to-dos and older schedules and moves a conversation's folder to its task.
+- [Task UI](../tests/e2e/tasks-ui.spec.ts) covers creating, editing, running, pausing and deleting tasks. [Execution history](../tests/e2e/execution-history.spec.ts) runs the startup scheduler in a standalone service with an offline model and checks that a later manual run continues the same conversation.
 
 Automated checks do not establish Windows notification display, Focus Assist, physical sleep and wake, or real-model behaviour. Check those by hand before a release.

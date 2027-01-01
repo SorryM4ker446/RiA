@@ -7,13 +7,15 @@ RiA uses internal model calls for application tasks and lets the chat model dele
 | Started by | RiA itself, around a turn | The model, with the `runSubagent` tool, when it judges the work suits one; the composer does not offer it |
 | Work | Approval review under Auto, context and task summaries, long-term memory, [result counts for legacy search calls](web-search-budget-and-quality.md#limits-and-failure-handling) | Any self-contained piece of work the model hands off |
 | Model | The internal sub-agent model, or the model the work is for | The conversation's model |
-| Tools | None | Read-only by default, bounded by the parent turn and the current delegation |
+| Tools | No executable tools | Read-only by default, bounded by the parent turn and the current delegation |
 | Input | RiA prepares a separate request | A task brief and optional parent context or follow-up history |
-| Usage source | `tool` or `summary` | `agent` |
+| [Usage source](model-usage.md#call-attribution-and-admission) | `tool`, `summary`, `memory-extraction`, `memory-topics` or `scheduled` for automatic task reviews | `agent` |
 
 ## Internal sub-agents
 
-Choose an **Internal sub-agent model** under **Settings → Models → Defaults & call settings**. Without a separate selection, RiA uses the model associated with the task. If a different internal model fails and the caller allows fallback, RiA can try the task's model once within the remaining deadline. Summary calls have their own input and call allowances. These internal jobs receive fixed instructions and no tools.
+Choose an **Internal sub-agent model** under **Settings → Models → Defaults & call settings**. Without a separate selection, RiA normally uses the model associated with the task. Internal jobs receive fixed instructions. A [summary request](../src/lib/chat/task-summary.ts) can preserve tool definitions to reuse a cached conversation prefix, with tool calls disabled.
+
+If a different internal model fails and the caller allows fallback, [`runInternalAgent`](../src/lib/agents/internal.ts) can try the task's model once within the remaining deadline and call allowance. An explicit [key or model refusal](model-usage.md#after-changing-an-api-key) stops that handoff. Before submission, [access checks](../src/lib/models/access.ts) also reject a change to the internal model selection or either credential. This prevents a queued retry from sending the same material through a newly configured connection.
 
 ## Task sub-agents
 
@@ -45,8 +47,11 @@ separate view based on its tools and directory. Later messages and sibling
 reports do not flow into the running child. [Steering the parent](conversation-management.md#changing-a-task-while-it-runs) requests cancellation of children working on the old plan. The parent can reassign work with a new brief. Review any actions that had already started.
 
 The snapshot contains visible user text, eligible conversation text and paired
-file or document reads that the child can access. File paths use the delegated
-root. RiA excludes raw attachments, reasoning, approvals and application notices
+file or document reads that the child can access. For a delegated directory,
+[context filtering](../src/lib/agents/parent-context.ts) makes paths relative
+to that root and excludes reads outside it, the parent's assistant text and
+the prior summary. User instructions and revisions can still carry over.
+RiA excludes raw attachments, reasoning, approvals and application notices
 and filters recognizable credentials. Keep secrets out of briefs and messages.
 Earlier work stays compressed. A summary with mixed or unknown sources is
 excluded, with eligible user excerpts kept when available. A replayed request
@@ -91,15 +96,28 @@ Model calls, usage records and application caches still operate. Inherited comma
 share the user's normal operating system permissions and working files. RiA does
 not create a separate process sandbox or working copy for this task.
 
-To follow up, set `previousId` to the last successful run's `id` and omit
+To follow up, set `previousId` to the latest completed run's `id` and omit
 `context`, including `fresh`.
 Repeat any directory restriction.
 The workspace, directory identity, document scope and unattended mode must match.
-Recent briefs, reports and action names can carry over. The runtime checks the new
+[Follow-up history](../src/lib/agents/subagent-history.ts) requires a visible
+`done` record with a report. Recent briefs, reports and action names can carry
+over, including an indication that a result was unverified. The runtime checks the new
 request against the current parent turn and applies the current approval rules.
 
 ### Execution and reporting
 
+- **Scope.** [`prepareDelegation`](../src/lib/agents/task-runtime.ts) binds the
+  workspace and applies the [delegated tool filter](../src/lib/agent/delegation.ts)
+  before the child starts. It tracks the versions of documents used in the handoff
+  and subsequent reads. A revoked grant or conflicting document version stops the
+  child. If access fails at the final check, RiA withholds the report text and
+  the arguments of held actions.
+- **Model.** [`runTaskAgent`](../src/lib/agents/task.ts) checks the conversation's
+  selected model before starting its own [step loop](agent-architecture.md#what-the-loops-share).
+  A permitted [model switch](model-usage.md#optional-fallback) refits the child's
+  context. A recorded access refusal blocks another submission. The child reports
+  a sanitized provider error to the parent.
 - **Independent compaction.** Each sub-agent's context is compacted like
   the main conversation's when it grows, through the internal sub-agent, and those
   summaries draw on the turn's allowance of summary calls, shared with the main
@@ -125,6 +143,8 @@ request against the current parent turn and applies the current approval rules.
   `actual` once a mode is applied, and an optional `reason`. The status is `failed`
   with `error` when the provider fails, which the main answer can report, and `stopped`
   when the user stopped it from its card (the turn then carries on without the report).
+  A `done` report can still have an `error`. Check [held actions](../src/lib/agents/report-status.ts)
+  and [other evidence gaps](agent-architecture.md#interpreting-a-result) before relying on it.
 - **Records and cost.** Its tool calls are steps of the turn's run, recorded under
   the call that started it (`agent_steps.parentToolCallId`); the execution record
   shows them inside the sub-agent's entry, with its report and the actions it did not
@@ -140,38 +160,45 @@ include the number of tool calls in completed steps. This count can advance
 even when consecutive steps use the same tool. It includes unsuccessful
 calls, so check the report for the actual outcome.
 
-Every sub-agent has a record in `subagent_runs` (status, report, actions not run, whether
-the model has been given the report), kept by the registry in `src/lib/agents/subagents.ts`.
-The service delivers a background report automatically. A large report can arrive as a preview with a reference to the saved evidence. It counts as handed over only when
-the conversation has saved what carries it, and it is marked in the same write; until
-then it stays waiting:
+The [registry](../src/lib/agents/subagents.ts) stores each child's status,
+report and actions it could not run in `subagent_runs`. A foreground child
+returns its result directly and sets `delivered` when it finishes. A failed
+result write returns `persistence-error` to the caller.
 
-- **During the turn.** Before each step, reports of background sub-agents that have
-  ended are taken and sent as an automatic notice, marked as not coming from the user;
-  the turn keeps it for its remaining steps. An explicit tool read also holds the report
-  for that turn. The report is marked given in the same transaction that saves the
-  successful answer. A turn that fails, is stopped, or ends asking for an approval
-  leaves them waiting: the turn that resumes from the approval takes them again. A later
-  turn reads a given report again with `checkSubagents`, by id; it is not written into
-  the conversation's history.
+For background work, `delivered: true` closes automatic delivery. The flag
+alone cannot establish that a model saw the report. Cancelling a [task run](../src/lib/chat/unattended.ts)
+closes its pending reports. When a [history rewrite](../src/lib/chat/store.ts)
+removes a launch receipt, RiA closes delivery for that child too.
+The records remain available for inspection.
 
-  Actions held for approval keep delivery blocked across approval steps in
-  the current reply and follow-ups within the same scheduled task.
-  A later manual question can use the body of an older
-  report when the only issue was a held action. Reading it grants no permission
-  to execute the action. An empty report cannot establish a verified result.
-- **After the turn.** A completed or failed background report can wake an
-  idle conversation once its parent has saved a successful reply. Older
-  reports with no link to a parent can still wake it. A stopped or interrupted
-  child, or a report linked to a failed or canceled turn, waits for a normal
-  follow-up. These reports stay out of automatic notices and their later steps.
-  You can still inspect them from the conversation.
+- **During the turn.** When `runSubagent` is available, the [chat loop](../src/lib/chat/stream.ts)
+  checks for eligible background reports before each step. It can send a
+  preview as an application notice with a reference to the full report. A [complete lookup](../src/lib/chat/answer-harness.ts)
+  through `checkSubagents` also counts when it includes the finished report
+  and `notRun`. Lists, searches and partial reads alone do not count.
+  RiA marks these reports delivered in the transaction that saves a successful
+  answer. Failure, a stop or a pause for approval leaves them pending unless
+  delivery closes separately. A resumed turn can receive them again.
 
-  The notice and its delivery marks are saved together. If another reader
-  already received some reports, RiA selects the remaining ones again.
-  A pending approval pauses automatic notices. Answering it resumes the
-  conversation, and declining it lets waiting reports wake the conversation.
-  A failed save leaves reports available for the next request.
+  A child can deliver a report while leaving actions unexecuted. Those actions
+  keep [task completion](agent-architecture.md#interpreting-a-result) blocked
+  across approval steps in the same reply and follow-ups within the same
+  scheduled task. A later manual question can use an older report when the only
+  issue was a held action. Reading it grants no permission to run that action.
+  An empty report cannot establish a verified result.
+- **After the turn.** A pending report from a completed or failed child can
+  [wake an idle conversation](../src/lib/agents/subagent-continuation.ts)
+  once its parent has saved a successful reply. Older reports with no link to
+  a parent can still wake it. Pending reports from stopped or interrupted
+  children or from failed or cancelled parent runs wait for a normal follow-up.
+  RiA excludes them from automatic notices and their later steps.
+
+  [Saving the notice](../src/lib/chat/persistence.ts) marks its reports delivered
+  in the same transaction. If another reader claimed some reports first, RiA
+  selects the remaining ones again. A failed notice save leaves the reports
+  pending. Once the notice commits, a failure in the subsequent answer cannot
+  trigger a second notice for those reports. A pending approval pauses notices
+  until the user answers or declines it.
 
   A notice uses the usual completion alert and keeps unattended tool rules
   in a task conversation. [Spending limits](model-usage.md#turn-usage)
@@ -246,6 +273,8 @@ on `/api/conversations/events`; `GET /api/conversations/[id]/subagents` lists th
 | --- | --- |
 | [Delegated directories](../tests/server/delegated-directory.test.ts) | Containment, workspace instructions, scoped search cursors and grant changes |
 | [Task execution](../tests/server/subagents.test.ts) | Context selection and fallback, authority, follow-ups, approval, interruption, concurrent tasks and report delivery |
+| [Model access](../tests/server/subagent-model-access.test.ts) | Refused credentials, changes during handoff, sanitized errors and submission counts |
+| [Background delivery](../tests/server/subagent-wake.test.ts) | Parent outcome, conversation isolation, task ownership and spending limits |
 | [Reports](../tests/server/subagent-reports.test.ts) | Context metadata, task ownership, stop races, bounded previews, literal searches and pagination |
 | [Report calculations](../tests/server/report-analysis.test.ts) | Record boundaries, filters, exact matches, distinct counts, ordering, source excerpts and incomplete scans |
 | [Shared interface](../tests/e2e/subagents.spec.ts) | Foreground and background cards, execution history and automatic continuation notices |

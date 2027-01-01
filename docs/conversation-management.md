@@ -78,6 +78,8 @@ Unknown/duplicate query parameters and invalid fields return the shared error en
 
 The sidebar reads a project's own pages with `group=project` and `workspace=id:<grant-id>`. This scope lists active conversations assigned to the project and skips the pinned and scheduled sections. Its cursors are scoped to the project list.
 
+The [message API](local-api.md#conversation-and-message-pagination) returns a [display copy](../src/lib/conversations/message-view.ts) with visible steps. Private replay fields and saved request context stay in the service. The next request restores [compatible history](context-management.md#history-and-reasoning-replay) from matching saved messages.
+
 ## SQLite migration and maintenance
 
 The SQL migration adds organization fields, tag relations, and SQLite FTS5 trigram tables for titles and message text. It backfills existing records and uses triggers for inserts, edits, regeneration and deletion cascades. Stable application IDs connect the index to records even after SQLite `VACUUM`; ID tokens are used internally for efficient index maintenance, not searched by the conversation API. Known structured message formats contribute only their text, excluding media payloads and tool internals. Malformed structured messages remain stored but contribute no search text.
@@ -112,6 +114,8 @@ The dot means one of five things, also read out to screen readers:
 - **New answer** — an answer ended there that has not been opened yet. Opening the conversation clears it; the conversation open in chat never shows it.
 
 Clicking a row opens that conversation in chat and keeps the loaded sidebar pages. Scroll down at the bottom of the sidebar or a project list to fetch older conversations. For a slow request, a small progress indicator appears over the list without moving existing rows. If a request fails, scroll down again to retry. The sidebar refreshes the list after changes to conversations or tasks and when the window returns to view. A read receipt refreshes the affected row. There is no polling. The chat page and the sidebar share one list.
+
+Row menus in the sidebar open from the keyboard and return focus to their button when dismissed. Cancelling a rename keeps the title. Export actions on management cards use the same icon-and-button treatment as the other secondary actions.
 
 ## Several conversations at once
 
@@ -186,27 +190,21 @@ When you send a message, the composer clears and the client keeps a pending copy
 
 If a connection drops before confirmation, the client checks the message ID against the conversation and catches up on replies once it confirms the write. Each pending copy is stored separately. A second window waits for the sending window to confirm or check the write before recovering it. Queued messages keep their ID across windows so they are sent only once. Editing a queued message into an empty composer also checks for a draft saved in another window. When the service is unreachable, pending copies stay on hold until history reloads and each check succeeds. Pending copies never send automatically.
 
-Replacing or deleting an assistant reply also closes automatic delivery for background reports launched by that reply. The underlying execution records remain available. A failed regeneration leaves the original reply and its pending reports intact. The chat page waits for the regeneration's service turn to settle and synchronizes the saved history before using it for another request.
+When a reply is replaced or deleted, the [message store](../src/lib/chat/store.ts) closes automatic delivery for background reports whose launch receipts disappear. The underlying execution records remain available. A failed regeneration leaves the original reply and its pending reports intact. The chat page waits for the regeneration's service turn to settle and synchronizes the saved history before using it for another request.
 
 In a browser, drafts and queued messages continue to use local storage under `ria.chat.*` keys. The conversation/task panel layout is also stored in local storage. Values from before the RiA rename, under `private-ai.chat.*`, retain their compatibility handling; the panel layout is applied from either key before the first paint. A value already saved under the current layout key wins over the old one.
 
 ## Conversation titles
 
-A new conversation is titled with its first message until a short title is written for it
-(`src/lib/chat/conversation-title.ts`). Once a turn of the user's is answered, the internal
-sub-agent model reads the recent conversation (up to eight messages, about 1,800 characters)
-and writes a title of at most 36 characters in the user's language, or none while the
-conversation is only a greeting or a vague opener. Naming can run again after the next text turn,
-up to three attempts. If none writes a title, the first message stays the title. The title is
-written once and kept: it names the task the conversation was opened for. Naming never holds
-up the answer (it starts when the turn ends, outside the turn's own place for calls), and a
-failed or malformed reply leaves the title as it was. When to name was compared with a real
-model (GPT-6 Luna) on a greeting before the request, a clear task, a request made over several
-turns, a long first message, in Chinese and English: naming from the first message alone
-titled greetings ("请求帮助", "General conversation"), while asking after each message with
-leave to wait named every one by its task. This follows Codex's thread titles (a short
-model-written task title, with the first message standing in until then) and Claude Code's
-session names.
+A new conversation can use the first available user text as a placeholder.
+After an answer, [automatic naming](../src/lib/chat/conversation-title.ts)
+asks the internal model for a title of up to 36 characters in the user's language.
+It uses up to eight recent messages, about 1,800 characters in total, so a later
+request can give meaning to a greeting. Naming runs independently of the reply.
+An empty, invalid or failed response leaves the placeholder in place for another
+turn. RiA reserves each attempt in storage before calling the model. The limit
+of three attempts survives a restart. [Naming tests](../tests/server/conversation-title.test.ts)
+cover the limit and a manual rename while the model is working.
 
 `chats.titleSource` says who the title is from: `auto` for the placeholder made from the first
 message (the only title a model may replace), `named` once a title was written or given up on,
@@ -256,24 +254,19 @@ The transcript follows incoming content while the reader is at the bottom. Scrol
 
 ## Summary invalidation
 
-Editing, deleting or successfully regenerating history clears the stored compression
-and increments its history revision in the same transaction. Saving a new message
-changes neither. Rewriting a saved message, as an answer continuing after an approval
-does, increments the revision and clears the summary unless the summary provably ends
-before that message. Summaries are built from stored message content rather than a
-stale browser transcript. Stored messages use the same bounded record form as in-turn folds, without replaying
-approval metadata, reasoning or attachment bytes.
-A model result is saved only if the history revision
-still matches; a slower result cannot restore obsolete decisions after an edit.
-A missing covered message causes fallback to existing bounded history excerpts.
-Cached summaries are reused only when both revision and covered identity match.
+The [message store](../src/lib/chat/store.ts) updates summary coverage in the same transaction as the history change.
 
-Where the summary ends, the transcript shows a marker that opens to what it says.
+| Change | Effect on the saved summary |
+| --- | --- |
+| Append a message | Keep the summary and history revision. |
+| Edit or delete a message, or commit a regeneration | Clear the summary and advance the revision. Regeneration first checks that the affected history still matches the snapshot it used. |
+| Save the continuation of an existing reply after approval | Advance the revision. Keep a summary ending before the reply, or one that only covers tool work within a turn. Otherwise clear it. |
+
+[Summary writes](context-management.md#saving-a-summary) check the revision so a slow result cannot restore obsolete decisions. Older-turn summaries use bounded records from storage. A record can show whether a tool was approved while omitting the approval ID, reasoning and attachment bytes. If a named boundary message is missing, RiA ignores that summary and can use excerpts. A summary covering whole messages has a marker in the transcript that opens the summary.
+
+Check [history integrity](../tests/server/history-integrity.test.ts) for concurrent edits and [message persistence](../tests/server/chat-message-persistence.test.ts) for rollback, identity and approval continuations.
 
 The additive migration drops earlier unverifiable summaries while preserving all
 original messages. Desktop startup snapshots existing data before this migration.
 Versioned summaries survive portable restore with remapped message identities;
 legacy or inconsistent summary evidence is discarded and can be recomputed later.
-This is compression invalidation, not deletion of the conversation history.
-
-Row menus in the sidebar open from the keyboard and return focus to their button when dismissed; cancelling a rename keeps the title. Export actions on management cards use the same icon-and-button treatment as the other secondary actions.

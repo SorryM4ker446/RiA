@@ -14,7 +14,7 @@ During long tool runs, RiA periodically reminds the model to consider a checklis
 
 ## Questions (`askUser`)
 
-When the next step depends on your choice, RiA can pause the answer and ask one to three questions. Each has two to five options. A question waits for your response even under **Auto** or **Full access**. Scheduled tasks cannot ask these questions.
+When the next step depends on your choice, RiA can pause the answer and ask one to three questions. Each has two to five options. A question waits for your response even under **Auto** or **Full access**. RiA omits this tool during [automatically scheduled prompts](tasks.md#while-ria-is-running) and task report follow-ups. A prompt started with **Run now** can ask a question.
 
 - For one single-choice question, choosing an option submits it immediately. For multiple selections or questions, use **Next**, **Back** and **Submit**. Answer each question before submitting.
 - Use **↑** and **↓** to move between rows or a number to choose an option. Choose **Other…** to give an individual answer in your own words.

@@ -46,9 +46,12 @@ the same user statement or a different hint does not start another pending extra
 
 **Extracting.** RiA takes a snapshot of up to forty recent messages and applied revisions,
 including revisions already used in an answer that is still being written. A separate
-background call reads that snapshot and the current notes. It runs on the internal
-sub-agent model when one is chosen, and on the conversation's model if there is none or it fails. It
-follows the conversation's thinking setting.
+background call reads that snapshot and the current notes. The [internal agent](../src/lib/agents/internal.ts)
+uses the configured internal model or, if none is selected, the conversation's
+model. It reads the thinking preference from model settings. An eligible failure
+can lead to a second attempt on the conversation's model. A confirmed
+[access refusal](model-usage.md#after-changing-an-api-key) or a failed
+[pre-submission check](../src/lib/memory/extraction.ts) stops that switch.
 
 The reply can confirm a current-conversation instruction or a successful write to a project
 file. For a requested long-term memory change, a scheduled extraction is pending and the
@@ -98,11 +101,12 @@ the result uses the data already received. If you are reading a topic, it stays 
 Going back to **Memory** shows the latest grouping and focuses the group containing
 the first note you were reading.
 
-When sorting is needed, RiA sends the notes and current groupings to the internal
-sub-agent model. The default chat model can handle the work if no internal model is
-selected or it fails. A configured fallback can also receive the notes. These settings
-may differ from the model that extracted the notes. The model returns line numbers,
-titles and short summaries. Sorting can incur charges. **Settings → Usage** lists
+[Topic sorting](../src/lib/memory/topics.ts) uses the same internal agent rules
+with the default chat model in place of the conversation model. A configured
+fallback can also receive the notes and current groupings. RiA checks the
+document revision again before submission, including after a wait for capacity.
+The model returns line numbers, titles and short summaries. Sorting can incur
+charges. **Settings → Usage** lists
 **Memory extraction** and **Memory topic sorting** separately.
 
 MEMORY.md stays the only source. Topics are joined to it when read, so they cannot show a

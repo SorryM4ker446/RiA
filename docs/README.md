@@ -31,10 +31,12 @@ Start with the [desktop process diagram](project-structure.md#desktop-processes-
 
 | Question | Reading path |
 | --- | --- |
-| What survives a reload or a lost connection? | [Drafts and saved messages](project-structure.md#two-stores-for-a-desktop-conversation) → [submission and reply](project-structure.md#5-from-a-submission-to-a-saved-reply) → [restart recovery](execution-history.md#resuming-after-a-restart) |
-| Which callers share the agent loop? | [Chat, scheduled prompts and sub-agents](agent-architecture.md#entry-points) → [Runtime and Harness responsibilities](agent-architecture.md#what-the-loops-share) |
-| Why did a tool run, wait or stop? | [Tool discovery and dispatch](tool-trigger-unified-pipeline.md) → [approval and resumption](agent-architecture.md#following-a-reply-through-approval) → [execution and delivery](agent-architecture.md#interpreting-a-result) |
-| Where does a provider change take effect? | [Provider integration](model-catalog.md#provider-integration) → [request budgets](context-management.md#request-budgets) → [fallback and usage](model-usage.md#optional-fallback) |
+| What survives a reload or a lost connection? | [Drafts and saved messages](project-structure.md#two-stores-for-a-desktop-conversation) → [submission and reply](project-structure.md#5-from-a-submission-to-a-saved-reply) → [save transaction](execution-history.md#saving-a-reply) → [restart recovery](execution-history.md#resuming-after-a-restart) |
+| Which callers share the agent loop? | [Chat, scheduled prompts and sub-agents](agent-architecture.md#entry-points) → [Runtime and Harness responsibilities](agent-architecture.md#what-the-loops-share) → [execution and delivery](agent-architecture.md#interpreting-a-result) |
+| What reaches the model on each step? | [Request budgets](context-management.md#request-budgets) → [history and reasoning replay](context-management.md#history-and-reasoning-replay) → [fitting a step](context-management.md#fitting-a-model-step) |
+| Why did a tool run, wait or stop? | [Discovery and dispatch](tool-trigger-unified-pipeline.md#from-the-catalog-to-a-result) → [approval and resumption](agent-architecture.md#following-a-reply-through-approval) → [repeated actions](tool-trigger-unified-pipeline.md#repeating-an-action) |
+| What can a child do and how does its result return? | [Context](subagents.md#choosing-context) → [permissions](subagents.md#choosing-permissions) → [background reports](subagents.md#foreground-and-background) |
+| Where does a provider change take effect? | [Provider integration](model-catalog.md#provider-integration) → [access and routing](model-catalog.md#availability-and-routing) → [fallback](model-usage.md#optional-fallback) → [call attribution](model-usage.md#call-attribution-and-admission) |
 
 ## Develop and verify
 
@@ -44,5 +46,5 @@ Start with the [desktop process diagram](project-structure.md#desktop-processes-
 | Integrate with the local service | [Local API](local-api.md) including submission receipts, stream reconnection, steering and workspace replacement |
 | Add or change a tool | [Tool execution pipeline](tool-trigger-unified-pipeline.md) and [tool capabilities and checks](tool-readiness.md) |
 | Maintain provider metadata | [Model catalog](model-catalog.md) |
-| Choose validation for a change | [Local tests](testing.md) and [GitHub Actions](ci-validation.md) |
+| Choose validation for a change | [Test coverage by area](testing.md#where-things-are-covered), [integration checks](testing.md#integration-checks), [Electron window tests](testing.md#electron-window-tests) and [GitHub Actions](ci-validation.md) |
 | Package and check a Windows release | [Build and updates](desktop.md) and [Windows release acceptance](windows-release-acceptance.md) |

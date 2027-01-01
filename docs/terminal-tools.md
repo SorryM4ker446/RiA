@@ -25,7 +25,8 @@ and execution records as other chat tools. It is unavailable in the web runtime.
    toolbar. The scrollable preview opens with the exact command. Choose
    **Collapse details** to close it and **View details** to reopen it.
    Queued approvals appear one at a time and each needs its own decision. Under
-   **Full access** commands start automatically.
+   **Full access** commands normally start automatically. Check the result of
+   an earlier attempt before approving a [possible repeat](tool-trigger-unified-pipeline.md#repeating-an-action).
 6. Choose **Execution details** to open the record for the command. Records stay
    closed until you open them and remain available under **Full access**. They
    show the PowerShell version, inputs, live stdout and stderr, exit code,
@@ -60,10 +61,11 @@ leaves your system's default terminal unchanged.
 
 ## Approval rules
 
-Whether an action waits for you is decided by the conversation's approval rule
-(a task's conversation uses the task's), not by the folder or the tool. Every tool
-that changes something declares one kind of action, and one table decides it
-(`src/lib/approvals/rules.ts`):
+The [approval policy](../src/lib/approvals/rules.ts) combines the conversation's
+rule with the tool's declared action. A task's conversation uses the task's rule.
+The table describes the usual decision for a new action.
+A [possible repeat during recovery](tool-trigger-unified-pipeline.md#repeating-an-action) can still
+require confirmation under any rule.
 
 | Rule | File edits (`editProjectFile`, `editProjectFiles`, `editExternalProjectFile`) | Terminal commands and file organization | Extension tools (MCP, HTTP) | Creating a task, saving a knowledge entry | Pictures (`generateImage`) |
 | --- | --- | --- | --- | --- | --- |
@@ -80,73 +82,78 @@ This includes individual local files outside the workspace and in chats without
 a workspace. Requested text, document excerpts or image pixels can go directly
 to the current model even under **Ask**. A recursive filename search outside
 the workspace asks you to confirm the name and folder under every rule.
-Only **Ask** pauses for a text edit. A question the
-model asks you (`askUser`) is not an approval and waits for your answer under
+An interactive question (`askUser`) waits for your answer under
 every rule. Under **Full access**, extension tools can send email or data to the
 services they connect to without asking; choose it only for work you trust the
 model with. A new tool declares its kind of action and follows the same table.
 
 ### Auto
 
-Under **Auto** a command, or an extension tool call, that would otherwise wait is
-first put to a separate model call, an internal sub-agent: the internal sub-agent model
-when one is chosen in model settings, otherwise the conversation's model (used again if
-the chosen one fails). That call starts from a fresh context and sees only:
+Under **Auto**, the [reviewer](../src/lib/approvals/auto-review.ts) checks
+commands, file organization and extension calls through a separate
+[internal model call](subagents.md#internal-sub-agents). A key or model access
+refusal stops fallback. If the review cannot reach a decision, the action
+waits for approval in chat. A [sub-agent](subagents.md#execution-and-reporting)
+lists the action as unexecuted. The reviewer receives the following information.
 
-- the user's own messages from the history prepared for the chat model, before
+- The user's own messages from the history prepared for the chat model, before
   RiA adds reference data. In the app, a follow-up adds the new question to saved
   history. Resuming an approval uses the saved history through the pending reply.
   Regeneration uses the saved question and preceding turns, excluding the replaced
   branch and its summary. The reviewer sees the first and latest three available
-  user messages, a count of any omitted between them and up to 1,500 characters
+  user messages (up to 2,000 characters each), updates made during the task,
+  a count of any omitted messages between them and up to 1,500 characters
   of a valid summary when earlier messages are omitted or covered by it.
   A model-written summary only provides context and never grants permission.
   Task sub-agents inherit the same user instructions and review context.
-- the workspace folder's path;
-- the names of the tools whose results the assistant has read, and how often, never
-  what they returned;
-- the calls already made since the user's latest message (the last 20, with how many
-  earlier ones were left out), each with its tool, its input without RiA's own
-  bindings, whether it ran, failed or was denied, and its review decision. This list
-  is written by RiA from the call records, never by a model, and holds no output. A
-  review judges each action together with the others of its step and with these, so
-  steps that are harmless one by one but add up (copying credentials into the
-  workspace, then pushing) are caught;
-- the command, PowerShell version and installation ID, and working directory,
+- The workspace folder's path, when applicable.
+- The names and counts of tools whose results the assistant has read.
+- The calls already made since the user's latest message (the last 20, with how many
+  earlier ones were left out), each with its tool, up to 300 characters of input
+  without RiA's own bindings, its outcome and any review decision. RiA builds
+  this list from call records without tool output. The reviewer is asked to
+  consider the combined effect of the proposed and previous actions.
+- The command, PowerShell version and installation ID, and working directory,
   the file operation with its paths and any proposed new text, or the extension,
-  tool and arguments.
+  tool and arguments. A proposed action longer than 6,000 characters is marked
+  as truncated. An oversized file organization proposal goes directly to the user.
 
-Text from a web page, file, command output or tool result therefore cannot argue
-for its own action. The review answers **allow** only for work that plainly serves
-the user's request. An individual file organization action outside the workspace
-requires a clear request covering the operation and its paths. Within the
-workspace, typical actions include building, testing,
-the project's own scripts and dependencies, file changes the task calls for, local
-git without pushing or rewriting history. It asks the user for anything that sends
-data off the computer, deletes outside the workspace without an explicit request,
-deletes most of the workspace, changes the
-system, reads credentials, downloads and runs code, is obfuscated, does not follow
-from the user's messages, or cannot be told. A reply that is not one of those two
-answers, or a failed call, waits for the user; Auto can only save an approval,
-never remove one.
+The reviewer is instructed to treat paths, tool names and action inputs as data
+and answer **allow** only for work that plainly serves the user's request.
+Organizing a file outside the workspace requires a clear request covering
+the operation and its paths. Inside the workspace, the [review rules](../src/lib/approvals/auto-review.ts)
+allow builds, tests, project scripts, installation of declared dependencies
+and file changes the task calls for. Replacing a file during organization
+requires an explicit request. Local Git operations exclude pushes, forced
+resets and history rewrites. Unless explicitly requested, the reviewer
+is instructed to ask before sending data off the computer, deleting outside
+the workspace or deleting most of it, making system changes, reading
+credentials, downloading and running code or running obfuscated commands.
+Unclear actions also call for a decision. Only a valid **allow** can pass review.
 
 Auto reviews terminal commands that read files too. For exact text, the assistant
 can use the scoped `readProjectFile` tool without sending a shell command for
 approval. The same applies to `readExternalProjectFile` for an individual local file.
 
-Calls that share the same review context are reviewed together, with a verdict
-for each. A turn has at most one review in flight. Pending calls are grouped
-by their instructions, model and evidence, including delegated work. An **allow**
+Calls can share a review when their instructions, model, evidence, access check
+and cancellation signal match. Each gets a verdict. A turn has at most one
+review in flight, including delegated work. An **allow**
 can be reused for the same action in the same conversation and workspace while
 the request, history revision, summary, user messages and other actions in the
-turn remain unchanged. Reuse lasts up to 30 minutes. A successful `npm test`
-can reuse its review on an immediate repeat. A failed, cancelled, skipped or
-denied attempt, or intervening actions, require a fresh review. An **ask** is never
-reused. File organization outside the workspace and picture generation
-receive fresh reviews. The fixed review rules lead the prompt, so providers with prompt caching bill them at cache rates.
-Each review is billed and recorded like the conversation's other calls. A review
-has 60 seconds, both models included; while it runs the reply shows "Checking this
-step against your request…", and once the time is up the call waits for you.
+turn remain unchanged. Reuse lasts up to 30 minutes. An immediate repeat of
+a successful `npm test` can reuse its review. A failed, cancelled, skipped
+or denied attempt or an intervening action invalidates that reuse. RiA never
+reuses an **ask**. Picture generation, file organization outside the workspace
+and workspace operations that delete, overwrite or organize directories are
+also ineligible for reuse. Every call still needs a current access check.
+
+[Repeat checks](tool-trigger-unified-pipeline.md#repeating-an-action) run
+before Auto review. A known nonzero exit code can lead to a new review on
+the same model. If a command started but its outcome is uncertain, as after
+a timeout, repeating it in the same reply requires user confirmation.
+Each review call is [recorded](model-usage.md#call-attribution-and-admission)
+and can incur charges. A review has 60 seconds including fallback.
+While it runs the reply shows "Checking this step against your request…".
 
 When a review waits for the user, the approval card says why ("Auto review: ..."),
 or that the review gave no answer. Execution details show the review's decision
@@ -715,7 +722,9 @@ edits appear in the files-changed summary and execution records with their diff.
 
 To inspect an existing local text file, PNG, JPEG, WebP, GIF, searchable PDF or DOCX in chat, paste its path, use the desktop file picker, or describe the filename and its location. Type `@` in a conversation with a selected workspace to choose a file or folder and include a bounded preview with the message. RiA reads the requested content directly, including in a conversation with no workspace. The path and purpose are visible in the execution record.
 
-Image reads send pixels to a model that accepts images, subject to the conversation's image budget. For animated WebP and GIF, RiA sends the first frame and labels it. The saved source reference lets you preview the checked frame or open the original from the desktop. A follow-up starts with historical references. The model can request fresh pixels with the appropriate file tool, subject to current access and version checks. Local references for chat image edits still require the explicitly named, unchanged original. PDF reads return excerpts with page numbers and DOCX reads return excerpts from the document text. Both can continue at the returned position. Scanned PDFs without searchable text need OCR first. The read limit is 8 MiB per file and 25 megapixels per image.
+A model can accept pictures in user messages yet receive only a receipt from a file tool. [Step preparation](../src/lib/chat/step-images.ts) sends pixels from the read only if the current model accepts pictures in tool results, access and file version checks pass, and the image fits the remaining budget. For animated WebP and GIF, RiA sends the first frame and labels it. The saved source reference lets you preview the checked frame or open the original from the desktop. A follow-up starts with historical references. The model can request fresh pixels with the appropriate file tool, subject to current access and version checks. Local references for chat image edits still require the explicitly named, unchanged original.
+
+PDF reads return excerpts with page numbers and DOCX reads return excerpts from the document text. Both can continue at the returned position. Scanned PDFs without searchable text need OCR first. The read limit is 8 MiB per file and 25 megapixels per image.
 
 If project instructions exceed a file or directory limit, RiA identifies the
 affected path. If complete instructions do not fit the model input, reduce the
@@ -990,7 +999,8 @@ each mode shares. Context cannot extend the child's tools or workspace.
 
 To follow up on a completed sub-agent task, pass its ID as `previousId` to
 `runSubagent` and omit `context`. Find the ID in the expanded card or through `checkSubagents`.
-Each follow-up gets a new ID. Continue from the most recent successful task.
+Each follow-up gets a new ID. Continue from the latest
+[completed task with a report](subagents.md#choosing-permissions).
 The conversation, workspace, delegated directory, document scope and unattended
 status must match. Repeat the same `directory` for a scoped task. Every call
 defaults to read-only. Terminal work requires explicit `access: "inherit"`

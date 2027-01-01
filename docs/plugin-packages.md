@@ -12,16 +12,18 @@ Press **Install skill** and enable the installed package in **My extensions → 
 For example, search `vercel-react-best-practices`, select the entry from
 `vercel-labs/agent-skills`, install and enable it, then ask the assistant to review
 a pasted React component for performance issues. A tool-capable chat model can
-load the relevant guidelines and rule files. This does not grant access to the
-project on disk: local files still require the existing directory grant.
+load the relevant guidelines and rule files. A Skill grants no extra permissions.
+[Workspace and individual file access](terminal-tools.md#files-outside-the-workspace)
+follow the same rules as in other conversations.
 
 The directory returns up to 30 matches per explicit search, with public install
 counts. Currently only GitHub `owner/repository` sources with downloadable textual
 snapshots are supported; unsupported results are counted, not silently installed.
 Some indexed skills have no snapshot and return an actionable unavailable message.
-The API is the same search/download surface used by the official
-[skills CLI](https://github.com/vercel-labs/skills/blob/main/src/blob.ts), rather
-than a mirrored marketplace or a bundled copy of its catalog.
+RiA's [marketplace client](../src/lib/plugins/skill-marketplace.ts) queries
+`/api/search` on skills.sh and fetches the selected snapshot from
+`/api/download/{owner}/{repository}/{skill}`. It checks the files and computes
+a content hash before offering the package for installation.
 
 The **RiA featured plugins** section retains the bundled catalog. Search by name/purpose,
 inspect skills and connections, then **Install plugin**. Browsing

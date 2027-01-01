@@ -17,15 +17,31 @@ For a file batch, review each path separately. For a command, check the status, 
 
 A [sub-agent](subagents.md#choosing-context) can finish after the parent reply. Its card can show which context it received and why RiA used a smaller handoff. Check the latest report and the operations recorded under the launching execution before repeating work.
 
+### Saving a reply
+
+The [live turn registry](../src/lib/chat/live-turns.ts) holds one active turn per conversation in the service process. A window can [reconnect](local-api.md#reconnect-steer-or-stop) without submitting the question again. Losing the reader leaves the turn running. The service drains the stream and takes the outcome from the executor's [result](../src/lib/chat/turn-result.ts).
+
+1. A submission receipt confirms the user message. The reply still has a separate write. [Chat turns](../src/lib/chat/turn.ts) with tools enabled have an agent run. A plain turn can have a usage ID without an agent run.
+2. [Response persistence](../src/lib/chat/persistence.ts) supplies the [message store](../src/lib/chat/store.ts) with the reply, any successful run settlement and any held report receipts for the same transaction. A stale run cannot claim success after it has closed. The [stream](../src/lib/chat/stream.ts) waits for persistence before publishing actionable approvals and the final result. A saved approval request can end a run successfully while the [turn still needs a decision](agent-architecture.md#following-a-reply-through-approval).
+3. A failed or stopped turn can save partial content and close its run separately. A start marker alone creates no reply. A failed regeneration preserves the original branch. If the reply write fails, check tool records and external effects before trying again.
+
+On reload, [run lookup](../src/lib/agent/run-messages.ts) follows explicit `runId` or `runIds` links, including several stages of one reply. A legacy match requires an unambiguous question, run and reply. Without a match, the step summary can still be available. [Execution details tests](../tests/server/execution-details.test.ts) cover this lookup and transaction failures. [Live turn tests](../tests/server/live-turns.test.ts) cover reader disconnects and a failed write after an apparent finish.
+
 ### Resuming after a restart
 
-After a service restart, RiA pauses unfinished chat runs and retains results
-already recorded. A step recorded as waiting for approval was interrupted
-before execution. A step that had started without a recorded result has an
-unknown outcome and may already have changed state. Older interruption records
-without that distinction are treated as unknown. A saved reply waiting for
-approval can still be resumed. A stopped or incomplete reply closes its
-unfinished approval requests. Check the recorded outcome before asking again.
+A service restart loses the live stream. When listing executions or preparing
+[restart evidence](../src/lib/chat/restart-evidence.ts), RiA [reconciles records](../src/lib/agent/run-history.ts)
+from earlier service processes in that conversation. It marks unfinished runs
+`paused` with reason `interrupted-by-restart` and retains recorded results.
+
+- A step waiting for approval in an unfinished run is cancelled with code `INTERRUPTED`.
+  Execution had not started. The decision belongs to the saved message and
+  can still be answered there if it remains pending.
+- A running step without a result is cancelled with code `OUTCOME_UNKNOWN`, even if its
+  owning run already finished. A background operation may have changed state.
+  Older interruption records without a reliable distinction also count as unknown.
+- A stopped or incomplete reply closes its unfinished approval requests.
+  Check the recorded outcome before asking again.
 
 The first follow-up in the same conversation can use the interrupted run's
 saved evidence even when no assistant reply was saved. RiA checks the whole
@@ -36,7 +52,7 @@ matching action needs approval again. **Continue this execution** keeps
 the goal and readable pages of the selected execution. Other stages of the
 same saved reply contribute only to the check for repeated actions.
 
-Each request shows up to eight records within the available context
+Each page shows up to eight records within the available context
 budget, with uncertain outcomes first. When tools are available, the model
 can use `readConversationHistory` with the supplied `restartRunId` and
 `offset` to read another page from that run. Each page replaces the previous
@@ -69,6 +85,8 @@ Matching uses shortened records and cannot identify every equivalent operation.
 
 If a request fails during preparation, notices about completed background
 commands and user undo or redo actions remain available for the next turn.
+
+Check [run reconciliation](../tests/server/run-history.test.ts) for concurrent readers and rollback. The [restart recovery tests](../tests/server/restart-recovery.test.ts) exercise changed grants, delegated work and the [approval check](../src/tools/execution.ts) for possible repeats beyond the visible page.
 
 ## Task runs
 
@@ -116,9 +134,10 @@ All endpoints require the normal local credential, Host and Origin checks and re
 
 | Endpoint | Behavior |
 | --- | --- |
-| `GET /api/chat/:id/stream` | Follow the active turn from its beginning. Returns 204 if none is running or the saved run was already seen via `x-ria-seen-run-id`. |
+| `GET /api/chat/:id/stream` | Follow the active turn from its beginning. Returns 204 if there is no stream to attach to, `x-ria-resume-turn-id` targets a different turn, or `x-ria-seen-run-id` matches the active run. |
 | `POST /api/chat/:id/stream` | Send a text update with the live stream's server-issued `target`, a unique request `id` and `text`. The same ID and text are idempotent on the active target. An expired or mismatched target returns 409. |
-| `DELETE /api/chat/:id/stream?turnId=…` | Request a stop for that turn. A missing or mismatched identity returns `stopped: false`. |
+| `DELETE /api/chat/:id/stream?turnId=…` | Request a stop for that turn, including while the service reads its submission. A missing or mismatched identity, or a turn already settling, returns `stopped: false`. |
+| `GET /api/conversations/:id/runs` | List recent runs with step summaries. Supply `?runId=…` to look up the linked reply's [display fields](../src/lib/conversations/message-view.ts) or `null` for a known run without a matching reply. |
 | `GET /api/conversations/:id/turn-usage?ids=…` | Read usage for the answer's comma-separated execution IDs in this conversation. |
 | `GET /api/tasks/runs` | Latest 50 runs, optionally for one task with `?taskId=`, and the retention constants |
 | `POST /api/tasks/:id/run` | Starts a run now; 202 once started, 409 while one is in progress |
