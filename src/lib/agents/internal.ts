@@ -1,4 +1,6 @@
 import { attemptAccess } from "@/lib/models/attempt-access";
+import { captureModelAccess } from "@/lib/models/access";
+import { providerAccessFailure } from "@/lib/models/provider-errors";
 import { generateText } from "ai";
 import { getChatModel } from "@/lib/ai/client";
 import { withModelCallSource, type CallSource } from "@/lib/models/call-context";
@@ -36,19 +38,22 @@ export function readJsonReply(text: string): unknown {
 export async function runInternalAgent<T>(main: ModelRef, attempt: (modelRef: ModelRef, signal: AbortSignal | undefined) => Promise<T>,
   options: { timeoutMs?: number | null; signal?: AbortSignal; source?: CallSource; fallback?: (error: unknown) => boolean } = {}): Promise<T> {
   const deadline = options.timeoutMs === null ? null : Date.now() + (options.timeoutMs ?? TIMEOUT_MS);
+  const primary = captureModelAccess(main, "chat");
+  const chosen = await internalAgentModel(main);
+  const route = modelRefKey(chosen) === modelRefKey(main) ? undefined
+    : { via: "auxiliary" as const, main: primary, source: captureModelAccess(chosen, "chat") };
   const run = (modelRef: ModelRef) => {
     options.signal?.throwIfAborted();
     const remaining = deadline === null ? null : deadline - Date.now();
     if (remaining !== null && remaining <= 0) throw new Error("The time for this call ran out");
     const timer = remaining === null ? undefined : AbortSignal.timeout(remaining);
     const signal = timer && options.signal ? AbortSignal.any([options.signal, timer]) : timer ?? options.signal;
-    return withModelCallSource(options.source ?? "tool", () => attempt(modelRef, signal));
+    return withModelCallSource(options.source ?? "tool", () => attempt(modelRef, signal), route);
   };
-  const chosen = await internalAgentModel(main);
   try { return await run(chosen); }
   catch (error) {
     options.signal?.throwIfAborted();
-    if (modelRefKey(chosen) === modelRefKey(main) || options.fallback?.(error) === false) throw error;
+    if (!route || providerAccessFailure(error) || options.fallback?.(error) === false) throw error;
     return run(main);
   }
 }

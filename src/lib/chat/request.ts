@@ -6,7 +6,8 @@ import { resolveChatAttachments } from "@/lib/media/messages";
 import { ApiError } from "@/lib/server/api-error";
 import { readJsonBody } from "@/lib/server/request-body";
 import { validateChatHistory } from "./history-validation";
-import { preferredModel, modelInLibrary, getModelPreferences } from "@/lib/models/preferences";
+import { preferredModelFrom, getModelPreferences } from "@/lib/models/preferences";
+import { libraryModel } from "@/lib/models/preferences-schema";
 import { externalToolIdPattern } from "@/lib/extensions/tool-input";
 import { isCurrentExtensionCall } from "@/tools/directory";
 import { templateAllowsTool } from "@/tools/template-access";
@@ -135,8 +136,8 @@ export async function resolveChatRequest(submission: ChatSubmission) {
   if (bound && body.model && (body.model.providerId !== bound.providerId || body.model.modelId !== bound.modelId)) {
     throw new ApiError({ code: "VALIDATION_ERROR", message: task ? "This conversation belongs to a task and uses the task's model; change the model on the task." : t("errors.thisConversationUsesATemplateAssignedModelRemove") });
   }
-  const modelRef = await preferredModel("chat", bound ?? body.model);
-  const model = await modelInLibrary("chat", modelRef);
+  const modelRef = preferredModelFrom(settings, "chat", bound ?? body.model);
+  const model = libraryModel(settings, "chat", modelRef) ?? null;
   const reasoning = thinking ?? settings.thinking;
   if (latestUserMessage?.resumeRunId && !existing) {
     throw new ApiError({ code: "NOT_FOUND", message: t("server.conversation.notFound") });

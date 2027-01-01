@@ -3,7 +3,7 @@ import type { ModelMessage } from "ai";
 import { convertToLanguageModelPrompt, standardizePrompt } from "ai/internal";
 import type { StepResources } from "@/lib/agent/model-step";
 import { contextCalibration } from "@/lib/models/context-calibration";
-import { modelInLibrary } from "@/lib/models/preferences";
+import { getModelPreferences, modelForCall } from "@/lib/models/preferences";
 import { createLocalFileImages, type LocalFileImages } from "@/lib/project-files/content";
 import { prepareStepImages, type StepImageSource } from "./step-images";
 
@@ -13,7 +13,7 @@ export const stepResources: StepResources<LocalFileImages, StepImageSource> = {
   createLocalFileImages,
   prepareStepImages,
   async loadModel(ref) {
-    const model = await modelInLibrary("chat", ref);
+    const model = modelForCall(await getModelPreferences(), "chat", ref) ?? null;
     return { model, calibration: await contextCalibration(ref) };
   },
 };

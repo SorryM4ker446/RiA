@@ -7,7 +7,8 @@ import { deliveryNote } from "./finish-reason";
 import { decodePersistedUserMessage, decodePersistedAssistantToolMessage, type PersistedAssistantToolItem } from "@/lib/ai/ui-message";
 import { decodeMediaMessage } from "@/lib/media/message-codec";
 import { db } from "@/db";
-import { getModelPreferences, modelInLibrary, preferredModel } from "@/lib/models/preferences";
+import { getModelPreferences, modelForCall, preferredModelFrom } from "@/lib/models/preferences";
+import { providerAccessFailure } from "@/lib/models/provider-errors";
 import { contextBudget } from "@/lib/models/context-budget";
 import { modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
 import { summaryRecordCharacters } from "./tool-history";
@@ -75,6 +76,8 @@ export async function attemptOlderTurnSummary(params: {
   modelRef?: ModelRef;
   allowPreviousModel?: boolean;
   allowance?: CompactionAllowance;
+  /** An explicit request can tell the user how to restore model access. */
+  manual?: boolean;
   /** What the handoff must keep, when someone said so. */
   focus?: string;
 }): Promise<SummaryAttempt> {
@@ -123,8 +126,6 @@ export async function attemptOlderTurnSummary(params: {
     return { summary: existing.summary, upToMessageId: snapshot.covered.id, modelId: existing.summaryModelId?.split(":").slice(1).join(":") ?? "" };
   }
 
-  const main = params.modelRef ?? await preferredModel("chat").catch(() => null);
-  if (!main) return null;
   // Existing cached summaries remain readable. When coverage grows, rebuild an
   // older format from original evidence instead of treating it as the new task state.
   const previous = snapshot.hasPrevious ? existing.summary! : "";
@@ -135,7 +136,8 @@ export async function attemptOlderTurnSummary(params: {
   try {
     const folded = new Set(state.calls);
     const preferences = await getModelPreferences();
-    const recordCharacters = summaryRecordCharacters(contextBudget(await modelInLibrary("chat", main), preferences.contextLimits[modelRefKey(main)]).inputTokens);
+    const main = params.modelRef ?? preferredModelFrom(preferences, "chat");
+    const recordCharacters = summaryRecordCharacters(contextBudget(modelForCall(preferences, "chat", main), preferences.contextLimits[modelRefKey(main)]).inputTokens);
     // A request may show only excerpts or skip intervening turns. Summarize the
     // stored interval whose end this write will mark as covered.
     const { state: summary, modelRef: chosen } = await summarizeWithInternalAgent({ main, previous, previousModel: snapshot.previousModel,
@@ -161,6 +163,7 @@ export async function attemptOlderTurnSummary(params: {
     return { summary, upToMessageId: snapshot.covered.id, modelId: chosen.modelId };
   } catch (error) {
     params.signal?.throwIfAborted();
+    if (params.manual && providerAccessFailure(error)) throw error;
     if (error instanceof IncompleteTaskSummary && error.draft) return {
       draft: error.draft, historyRevision: existing.historyRevision,
       previousSummary: snapshot.hasPrevious ? existing.summary : null,

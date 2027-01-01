@@ -13,6 +13,7 @@ const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
 const { db } = await import("@/db");
 const route = await import("@/app/api/chat/route");
+const { compactionsSettled } = await import("@/lib/chat/compaction");
 
 beforeEach(async (t: TestContext) => {
   t.mock.method(console, "error", () => {}); t.mock.method(console, "info", () => {});
@@ -21,7 +22,7 @@ beforeEach(async (t: TestContext) => {
   await db.chat.deleteMany({});
   await seedTestModelPreferences(db);
 });
-after(async () => { await db.$disconnect(); cleanup(); });
+after(async () => { await compactionsSettled(); await db.$disconnect(); cleanup(); });
 
 const ui = (id: string, text: string): UIMessage => ({ id, role: "user", parts: [{ type: "text", text }] });
 const request = (body: unknown) => new NextRequest("http://localhost/api/chat", { method: "POST", headers: { cookie: localAccessCookie(), "content-type": "application/json" }, body: JSON.stringify(body) });

@@ -1,7 +1,7 @@
-import { notifyObserver } from "@/lib/agent/observer";
+import { notifyObserver } from "@/lib/observer";
 import type { NotRun } from "./report-context";
 import { deliveryEvidence, reportFailure } from "@/lib/chat/finish-reason";
-import { generateText, wrapLanguageModel, type ModelMessage } from "ai";
+import { APICallError, generateText, wrapLanguageModel, type ModelMessage } from "ai";
 import { createStepTarget } from "@/lib/agent/model-step";
 import { stepPrompt, stepResources } from "@/lib/chat/step-resources";
 import { createStepHarness } from "@/lib/agent/step-harness";
@@ -14,7 +14,9 @@ import { withModelCallSource } from "@/lib/models/call-context";
 import { contextCalibration } from "@/lib/models/context-calibration";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
-import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
+import { getModelPreferences } from "@/lib/models/preferences";
+import { modelAccessIssue, savedLibraryModel } from "@/lib/models/preferences-schema";
+import { describeProviderFailure, modelAccessError, providerAccessFailure } from "@/lib/models/provider-errors";
 import { createModelTools, fallbackToolBudget } from "@/tools/execution";
 import { DELIVERABLE_INSTRUCTIONS, TOOL_ORDER_INSTRUCTIONS } from "@/lib/prompts";
 import { TERMINAL_FOLDER_TOOLS } from "@/tools/terminal-companions";
@@ -84,8 +86,10 @@ export async function runTaskAgent(params: TaskRequest & TaskLifetime & {
   const notRun: NotRun[] = [];
   const heldReceipts = new Set<unknown>();
   const preferences = await getModelPreferences();
-  const model = await modelInLibrary("chat", params.modelRef);
+  const model = savedLibraryModel(preferences, "chat", params.modelRef);
   if (!model) return { status: "failed", report: "", notRun, toolCalls: 0, error: "The conversation's model is not available." };
+  const issue = modelAccessIssue(model, "chat");
+  if (issue) return { status: "failed", report: "", notRun, toolCalls: 0, error: modelAccessError(issue, params.modelRef).message };
 
   const target = createStepTarget(params.modelRef, model, preferences.contextLimits, stepResources);
   const { initialBudget: budget, localFileImages } = target;
@@ -238,6 +242,9 @@ export async function runTaskAgent(params: TaskRequest & TaskLifetime & {
       return { status: "failed", report: "", toolCalls, notRun: notRun.map(({ tool, reason }) => ({ tool, reason })),
         error: accessError instanceof ApiError ? accessError.message : t("server.workspace.notCurrent") };
     }
-    return { status: "failed", report: "", notRun, toolCalls, error: runtime.refusal ?? (error instanceof Error ? error.message : String(error)).slice(0, 500) };
+    // The report is saved and sent to the parent. A provider's raw message
+    // can echo the request or credential even when workspace access is valid.
+    const failure = APICallError.isInstance(error) || providerAccessFailure(error) ? describeProviderFailure(error) : error;
+    return { status: "failed", report: "", notRun, toolCalls, error: runtime.refusal ?? (failure instanceof Error ? failure.message : String(failure)).slice(0, 500) };
   }
 }

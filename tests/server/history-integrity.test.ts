@@ -8,6 +8,7 @@ import { languageModel } from "../helpers/model-provider";
 import { encodePersistedAssistantToolMessage } from "@/lib/ai/ui-message";
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
+process.env.OPENROUTER_API_KEY = "offline-summary";
 const { db } = await import("@/db");
 const route = await import("@/app/api/conversations/[id]/messages/[messageId]/route");
 const { summarizeOlderTurns } = await import("@/lib/chat/summary");
@@ -71,7 +72,7 @@ test("a slow summary cannot restore stale compression after a concurrent edit", 
   const original = languageModel.doGenerate.bind(languageModel);
   t.mock.method(languageModel, "doGenerate", async options => { entered(); await wait; return original(options); });
   const pending = summarizeOlderTurns({ chatId: chat.id, messages, keepRecent: 24 });
-  await ready;
+  await Promise.race([ready, pending.then(() => assert.fail("The summary ended before entering the model"))]);
   try { assert.equal((await mutate(chat.id, "PATCH", { content: "Newer decision" })).status, 200); } finally { release(); }
   assert.equal(await pending, null);
   assert.equal((await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).summary, null);

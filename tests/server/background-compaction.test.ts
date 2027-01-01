@@ -30,7 +30,8 @@ const { readProjectFile } = await import("@/lib/project-files/service");
 const { lookupConversationHistory } = await import("@/lib/chat/history-lookup");
 const { recordedFacts, toolCallsIn } = await import("@/lib/chat/compaction-state");
 const { createCompactionAllowance, summarizeWithInternalAgent } = await import("@/lib/chat/task-summary");
-const { conversationCalibration, recordContextCalibration } = await import("@/lib/models/context-calibration");
+const { conversationCalibration } = await import("@/lib/chat/context-calibration");
+const { recordContextCalibration } = await import("@/lib/models/context-calibration");
 const { estimateTextTokens, MIN_CALIBRATION } = await import("@/lib/models/context-budget");
 const { historicalToolText, shownExcerptCharacters, summaryRecordCharacters } = await import("@/lib/chat/tool-history");
 const { taskStateInstructions } = await import("@/lib/chat/task-summary");
@@ -2001,7 +2002,7 @@ test("an instruction during compaction reaches the fallback once and is recorded
 
 for (const reason of ["provider failure", "stop during admission", "goal write failure"] as const) {
   test(`task updates respect model admission and recovery storage on ${reason}`, async t => {
-    const { currentTurn } = await import("@/lib/models/call-slots");
+    const { currentTurn } = await import("@/lib/agent/turn-context");
     const { providerState } = await import("../helpers/model-provider");
     const { observeLanguageModel } = await import("@/lib/models/observe-language");
     providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
@@ -2050,7 +2051,7 @@ for (const reason of ["provider failure", "stop during admission", "goal write f
 }
 
 test("an in-turn handoff sees accepted revisions once and excludes updates still awaiting admission", async t => {
-  const { currentTurn } = await import("@/lib/models/call-slots");
+  const { currentTurn } = await import("@/lib/agent/turn-context");
   const { chat, history } = await longChat(1);
   const accepted = "Keep source Q72 intact.";
   const pending = "Examine archive K92 next.";

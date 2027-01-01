@@ -6,18 +6,19 @@ import type { ChatRequest } from "@/lib/chat/request";
 import { streamChatResponse } from "@/lib/chat/stream";
 import type { ReportEvidence } from "@/lib/agents/report-status";
 import { finishRun, startRun } from "@/lib/agent/runs";
-import { notifyObserver } from "@/lib/agent/observer";
+import { notifyObserver } from "@/lib/observer";
 import { appliedInstructions } from "./steering";
 import type { ModelRef } from "@/lib/models/preferences-schema";
 import { getModelPreferences } from "@/lib/models/preferences";
 import { contextBudget } from "@/lib/models/context-budget";
 import { modelRefKey } from "@/lib/models/preferences-schema";
-import { getModelProvider } from "@/lib/models/providers";
+import { modelConfigured } from "@/lib/models/availability";
+import { modelAccessError } from "@/lib/models/provider-errors";
 import { compactForRequest } from "@/lib/chat/compaction";
 import type { IncompleteSummary } from "@/lib/chat/summary";
 import type { PartialHistory } from "@/lib/chat/step-context";
 import { createCompactionAllowance } from "@/lib/chat/compaction-allowance";
-import { t, tf } from "@/lib/locale";
+import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
 import { setupServerProxy } from "@/lib/server/proxy";
 import { listPublicToolCatalog } from "@/tools/directory";
@@ -46,14 +47,7 @@ import { readRestartEvidence } from "@/lib/chat/restart-evidence";
 /** deliverSubagents: background sub-agent reports the new message carries, given to the conversation only if it is saved. */
 export async function answerChatRequest(input: ChatRequest, signal: AbortSignal, options: { reportEvidence?: ReportEvidence; unattendedReport?: boolean; callSource?: CallSource; requestNote?: string; deliverSubagents?: string[] } = {}) {
   const { body, modelRef } = input;
-  // Checked against the provider the chosen model actually belongs to. Naming
-  // OpenRouter here refused every DeepSeek-only install before it could say so,
-  // which is the one thing a user who only ever added a DeepSeek model needs
-  // to be able to run.
-  const provider = getModelProvider(modelRef.providerId);
-  if (!provider.isConfigured()) {
-    throw new ApiError({ code: "CONFIGURATION_ERROR", message: tf("lib.chat.providerKeyMissing", { provider: provider.displayName }), details: { fix: "apiKeys" } });
-  }
+  if (!modelConfigured(modelRef)) throw modelAccessError("unconfigured", modelRef);
   setupServerProxy();
 
   const selectedWorkspace = body.chatOnly ? null : await conversationWorkspace(input.requestedChatId);

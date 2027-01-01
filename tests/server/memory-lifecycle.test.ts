@@ -6,6 +6,7 @@ import { localAccessCookie } from "../helpers/local-access";
 
 const cleanup = createTestDatabase();
 process.env.RIA_TEST_PROVIDER = "1";
+process.env.OPENROUTER_API_KEY = "offline-summary";
 const { db } = await import("@/db");
 const { saveKnowledgeEntry, getRelevantEntries } = await import("@/lib/knowledge/entries");
 const knowledgeRoute = await import("@/app/api/knowledge/route");

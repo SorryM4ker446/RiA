@@ -102,6 +102,7 @@ test("chat bypasses Proxy body cloning while other API and legacy video paths st
 });
 
 test("chat accepts complete terminal scripts beyond 2 MiB in approvals and later history with or without Content-Length", async () => {
+  process.env.OPENROUTER_API_KEY = "offline-history";
   await seedTestModelPreferences(db);
   const grant = await createGrant({ path: dirname(fileURLToPath(process.env.DATABASE_URL!)) });
   const chat = await db.chat.create({ data: { title: "Long terminal history", workspaceGrantId: grant.id } });

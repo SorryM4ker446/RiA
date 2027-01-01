@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { after, before, beforeEach, test } from "node:test";
+import { after, afterEach, before, beforeEach, test } from "node:test";
 import type { TestContext } from "node:test";
 import type { UIMessage } from "ai";
 import type { CreateTaskOutput } from "@/tools/definitions/create-task";
@@ -14,6 +14,7 @@ const cleanup = createTestDatabase();
 delete process.env.RIA_TEST_PROVIDER;
 const { db } = await import("@/db");
 const chatRoute = await import("@/app/api/chat/route");
+const { compactionsSettled } = await import("@/lib/chat/compaction");
 const { defaultModelPreferences } = await import("@/lib/models/preferences-schema");
 const { mapStoredMessagesToUI } = await import("@/features/chat/page-utils");
 const { indexDocument } = await import("@/lib/documents/store");
@@ -66,6 +67,7 @@ beforeEach(async (t: TestContext) => {
   selectedTool = "createTask";
   selectedInput = { title: "真实创建任务", prompt: "Do it.", cron: "0 9 * * *", timeZone: "UTC" };
 });
+afterEach(compactionsSettled);
 after(async () => { await new Promise<void>(resolve => server.close(() => resolve())); await db.$disconnect(); cleanup(); });
 
 function request(path: string, body: unknown) {

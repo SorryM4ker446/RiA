@@ -1,13 +1,15 @@
 import { generateText, type ModelMessage, type ToolSet } from "ai";
 import { getChatModel } from "@/lib/ai/client";
 import { withModelCallSource } from "@/lib/models/call-context";
-import { getModelPreferences, internalAgentModel, modelInLibrary } from "@/lib/models/preferences";
+import { assertInternalRoute, captureModelAccess, type InternalModelRoute } from "@/lib/models/access";
+import { modelConfigured, usesReasoning } from "@/lib/models/availability";
+import { getModelPreferences, internalAgentModel, modelForCall } from "@/lib/models/preferences";
+import { providerAccessFailure } from "@/lib/models/provider-errors";
 import { attemptAccess } from "@/lib/models/attempt-access";
 import { runInternalAgent } from "@/lib/agents/internal";
 import { libraryModel, modelRefKey, type ModelLibraryItem, type ModelPreferences, type ModelRef } from "@/lib/models/preferences-schema";
 import { assertContextFits, contextBudget, estimateContextTokens, type ContextBudget } from "@/lib/models/context-budget";
 import { contextCalibration } from "@/lib/models/context-calibration";
-import { getModelProvider } from "@/lib/models/providers";
 import { prepareToolDefinitions } from "./tool-definitions";
 import { historyTextExcerpt } from "./tool-history";
 import { takeCompactionCall, type CompactionAllowance } from "./compaction-allowance";
@@ -81,7 +83,7 @@ function summaryWriter(modelRef: ModelRef) {
 
 async function summarizeConversation(params: Pick<RecordSummary, "signal" | "allowance" | "beforeSubmit" | "scheduled"> & { modelRef: ModelRef; conversation: ConversationForSummary }) {
   const preferences = await getModelPreferences();
-  const model = await modelInLibrary("chat", params.modelRef);
+  const model = modelForCall(preferences, "chat", params.modelRef);
   if (!model) throw new Error("Summary model is unavailable");
   const budget = contextBudget(model, preferences.contextLimits[modelRefKey(params.modelRef)]);
   const capacity = summaryCapacity(budget);
@@ -129,25 +131,39 @@ export async function summarizeWithInternalAgent(params: RecordSummary & { main:
   const access = attemptAccess(rest.beforeSubmit);
   rest.beforeSubmit = access.beforeSubmit;
   if (previousModel) {
+    const route: InternalModelRoute = { via: "previous",
+      source: captureModelAccess(previousModel, "chat"), main: captureModelAccess(main, "chat") };
     try {
-      const summary = await summarizeBeforeDownshift({ ...rest, main, previousModel });
+      const summary = await withModelCallSource("summary", () => summarizeBeforeDownshift({ ...rest, main, previousModel }), route);
       if (summary) return summary;
     } catch (error) {
       params.signal?.throwIfAborted();
-      if (!access.canFallback() || !params.allowance?.remaining) throw error;
+      if (providerAccessFailure(error) || !access.canFallback() || !params.allowance?.remaining) throw error;
+      // An independent refusal can land while this model is responding.
+      // Check before spending another summary call and again at submission.
+      const preferences = await getModelPreferences();
+      assertInternalRoute(route, preferences);
+      modelForCall(preferences, "chat", previousModel);
+      return withModelCallSource("summary", summarizeOnMain, route);
     }
   }
-  const chosen = await internalAgentModel(main);
-  if (conversation && modelRefKey(chosen) === modelRefKey(main)) {
-    try { return await summarizeConversation({ ...rest, modelRef: main, conversation }); }
-    catch (error) {
-      params.signal?.throwIfAborted();
-      if (!access.canFallback() || params.allowance?.exhausted) throw error;
-    }
-  }
-  // A summary has no deadline of its own: its calls are bounded by their size.
+  if (conversation && modelRefKey(await internalAgentModel(main)) === modelRefKey(main)) return summarizeOnMain();
+  // A summary has no deadline of its own. Its calls are bounded by their size.
   return runInternalAgent(main, (modelRef, signal) => summarizeRecordBatches({ ...rest, signal, modelRef }),
     { timeoutMs: null, signal: params.signal, source: "summary", fallback: () => access.canFallback() && !params.allowance?.exhausted });
+
+  // Once the receiving model has been selected, a retry with a different
+  // input shape must not replace the original handoff with a new route.
+  async function summarizeOnMain() {
+    if (conversation) {
+      try { return await summarizeConversation({ ...rest, modelRef: main, conversation }); }
+      catch (error) {
+        params.signal?.throwIfAborted();
+        if (providerAccessFailure(error) || !access.canFallback() || params.allowance?.exhausted) throw error;
+      }
+    }
+    return summarizeRecordBatches({ ...rest, modelRef: main });
+  }
 }
 
 type RecordSummary = { records: string[]; previous?: string; signal?: AbortSignal; allowance?: CompactionAllowance; focus?: string;
@@ -186,15 +202,14 @@ async function summarizeBeforeDownshift(params: RecordSummary & { main: ModelRef
   // A failed attempt must leave the receiving model a call to build at least a draft.
   if (!allowance || allowance.remaining < 2 || main.providerId !== previousModel.providerId || main.modelId === previousModel.modelId) return null;
   const preferences = await getModelPreferences();
-  const provider = getModelProvider(previousModel.providerId);
-  if (preferences.auxiliary || !provider.isConfigured()) return null;
+  if (preferences.auxiliary || !modelConfigured(previousModel)) return null;
   const current = libraryModel(preferences, "chat", main);
   const previous = libraryModel(preferences, "chat", previousModel);
   if (!current || !previous) return null;
   // The one-call handoff shares its output cap with thinking. Provider efforts
   // do not give us a portable bound for that share, so explicitly requested or
   // mandatory thinking keeps compaction on the normal path.
-  if (previous.reasoning?.mandatory || (preferences.thinking.enabled && provider.reasoningOptions?.(preferences.thinking, previous))) return null;
+  if (usesReasoning(previous, preferences.thinking)) return null;
   const currentBudget = contextBudget(current, preferences.contextLimits[modelRefKey(main)]);
   const previousBudget = contextBudget(previous, preferences.contextLimits[modelRefKey(previousModel)]);
   if (currentBudget.capacitySource === "unknown" || previousBudget.capacitySource === "unknown" || previousBudget.contextWindow <= currentBudget.contextWindow) return null;
@@ -246,7 +261,7 @@ export async function summarizeTaskState(params: RecordSummary & { modelRef: Mod
 /** Fold only new evidence; bound every summarizer request, including its previous state. */
 async function summarizeRecordBatches(params: RecordSummary & { modelRef: ModelRef }) {
   const preferences = await getModelPreferences();
-  const model = await modelInLibrary("chat", params.modelRef);
+  const model = modelForCall(preferences, "chat", params.modelRef);
   if (!model) throw new Error("Summary model is unavailable");
   const budget = contextBudget(model, preferences.contextLimits[modelRefKey(params.modelRef)]);
   const capacity = summaryCapacity(budget);

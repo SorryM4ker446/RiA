@@ -4,9 +4,10 @@ import { conversationModelOf } from "@/lib/chat/conversation-model";
 import { db } from "@/db";
 import { t } from "@/lib/locale";
 import { COMPACTED_TAIL, contextBudget, estimateContextTokens, estimateTextTokens } from "@/lib/models/context-budget";
-import { conversationCalibration } from "@/lib/models/context-calibration";
+import { conversationCalibration } from "./context-calibration";
 import { getModelPreferences, modelInLibrary } from "@/lib/models/preferences";
 import { modelRefKey, type ModelRef } from "@/lib/models/preferences-schema";
+import { describeProviderFailure, providerAccessFailure } from "@/lib/models/provider-errors";
 import { ApiError, normalizeApiError } from "@/lib/server/api-error";
 import { runBackgroundDataOperation } from "@/lib/server/data-operations";
 import { buildChatContext } from "./context";
@@ -161,6 +162,7 @@ export async function compactOnRequest(params: { chatId?: string | null; focus?:
   // Waits out a running job, so what it wrote is what this one builds on.
   for (let running = jobs.get(chatId); running; running = jobs.get(chatId)) await running.result;
   let beforeTokens: number | null | undefined;
+  let refused: Error | undefined;
   const result = await startJob(chatId, async job => {
     const { messages } = await storedFromSummary(chatId);
     let latestUser = -1;
@@ -174,12 +176,20 @@ export async function compactOnRequest(params: { chatId?: string | null; focus?:
     }
     job.through = lastOlder.id;
     beforeTokens = estimateContextTokens(older.map(message => message.parts)) + estimateTextTokens(before?.summary ?? "");
-    const modelRef = await conversationModelOf(chatId);
-    const allowance = await turnAllowance();
-    const attempt = await runBackgroundDataOperation(() => attemptOlderTurnSummary({ chatId, messages, keepRecent: messages.length - latestUser, force: true, modelRef, allowance, focus }));
-    if (attempt && "summary" in attempt) recordOutcome(chatId, messages.length, true);
-    return attempt;
+    try {
+      const modelRef = await conversationModelOf(chatId);
+      const allowance = await turnAllowance();
+      const attempt = await runBackgroundDataOperation(() => attemptOlderTurnSummary({ chatId, messages, keepRecent: messages.length - latestUser, force: true, modelRef, allowance, focus, manual: true }));
+      if (attempt && "summary" in attempt) recordOutcome(chatId, messages.length, true);
+      return attempt;
+    } catch (error) {
+      if (!providerAccessFailure(error)) throw error;
+      // Automatic callers sharing this job can continue with the excerpts.
+      refused = describeProviderFailure(error);
+      return null;
+    }
   });
+  if (refused) throw refused;
   if (beforeTokens === null) return { status: "nothing", freedTokens: 0 };
   if (beforeTokens === undefined || !result || !("summary" in result)) throw new ApiError({ code: "UPSTREAM_FAILED", message: t("chat.compact.failed") });
   const freed = beforeTokens - estimateTextTokens(result.summary);
