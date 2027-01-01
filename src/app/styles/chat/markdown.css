@@ -295,6 +295,19 @@
   font-size: 1.05em;
 }
 
+.markdown-message .katex:not(.katex-display > .katex) {
+  display: inline-block;
+  max-width: 100%;
+  padding: 0.1em;
+  vertical-align: middle;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.markdown-message .katex-error {
+  overflow-wrap: anywhere;
+}
+
 .markdown-message .katex-display {
   margin: 12px 0;
   padding: 2px 0;
