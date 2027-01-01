@@ -1,7 +1,8 @@
-import { createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { z } from "zod";
-import { isGatewayId, modelProviders, type ProviderId } from "../../../electron/model-providers";
+import { credentialRevisionEnv, isGatewayId, modelProviders, type ProviderId } from "../../../electron/model-providers";
 import { configuredGateways } from "./providers/gateway";
+import { DEEPSEEK_BASE_URL, deepSeekBaseURL } from "./providers/deepseek-chat";
 import { catalogPriceInfoSchema } from "./catalog-prices";
 import { catalogModalities, supportsCatalogOutput } from "./catalog-outputs";
 import { libraryModes, modelLibraryItemSchema, modelRefKey, providerIdSchema, type LibraryMode, type ModelRef } from "./preferences-schema";
@@ -10,17 +11,33 @@ import type { CatalogModel } from "./providers/types";
 type Snapshot = { mode: string; providerId: string; models: unknown };
 
 // Browser development has no OS credential record. Keep its account
-// directories local to this service lifetime, including across route bundles.
+// evidence local to this service lifetime, including across route bundles.
 const runtime = globalThis as typeof globalThis & { riaCatalogSalt?: Buffer };
-export function catalogRevision(id: ProviderId) {
-  if (isGatewayId(id)) return configuredGateways().get(id)?.revision ?? null;
-  const provider = modelProviders[id];
-  if (!("accountCatalog" in provider)) return undefined;
-  const key = process.env[provider.apiKeyEnv]?.trim();
+
+// Preserve existing default-address records. A proxy can serve a different
+// directory and enforce different permissions, even without an account.
+function deepSeekRevision(revision?: string) {
+  const address = deepSeekBaseURL();
+  return address === DEEPSEEK_BASE_URL ? revision
+    : createHash("sha256").update(JSON.stringify([address, revision])).digest("hex");
+}
+
+export function credentialRevision(id: ProviderId): string | null {
+  const gateway = isGatewayId(id) && configuredGateways().get(id);
+  const key = isGatewayId(id) ? gateway && gateway.apiKey : process.env[modelProviders[id].apiKeyEnv]?.trim();
   if (!key) return null;
-  const revision = process.env[`RIA_CATALOG_${id.toUpperCase()}`];
-  if (process.env.APP_RUNTIME === "desktop" && revision) return revision;
-  return createHmac("sha256", runtime.riaCatalogSalt ??= randomBytes(32)).update(key).digest("hex");
+  const revision = process.env[credentialRevisionEnv(id)];
+  const target = gateway ? [id, gateway.protocol, gateway.baseURL] : [id];
+  const account = process.env.APP_RUNTIME === "desktop" && revision ? revision
+    : createHmac("sha256", runtime.riaCatalogSalt ??= randomBytes(32)).update(JSON.stringify(target)).update(key).digest("hex");
+  return id === "deepseek" ? deepSeekRevision(account) ?? null : account;
+}
+
+export function catalogRevision(id: ProviderId) {
+  // Gateway rows include manually configured models and tested capabilities,
+  // so their directory also changes on edits that keep the credential.
+  if (isGatewayId(id)) return configuredGateways().get(id)?.revision ?? null;
+  return credentialRevision(id) ?? (id === "deepseek" ? deepSeekRevision() : "accountCatalog" in modelProviders[id] ? null : undefined);
 }
 
 /** One revision covers the entire directory, including its last failure. */
@@ -33,12 +50,21 @@ export function snapshotModels(snapshot: Snapshot) {
   return Array.isArray(rows) ? rows : null;
 }
 
+/** A pre-upgrade public listing may identify a historical video entry.
+ * Keep that evidence out of the current account's catalog and failures. */
+function historicalRows(snapshot: Snapshot) {
+  if (Array.isArray(snapshot.models) && (snapshot.providerId === "openrouter"
+    || (snapshot.providerId === "deepseek" && deepSeekBaseURL() === DEEPSEEK_BASE_URL))) return snapshot.models;
+  return snapshotModels(snapshot);
+}
+
 // Catalog snapshots predate both the output metadata and the current list of
 // modes. The same rows drive offline browsing and adding a model by id.
 const storedModel = z.object({
   ...modelLibraryItemSchema.omit({ addedAt: true, lastSeenAt: true }).shape,
   modes: z.array(z.enum([...libraryModes, "video"])),
   outputs: z.array(z.string()).optional(),
+  unlisted: z.literal(true).optional(),
   providerSearch: z.boolean().default(false),
   providerSupportsImageInput: z.boolean().optional(),
   toolsUnspecified: z.boolean().optional(),
@@ -50,7 +76,8 @@ export function cachedGeneratorIds(snapshots: Snapshot[]) {
   const ids = new Set<string>();
   for (const snapshot of snapshots) {
     if (snapshot.mode !== "image" && snapshot.mode !== "video") continue;
-    for (const row of snapshotModels(snapshot) ?? []) {
+    const rows = snapshot.mode === "video" ? historicalRows(snapshot) : snapshotModels(snapshot);
+    for (const row of rows ?? []) {
       if (row?.providerId !== snapshot.providerId || typeof row.modelId !== "string") continue;
       if (snapshot.mode === "image" && row.outputs !== undefined) {
         const parsed = storedModel.safeParse(row);
@@ -81,7 +108,7 @@ export function legacyChatListings(
   const chatOutputs = new Set<string>();
   for (const snapshot of snapshots) {
     if (snapshot.mode !== "chat") continue;
-    for (const row of snapshotModels(snapshot) ?? []) {
+    for (const row of historicalRows(snapshot) ?? []) {
       if (row?.providerId !== snapshot.providerId || typeof row.modelId !== "string") continue;
       const key = modelRefKey(row);
       const item = saved.get(key);

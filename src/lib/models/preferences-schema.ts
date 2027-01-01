@@ -5,6 +5,7 @@ export { providerIds, type ProviderId } from "../../../electron/model-providers"
 
 export const modelModes = ["chat", "image"] as const;
 export const libraryModes = [...modelModes, "embedding"] as const;
+export const MAX_LIBRARY_MODELS = 1000;
 export type GenerationMode = typeof modelModes[number];
 export type LibraryMode = typeof libraryModes[number];
 
@@ -84,6 +85,10 @@ export const modelLibraryItemSchema = z.strictObject({
   modes: z.array(z.enum(libraryModes)).min(1).max(libraryModes.length),
   /** Derived from the current desktop configuration. Never persisted as a capability. */
   unavailableModes: z.array(z.enum(libraryModes)).max(libraryModes.length).optional(),
+  unconfigured: z.literal(true).optional(),
+  /** Derived from confirmed refusals for the active credential. Never a user preference. */
+  accessDenied: z.partialRecord(z.enum(libraryModes), z.enum(["key", "model"])).optional(),
+  verifiedModes: z.array(z.enum(libraryModes)).max(libraryModes.length).optional(),
   /** Selection identity exists before the first response establishes a width. */
   embeddingSpace: z.strictObject({
     dimensions: z.number().int().positive().max(16_384).optional(),
@@ -158,7 +163,7 @@ const preferencesShape = {
    */
   auxiliary: modelRefSchema.nullable().default(null),
   legacyCandidates: z.array(legacyModelCandidateSchema).max(20),
-  library: z.array(modelLibraryItemSchema).max(1000),
+  library: z.array(modelLibraryItemSchema).max(MAX_LIBRARY_MODELS),
   // Keyed by `provider:model`, so two providers offering the same underlying
   // model keep their own user-supplied rates.
   // Cached input is priced separately because providers bill it differently.
@@ -399,11 +404,23 @@ export function upgradeStoredModelPreferences(
 }
 
 /** Historical uses remain in the library even after the connection withdraws an endpoint. */
+export type ModelAccessIssue = "unconfigured" | "key" | "model";
+export function modelAccessIssue(item: ModelLibraryItem | null | undefined, mode: LibraryMode): ModelAccessIssue | undefined {
+  return item?.unconfigured ? "unconfigured" : item?.accessDenied?.[mode];
+}
+
 export function isModelModeAvailable(item: ModelLibraryItem, mode: LibraryMode) {
-  return item.modes.includes(mode) && !item.unavailableModes?.includes(mode);
+  return item.modes.includes(mode) && !item.unavailableModes?.includes(mode) && !modelAccessIssue(item, mode);
+}
+
+/** Membership survives credential changes and is required for explicit access checks. */
+export function savedLibraryModel(preferences: ModelPreferences, mode: LibraryMode, reference: ModelRef | null | undefined) {
+  if (!reference) return undefined;
+  return preferences.library.find(item => item.providerId === reference.providerId && item.modelId === reference.modelId
+    && item.modes.includes(mode) && !item.unavailableModes?.includes(mode));
 }
 
 export function libraryModel(preferences: ModelPreferences, mode: LibraryMode, reference: ModelRef | null | undefined) {
-  if (!reference) return undefined;
-  return preferences.library.find(item => item.providerId === reference.providerId && item.modelId === reference.modelId && isModelModeAvailable(item, mode));
+  const item = savedLibraryModel(preferences, mode, reference);
+  return modelAccessIssue(item, mode) ? undefined : item;
 }
