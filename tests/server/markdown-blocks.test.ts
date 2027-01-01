@@ -66,3 +66,24 @@ test("long replies are split into many blocks and document-wide syntax is kept w
   assert.deepEqual(later.slice(0, early.length - 1), early.slice(0, -1));
   assert.equal(splitMarkdownBlocks(report).join("\n"), report);
 });
+
+test("blank lines inside a display never finish the streaming math block", () => {
+  for (const display of ["$$\nx\n\n+ y\n$$", "\\[\r\nx\r\n\r\ny\r\n\\]", "$$x\n\n+ y$$"]) {
+    const before = "价格 $5\n\n";
+    for (let i = 1; i <= display.length; i++) {
+      const prefix = display.slice(0, i);
+      assert.equal(splitMarkdownBlocks(before + prefix).at(-1), prefix);
+    }
+    assert.deepEqual(splitMarkdownBlocks(before + display + "\n\nnext"), ["价格 $5\n", display + "\n", "next"]);
+  }
+});
+
+test("display delimiters respect inline examples and later fenced blocks", () => {
+  const code = '~~~ts\nconst p = "$$"\n\nconsole.log(p)\n~~~';
+  for (const before of ["- $$\n  x\n  $$", "解得：\\[\n x\n - y\n\\]", "$$\nx+1", "先 $x$$y$，后", "`$$`", "\\$\\$"]) {
+    assert.deepEqual(splitMarkdownBlocks(before + "\n\n" + code + "\n\n后文"), [before + "\n", code + "\n", "后文"]);
+  }
+  for (const adjacent of ["公式 $0$$1$。", "金额 $5，$$x$$。", "[地址](https://example.com/$$) 与 $x$", "https://example.org/a$$", ">     literal $$", "|名称|价位|\n|---|---|\n|甲|$$|"]) {
+    assert.deepEqual(splitMarkdownBlocks(adjacent + "\n\n段落\n\n后文"), [adjacent + "\n", "段落\n", "后文"]);
+  }
+});
