@@ -3,7 +3,8 @@ import { useLightTheme } from "../helpers/theme";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { openWorkspace } from "../helpers/workspace-entry";
 import { browserApi, browserData } from "../helpers/browser-api";
-import { configureOfflineModels } from "../helpers/model-fixture";
+import { configureOfflineModels, fixtureLibraryItem } from "../helpers/model-fixture";
+import { chooseOption } from "../helpers/select";
 import type { GatewayView } from "../../electron/model-providers";
 
 const test = base.extend<{ app: Awaited<ReturnType<typeof startStandaloneServer>> }>({
@@ -51,6 +52,113 @@ test("default model readiness follows saved workspace preferences and leads to t
   await page.reload();
   await expect(steps.nth(2)).toHaveAttribute("data-complete", "true");
   expect(await page.evaluate(() => sessionStorage.getItem("desktop-settings-input"))).toBeNull();
+});
+
+function directory(mode: "chat" | "image" | "embedding", id: string, providerId = "openrouter") {
+  return { providerId, mode, source: "live", skipped: 0, models: [fixtureLibraryItem(id, [mode], { providerId })] };
+}
+
+test("a restart refresh replaces earlier catalogs without losing a draft or accepting a late directory", async ({ page, app }) => {
+  await desktopBridge(page);
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  let releaseLibrary!: () => void, releaseImage!: () => void;
+  const library = new Promise<void>(resolve => { releaseLibrary = resolve; });
+  const image = new Promise<void>(resolve => { releaseImage = resolve; });
+  let starting = true;
+  const requests: string[] = [];
+  await page.route("**/api/models", async route => {
+    if (starting) await library;
+    await route.continue();
+  });
+  await page.route("**/api/models/catalog**", async route => {
+    const request = route.request();
+    if (request.method() === "POST") {
+      expect(request.postDataJSON()).toEqual({ providerId: "openrouter" });
+      requests.push("refresh");
+      return route.fulfill({ json: { catalogs: { openrouter: {
+        chat: directory("chat", "fresh-chat"), image: directory("image", "fresh-image"),
+        embedding: directory("embedding", "fresh-embedding"),
+      } } } });
+    }
+    const query = new URL(request.url()).searchParams;
+    const provider = query.get("providerId"), mode = query.get("mode");
+    requests.push(provider + ":" + mode);
+    if (provider === "deepseek") return route.fulfill({ json: { catalogs: {
+      deepseek: { chat: directory("chat", "other-provider", "deepseek") },
+    } } });
+    if (mode === "chat") return route.fulfill({ status: 503, json: { error: { message: "catalog-unreachable" } } });
+    await image;
+    return route.fulfill({ json: { catalogs: { openrouter: { image: directory("image", "old-image") } } } });
+  });
+  await page.goto(app.origin + "/chat?settings=services&saved=1&refresh=openrouter");
+  const catalog = page.locator("#model-catalog");
+  const picker = catalog.getByRole("button", { name: "服务商", exact: true });
+  const fallback = page.getByLabel("聊天备用模型", { exact: true });
+  try {
+    await expect(page.getByText("设置已保存，本地 AI 服务已使用新配置重新启动。", { exact: true })).toBeVisible();
+    starting = false;
+    await page.getByRole("button", { name: "查看模型", exact: true }).click();
+    await expect(catalog.getByText(/目录暂不可用/)).toBeVisible();
+    await chooseOption(fallback, "Gemini Flash Offline");
+    await catalog.getByRole("tab", { name: "图片生成", exact: true }).click();
+    await expect.poll(() => requests).toContain("openrouter:image");
+    await picker.click();
+    await page.getByRole("option", { name: /DeepSeek/ }).click();
+    await expect(catalog).toContainText("other-provider");
+    const refreshed = page.waitForResponse(response => response.url().endsWith("/api/models/catalog") && response.request().method() === "POST");
+    releaseLibrary();
+    await refreshed;
+    await expect(picker).toContainText("DeepSeek");
+    await picker.click();
+    await page.getByRole("option", { name: /OpenRouter/ }).click();
+    await catalog.getByRole("tab", { name: "图片生成", exact: true }).click();
+    await expect(catalog).toContainText("fresh-image");
+    const late = page.waitForResponse(response => response.url().includes("/api/models/catalog?") && response.url().includes("mode=image"));
+    releaseImage();
+    await (await late).finished();
+    await catalog.getByRole("tab", { name: "聊天", exact: true }).click();
+    await expect(catalog).toContainText("fresh-chat");
+    await catalog.getByRole("tab", { name: "图片生成", exact: true }).click();
+    await expect(catalog).toContainText("fresh-image");
+    await expect(fallback).toHaveText("Gemini Flash Offline");
+    expect(requests).toEqual(["openrouter:chat", "openrouter:image", "deepseek:chat", "refresh"]);
+  } finally { releaseLibrary(); releaseImage(); }
+});
+
+test("a reopened models panel joins an active directory refresh and later reads the service cache", async ({ page, app }) => {
+  await desktopBridge(page);
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const requests: string[] = [];
+  await page.route("**/api/models/catalog**", async route => {
+    const refresh = route.request().method() === "POST";
+    requests.push(route.request().method());
+    if (refresh) await gate;
+    const chat = directory("chat", refresh ? "refreshed" : "later-read");
+    return route.fulfill({ json: { catalogs: { openrouter: { chat } } } });
+  });
+  const openModels = page.getByRole("tab", { name: "模型", exact: true });
+  const leave = page.getByRole("tab", { name: "应用偏好", exact: true });
+  const catalog = page.locator("#model-catalog");
+  try {
+    await page.goto(app.origin + "/chat?settings=services&saved=1&refresh=openrouter");
+    await expect.poll(() => requests).toEqual(["POST"]);
+    await openModels.click();
+    await expect(catalog.getByRole("button", { name: "服务商" })).toContainText("OpenRouter");
+    await leave.click();
+    await expect(catalog).toHaveCount(0);
+    await openModels.click();
+    await expect(catalog.getByRole("button", { name: "服务商" })).toContainText("OpenRouter");
+  } finally { release(); }
+  await expect(catalog).toContainText("refreshed");
+  await leave.click();
+  await expect(catalog).toHaveCount(0);
+  await openModels.click();
+  await expect(catalog).toContainText("later-read");
+  expect(requests).toEqual(["POST", "GET"]);
 });
 
 test("provider search supports keyboard selection and preserves drafts across the catalog and key settings", async ({ page, app }) => {

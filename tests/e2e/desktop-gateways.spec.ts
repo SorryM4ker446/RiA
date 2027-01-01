@@ -4,26 +4,146 @@ import { readFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import { browserApi, browserData } from "../helpers/browser-api";
+import { composerInput } from "../helpers/slash-menu";
 import { desktopProviderTest } from "../helpers/desktop-provider-window";
 
 type CatalogRequest = { method: string; path: string; accepted: boolean };
-type Upstream = { origin: string; calls: CatalogRequest[]; release: () => void };
+type Upstream = { origin: string; calls: CatalogRequest[]; release: () => void; restoreAccess: () => void; answer: () => void };
 const teamKey = "offline-team-credential";
 const labsKey = "offline-labs-credential";
+const limitedKey = "offline-replacement-credential";
+
+// Keep the HTTP response open until the renderer has shown the first
+// reasoning block. Neither transport completion nor a timer releases text.
+function streamGatewayReply(res: ServerResponse, path: string, model: string) {
+  res.setHeader("Content-Type", "text/event-stream");
+  const write = (event: unknown) => res.write("data: " + JSON.stringify(event) + "\n\n");
+  if (path.endsWith("/messages")) {
+    write({ type: "message_start", message: { id: "msg_local", model, role: "assistant", content: [],
+      usage: { input_tokens: 5, output_tokens: 1 } } });
+    const start = (index: number, content_block: object) => write({ type: "content_block_start", index, content_block });
+    const delta = (index: number, delta: object) => write({ type: "content_block_delta", index, delta });
+    const stop = (index: number) => write({ type: "content_block_stop", index });
+    const sign = (index: number) => delta(index, { type: "signature_delta", signature: "opaque-native-data" });
+    start(0, { type: "thinking", thinking: "" });
+    delta(0, { type: "thinking_delta", thinking: "第一段摘要。" });
+    return () => {
+      sign(0);
+      stop(0);
+      start(1, { type: "text", text: "先给" });
+      delta(1, { type: "text_delta", text: "结果。" });
+      stop(1);
+      start(2, { type: "thinking", thinking: "第二段" });
+      delta(2, { type: "thinking_delta", thinking: "摘要。" });
+      sign(2);
+      stop(2);
+      start(3, { type: "text", text: "最终答案。" });
+      stop(3);
+      write({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 8 } });
+      write({ type: "message_stop" });
+      res.end();
+    };
+  }
+  if (path.endsWith("/responses")) {
+    const head = { id: "resp_local", created_at: 1234, model };
+    const output: object[] = [];
+    write({ type: "response.created", response: { ...head, output, status: "in_progress" } });
+    function send(text: string, kind: "summary" | "text") {
+      const index = output.length;
+      const reasoning = kind === "summary";
+      const id = (reasoning ? "rs_" : "msg_") + index;
+      const at = { output_index: index, item_id: id };
+      const item = reasoning ? { type: "reasoning", id } : { type: "message", id, role: "assistant" };
+      write({ type: "response.output_item.added", output_index: index, item: { ...item, status: "in_progress",
+        ...(reasoning ? { summary: [] } : { content: [] }) } });
+      if (reasoning) {
+        write({ type: "response.reasoning_summary_part.added", ...at, summary_index: 0 });
+        write({ type: "response.reasoning_summary_text.delta", ...at, summary_index: 0, delta: text });
+      } else {
+        // The rest of the answer arrives only in the item snapshot.
+        write({ type: "response.output_text.delta", ...at, content_index: 0, delta: text.slice(0, 2) });
+      }
+      const completed = { ...item, status: "completed", ...(reasoning
+        ? { summary: [{ type: "summary_text", text }], encrypted_content: "opaque-native-data" }
+        : { content: [{ type: "output_text", text, annotations: [] }] }) };
+      output.push(completed);
+      if (index > 0) write({ type: "response.output_item.done", output_index: index, item: completed });
+    }
+    send("第一段摘要。", "summary");
+    return () => {
+      write({ type: "response.output_item.done", output_index: 0, item: output[0] });
+      send("先给结果。", "text");
+      send("第二段摘要。", "summary");
+      send("最终答案。", "text");
+      write({ type: "response.completed", response: { ...head, output, status: "completed", usage: { input_tokens: 5, output_tokens: 8 } } });
+      res.end();
+    };
+  }
+  const head = { id: "local-stream", created: 1234, model };
+  const chunk = (delta: unknown, finish_reason: string | null = null) =>
+    write({ ...head, choices: [{ index: 0, delta, finish_reason }] });
+  chunk({ role: "assistant", content: null, reasoning: "第一段摘要。",
+    reasoning_details: [{ type: "reasoning.summary", summary: "第一段摘要。" }, { type: "reasoning.encrypted", data: "opaque-native-data" }] });
+  return () => {
+    chunk({ content: "先给结果。" });
+    chunk({ reasoning_details: [{ type: "reasoning.summary", summary: "第二段摘要。" }] });
+    if (model === "mixed-thinking") {
+      chunk({ reasoning_content: "逐步核对", reasoning: "逐步核对" });
+      chunk({ content: [{ type: "thinking", thinking: "依据。" }, { type: "output_text", text: "核对完毕。" }] });
+    }
+    chunk({ content: "最终答案。" });
+    chunk({}, "stop");
+    write({ ...head, choices: [], usage: { prompt_tokens: 5, completion_tokens: 8 } });
+    res.end("data: [DONE]\n\n");
+  };
+}
+
 const test = desktopProviderTest.extend<{ upstream: Upstream }>({ upstream: async ({}, runTest) => {
   const calls: CatalogRequest[] = [];
   let held: ServerResponse | undefined;
+  let restored = false;
+  let answer: (() => void) | undefined;
   const sharp = (await import("sharp")).default;
   const png = await sharp({ create: { width: 32, height: 32, channels: 3, background: "blue" } }).png().toBuffer();
   const server = createServer((req, res) => {
     const path = req.url ?? "";
     const bearer = req.headers.authorization;
     const key = req.headers["x-api-key"];
-    const accepted = path === "/labs/v1/models" ? key === labsKey && !bearer
+    const accepted = path.startsWith("/rotate/") ? bearer === "Bearer " + limitedKey && !key
+      : path === "/thinking/v1/messages" ? key === teamKey && !bearer
+      : path === "/labs/v1/models" ? key === labsKey && !bearer
       : bearer === "Bearer " + teamKey && !key;
     calls.push({ method: req.method ?? "", path, accepted });
     res.setHeader("Content-Type", "application/json");
     if (!accepted) { res.writeHead(401).end("{}"); return; }
+    if (path.startsWith("/thinking/v1/") && req.method === "POST") {
+      let body = "";
+      req.setEncoding("utf8").on("data", chunk => { body += chunk; }).on("end", () => {
+        const input = JSON.parse(body);
+        if (!input.stream) { res.writeHead(400).end("{}"); return; }
+        answer = streamGatewayReply(res, path, input.model);
+      });
+      return;
+    }
+    if (path === "/rotate/v1/models") {
+      res.end(JSON.stringify({ data: [{ id: "another-model" }] }));
+      return;
+    }
+    if (path === "/rotate/v1/chat/completions" && req.method === "POST") {
+      let raw = "";
+      req.setEncoding("utf8").on("data", chunk => { raw += chunk; }).on("end", () => {
+        const body = JSON.parse(raw);
+        if (body.model !== "shared-chat" || body.messages.length !== 1 || body.messages[0].content !== "Reply with just OK.") {
+          res.writeHead(400).end("{}");
+        } else if (!restored) {
+          res.writeHead(404).end(JSON.stringify({ error: { code: "model_not_found", type: "invalid_request_error", message: "fixture denial" } }));
+        } else {
+          res.end(JSON.stringify({ id: "verified", created: 123, model: body.model, usage: { prompt_tokens: 3, completion_tokens: 1 },
+            choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }] }));
+        }
+      });
+      return;
+    }
     if (req.method === "POST" && ["/team/v1/images/generations", "/team/v1/images/edits"].includes(path)) {
       const form = req.headers["content-type"]?.includes("multipart/form-data");
       req.resume();
@@ -58,6 +178,8 @@ const test = desktopProviderTest.extend<{ upstream: Upstream }>({ upstream: asyn
     await runTest({
       origin: "http://127.0.0.1:" + address.port,
       calls, release: () => held?.end(JSON.stringify({ data: [{ id: "late-chat" }] })),
+      restoreAccess: () => { restored = true; },
+      answer: () => { if (!answer) throw new Error("Provider has not started reasoning"); answer(); },
     });
   } finally {
     const closed = once(server, "close");
@@ -95,6 +217,120 @@ async function saveAndRestart(page: Page, deleting = false) {
   ]);
   await expect(page.getByText("设置已保存，本地 AI 服务已使用新配置重新启动。", { exact: true })).toBeVisible();
 }
+
+for (const [protocol, path, modelId = "thinking"] of [
+  ["Chat Completions", "chat/completions"], ["Chat Completions", "chat/completions", "mixed-thinking"],
+  ["Responses", "responses"], ["Messages", "messages"],
+]) {
+  const mixed = modelId === "mixed-thinking";
+  const name = protocol + (mixed ? " with full reasoning" : "");
+  test(name + " streams summaries before its answer and preserves interleaved content after reload @desktop", async ({ providerWindow, upstream }) => {
+    await providerWindow.launch(async page => {
+      const errors: string[] = [];
+      page.on("pageerror", error => errors.push(error.message));
+      await add(page, "Team", upstream.origin + "/thinking/v1", "");
+      await page.getByRole("combobox", { name: "协议" }).click();
+      await page.getByRole("option", { name: new RegExp(protocol) }).click();
+      await secret(page).fill(teamKey);
+      await model(page).fill(modelId);
+      await saveAndRestart(page);
+      const providerId = await page.evaluate(async () => (await window.riaDesktop!.getSettings()).gateways![0].id);
+      expect((await browserApi(page, "/api/models/library", "POST", { action: "add", model: { providerId, modelId } })).status).toBe(200);
+      const chat = (await browserApi(page, "/api/conversations", "POST", { title: "Stream" })).body.data;
+      await page.goto(new URL("/chat?conversationId=" + chat.id, page.url()).href);
+      await page.getByRole("alertdialog").getByRole("button", { name: "继续使用" }).click();
+      await composerInput(page).fill("请给一个示例。");
+      await page.getByRole("button", { name: "发送", exact: true }).click();
+      const disclosure = page.locator("article .message-reasoning");
+      const body = disclosure.locator(".message-reasoning-body");
+      await expect(body).toContainText("第一段摘要。");
+      await expect(disclosure).toHaveAttribute("open", "");
+      await expect(page.locator("article").filter({ hasText: "最终答案。" })).toHaveCount(0);
+      upstream.answer();
+      const verify = async () => {
+        const article = page.locator("article").filter({ hasText: "最终答案。" });
+        await expect(article).toContainText(mixed ? /先给结果。\s*核对完毕。\s*最终答案。/ : /先给结果。\s*最终答案。/);
+        await expect(disclosure).not.toHaveAttribute("open", "");
+        if (mixed) await expect(disclosure.locator("summary")).toContainText(/已思考|思考过程/);
+        else await expect(disclosure.locator("summary")).toContainText("思考摘要");
+        await disclosure.locator("summary").click();
+        if (mixed) {
+          await expect(body.locator(".message-reasoning-step")).toHaveText(["思考摘要", "思考摘要", "思考过程"]);
+          await expect(body.locator("p.whitespace-pre-wrap")).toHaveText(["第一段摘要。", "第二段摘要。", "逐步核对依据。"]);
+          expect((await article.textContent())?.match(/逐步核对/g)).toHaveLength(1);
+        } else await expect(body).toContainText(/第一段摘要。\s*第二段摘要。/);
+        expect((await article.textContent())?.match(/第[一二]段摘要。/g)).toEqual(["第一段摘要。", "第二段摘要。"]);
+        await expect(article).not.toContainText("opaque-native-data");
+      };
+      await expect(page.getByRole("button", { name: "发送", exact: true })).toBeVisible();
+      await verify();
+      await page.reload();
+      await verify();
+      expect(upstream.calls.filter(call => call.method === "POST")).toEqual([{ method: "POST", path: "/thinking/v1/" + path, accepted: true }]);
+      expect(errors).toEqual([]);
+    });
+  });
+}
+
+test("rotating a gateway credential keeps its default, confirms a refusal and restores it with one explicit sample @desktop", async ({ providerWindow, upstream }) => {
+  const item = (page: Page) => page.locator("#model-library").getByRole("listitem").filter({ hasText: "shared-chat" });
+  const check = (page: Page) => item(page).getByRole("button", { name: "验证聊天权限", exact: true });
+  const confirm = (page: Page) => page.getByRole("alertdialog").getByRole("button", { name: "发送样例" });
+  const paid = () => upstream.calls.filter(call => call.method === "POST");
+  let ref: { providerId: string; modelId: string };
+  await providerWindow.launch(async page => {
+    await add(page, "Team", upstream.origin + "/rotate/v1", "");
+    await page.getByRole("combobox", { name: "协议" }).click();
+    await page.getByRole("option", { name: /Chat Completions/ }).click();
+    await secret(page).fill(teamKey);
+    await model(page).fill("shared-chat");
+    await saveAndRestart(page);
+    const providerId = await page.evaluate(async () => (await window.riaDesktop!.getSettings()).gateways![0].id);
+    ref = { providerId, modelId: "shared-chat" };
+    expect((await browserApi(page, "/api/models/library", "POST", { action: "add", model: ref })).status).toBe(200);
+    await secret(page).fill(limitedKey);
+    await Promise.all([page.waitForResponse(response => response.url().endsWith("/api/models/catalog")), saveAndRestart(page)]);
+    expect(upstream.calls).toEqual([{ method: "GET", path: "/rotate/v1/models", accepted: true }]);
+    await expect(picker(page)).toContainText("Team");
+    await expect(page.getByRole("button", { name: "查看模型", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "查看模型", exact: true }).click();
+    await expect(item(page)).toContainText("当前目录未列出此模型");
+    expect(await browserData(page, "/api/models?view=chat-default")).toEqual({ hasModel: true });
+    await check(page).click();
+    await expect(page.getByRole("alertdialog")).toContainText("可能产生费用");
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("alertdialog")).toBeHidden();
+    expect(paid()).toHaveLength(0);
+    await check(page).click();
+    await confirm(page).click();
+    await expect(item(page)).toContainText("当前密钥无权使用");
+    const defaultModel = page.getByRole("combobox", { name: "聊天默认模型", exact: true });
+    await expect(defaultModel).toContainText("shared-chat");
+    await defaultModel.click();
+    await expect(page.getByRole("option", { name: /shared-chat/ })).toBeDisabled();
+    await page.keyboard.press("Escape");
+    expect((await browserData(page, "/api/models")).chat.model).toEqual(ref);
+    expect(await browserData(page, "/api/models?view=chat-default")).toMatchObject({ hasModel: false, rejected: "model" });
+    expect(paid()).toHaveLength(1);
+  });
+  await providerWindow.launch(async page => {
+    await expect(page.locator(".chat-dock-notice")).toContainText("当前密钥无法使用");
+    await page.getByRole("button", { name: "管理模型", exact: true }).click();
+    await expect(item(page)).toContainText("当前密钥无权使用");
+    upstream.restoreAccess();
+    await check(page).click();
+    await confirm(page).click();
+    await expect(item(page)).not.toContainText("当前密钥无权使用");
+    await expect(item(page)).not.toContainText("当前目录未列出此模型");
+    const data = await browserData(page, "/api/models");
+    expect(data.chat.model).toEqual(ref);
+    expect(data.library).toMatchObject([{ ...ref, verifiedModes: ["chat"] }]);
+    expect(await browserData(page, "/api/models?view=chat-default")).toEqual({ hasModel: true });
+    expect(paid()).toHaveLength(2);
+    expect(upstream.calls.every(call => call.accepted)).toBe(true);
+    expect(JSON.stringify(data)).not.toContain(limitedKey);
+  });
+});
 
 test("a custom gateway restores encrypted settings on launch and deletion keeps existing library references @desktop", async ({ providerWindow, upstream }) => {
   const url = upstream.origin + "/team/v1";
@@ -149,14 +385,16 @@ test("a custom gateway restores encrypted settings on launch and deletion keeps 
     // The first chat model becomes the default. Listing a gateway model
     // alone does not establish tool support, so the chat asks before use.
     const restricted = page.getByRole("alertdialog", { name: "当前模型的部分功能受限" });
-    await expect(restricted).toContainText("shared-chat");
-    await restricted.getByRole("button", { name: "继续使用" }).click();
     await expect(row.getByRole("button", { name: "已添加", exact: true })).toBeVisible();
+    await expect(restricted).toBeHidden();
     const item = page.locator("#model-library").getByRole("listitem").filter({ hasText: "shared-chat" });
     expect((await item.textContent())?.match(/shared-chat/g)).toHaveLength(1);
+    await page.getByRole("button", { name: "关闭设置", exact: true }).click();
+    await expect(restricted).toContainText("shared-chat");
+    await restricted.getByRole("button", { name: "继续使用" }).click();
     const modelPreferences = { modelMode: "chat", selectedChatModel: { providerId: id, modelId: "shared-chat" }, selectedImageModel: null };
     const chat = (await browserApi(page, "/api/conversations", "POST", { title: "Team notes", modelPreferences })).body.data;
-    await page.getByRole("tab", { name: "API 密钥", exact: true }).click();
+    await page.goto(new URL("/chat?settings=services", page.url()).href);
     const remove = page.getByRole("checkbox", { name: "删除此连接" });
     const viewModels = page.getByRole("button", { name: "查看模型", exact: true });
     const impact = page.getByText(/受影响的模型（1）/);

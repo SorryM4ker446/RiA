@@ -15,7 +15,7 @@ import { formatList, localizeMessage, t, tf } from "@/lib/locale";
 import type { ModelPreferences } from "@/lib/models/preferences-schema";
 import { chatProbeLimit, gatewayBaseURL, gatewayPath, maxGatewayChecks, type GatewayChecks, type GatewayDraft, type GatewayProtocol, type GatewayView } from "../../../electron/model-providers";
 import { jsonRequest, settingsRequest } from "./api-client";
-import type { GatewayEdit, gatewayForm } from "./gateway-editor";
+import { savedImageCheck, type GatewayEdit, type gatewayForm } from "./gateway-editor";
 import { GatewayModelPicker } from "./gateway-model-picker";
 import { CheckStatus, ProviderModeTests } from "./provider-mode-tests";
 
@@ -90,7 +90,7 @@ export function GatewayFields({ form, models, active, locked, encryptionAvailabl
     if (targetChanged) next.apiKey = undefined;
     const original = saved && !next.apiKey && gatewayBaseURL(next.baseURL) === saved.baseURL && next.protocol === saved.protocol;
     if (targetChanged || "apiKey" in patch || "imageModelId" in patch) {
-      next.imageEditing = original && saved.imageModelId === next.imageModelId ? savedTargetChecks?.imageEditing : undefined;
+      next.imageEditing = original ? savedImageCheck(saved, savedTargetChecks, next.imageModelId) : undefined;
     }
     if (targetChanged || "apiKey" in patch) {
       setCatalog(undefined);

@@ -3,7 +3,7 @@ import { useLocale } from "@/lib/locale/client";
 
 import { formatList, t, tf, localizeMessage } from "@/lib/locale";
 
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { CheckCircle2, ChevronDown, ChevronRight, ShieldCheck, KeyRound } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -20,14 +20,54 @@ import { ProviderModeTests } from "./provider-mode-tests";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Field, FieldContent, FieldDescription, FieldGroup, FieldLabel, FieldTitle } from "@/components/ui/field";
-import { settingsRequest } from "@/features/settings/api-client";
-import { libraryModel, type ModelPreferences } from "@/lib/models/preferences-schema";
+import { jsonRequest, settingsRequest } from "@/features/settings/api-client";
+import { announceModelPreferencesChanged, onModelPreferencesChanged, shareCatalogRefresh, type CatalogResponse } from "@/features/models/preference-events";
+import { libraryModel, savedLibraryModel, type LibraryMode, type ModelPreferences, type ProviderId } from "@/lib/models/preferences-schema";
 import { useDesktopRuntime } from "@/lib/use-desktop-runtime";
-import { hasAnyProviderKey, modelProviders, providerCredentials, supportsDirectProbe, type ProviderKeyInput } from "../../../electron/model-providers";
+import { hasAnyProviderKey, modelProviders, normalizeProviderApiKey, providerCredentials, supportsDirectProbe, type ProviderKeyInput } from "../../../electron/model-providers";
 
 /** Scrolls to a part of this section without writing a fragment into the page's address. */
 function scrollToPart(id: string) {
   document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+type ModelResponse = { data: ModelPreferences };
+
+// Share the first library read with the settings tab, but keep the entire
+// refresh alive when that tab closes. A new desktop service replaces the page.
+function readModelsAfterRestart(changed: string[], settings: Promise<DesktopSettingsView>) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const cancel = () => controller.abort();
+  window.addEventListener("pagehide", cancel);
+  const models = settingsRequest<ModelResponse>("/api/models", { signal });
+  void Promise.allSettled([settings, models]).then(async ([service, library]) => {
+    if (signal.aborted || service.status !== "fulfilled" || library.status !== "fulfilled") return;
+    await refreshChangedCatalogs(changed, service.value, library.value.data, signal);
+  }).finally(() => window.removeEventListener("pagehide", cancel));
+  return models;
+}
+
+// Only refresh categories already in use. Gateway image and embedding IDs
+// are manual settings, so only its chat directory needs a network read.
+async function refreshChangedCatalogs(changed: readonly string[], settings: DesktopSettingsView, models: ModelPreferences, signal: AbortSignal) {
+  const requests: { providerId: ProviderId; mode?: LibraryMode; modes: readonly LibraryMode[] }[] = [];
+  for (const id of new Set(changed)) {
+    const field = providerCredentials.find(item => item.id === id);
+    const providerId = field ? settings[field.configured] && field.id : settings.gateways?.find(item => item.id === id && item.hasKey)?.id;
+    if (!providerId) continue;
+    const used = new Set(models.library.filter(model => model.providerId === providerId).flatMap(model => model.modes));
+    const supported = field?.modes ?? ["chat"] as const;
+    const modes = supported.filter(mode => used.has(mode));
+    if (field && modes.length === supported.length) requests.push({ providerId, modes });
+    else for (const mode of modes) requests.push({ providerId, mode, modes: [mode] });
+  }
+  if (!requests.length) return;
+  const results = await Promise.allSettled(requests.map(({ providerId, mode, modes }) => shareCatalogRefresh({
+    providerId, modes, signal,
+    request: settingsRequest<CatalogResponse>("/api/models/catalog", { ...jsonRequest("POST", { providerId, mode }), signal }),
+  })));
+  if (!signal.aborted && results.some(result => result.status === "fulfilled")) announceModelPreferencesChanged();
 }
 
 /**
@@ -42,6 +82,8 @@ export function ServiceSettings({ active = true }: { active?: boolean }) {
   const confirm = useConfirm();
   const [settings, setSettings] = useState<DesktopSettingsView | null>(null);
   const [modelState, setModelState] = useState<ModelPreferences | null>(null);
+  const [modelVersion, setModelVersion] = useState(0);
+  const initialModels = useRef<Promise<ModelResponse> | null>(null);
   const [keyEdits, setKeyEdits] = useState<ProviderKeyInput>({});
   const [gateway, setGateway] = useState<GatewayEdit | null>(null);
   const [checking, setChecking] = useState<GatewayAction | null>(null);
@@ -58,22 +100,38 @@ export function ServiceSettings({ active = true }: { active?: boolean }) {
   // before showing which models and defaults a connection change affects.
   const readModels = active && !saving;
   if (!readModels && modelState) setModelState(null);
+  useEffect(() => onModelPreferencesChanged(() => {
+    initialModels.current = null;
+    setModelVersion(version => version + 1);
+  }), []);
   useEffect(() => {
-    if (!readModels || !window.riaDesktop) return;
+    if (!settings) return;
+    const initial = initialModels.current;
+    initialModels.current = null;
+    if (!readModels) return;
     const controller = new AbortController();
     const { signal } = controller;
-    settingsRequest<{ data: ModelPreferences }>("/api/models", { signal })
-      .then(models => { if (!signal.aborted) setModelState(models.data); })
+    const request = initial ?? settingsRequest<ModelResponse>("/api/models", { signal });
+    request.then(models => { if (!signal.aborted) setModelState(models.data); })
       .catch(() => { if (!signal.aborted) setModelState(null); });
     return () => controller.abort();
-  }, [readModels]);
+  }, [readModels, settings, modelVersion]);
 
   useEffect(() => {
     const bridge = window.riaDesktop;
     if (!bridge) return;
-
-    bridge.getSettings()
+    let current = true;
+    const service = bridge.getSettings();
+    // Claim the restart once, before an IPC or HTTP read can outlive this tab.
+    const startup = new URL(window.location.href);
+    if (startup.searchParams.get("saved") === "1" && startup.searchParams.has("refresh")) {
+      initialModels.current = readModelsAfterRestart(startup.searchParams.getAll("refresh"), service);
+      startup.searchParams.delete("refresh");
+      window.history.replaceState(null, "", `${startup.pathname}${startup.search}${startup.hash}`);
+    }
+    service
       .then(loadedSettings => {
+        if (!current) return;
         setSettings(loadedSettings);
         setOutboundProxyUrl(loadedSettings.outboundProxyUrl);
         setWebFakeIpDoh(loadedSettings.webFakeIpDoh === true);
@@ -83,8 +141,9 @@ export function ServiceSettings({ active = true }: { active?: boolean }) {
         // `welcome=1` on a first run. Each is said once: the flag leaves the
         // address as soon as it is read, so reopening settings later is quiet.
         const url = new URL(window.location.href);
-        if (url.searchParams.get("saved") === "1") setNotice(t("settings.notice.saved"));
-        else if (url.searchParams.get("restarted") === "1") setNotice(t("settings.notice.restarted"));
+        if (url.searchParams.get("saved") === "1") {
+          setNotice(t("settings.notice.saved"));
+        } else if (url.searchParams.get("restarted") === "1") setNotice(t("settings.notice.restarted"));
         else if (url.searchParams.get("welcome") === "1" && !loadedSettings.unreadableKeys?.length
           && !loadedSettings.gateways?.some(item => !item.hasKey)) setNotice(t("settings.notice.welcome"));
         if (url.searchParams.has("saved") || url.searchParams.has("restarted") || url.searchParams.has("welcome")) {
@@ -94,8 +153,9 @@ export function ServiceSettings({ active = true }: { active?: boolean }) {
           window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
         }
       })
-      .catch((loadError) => setError(loadError instanceof Error ? loadError.message : t("settings.error.load")))
-      .finally(() => setIsLoading(false));
+      .catch((loadError) => { if (current) setError(loadError instanceof Error ? loadError.message : t("settings.error.load")); })
+      .finally(() => { if (current) setIsLoading(false); });
+    return () => { current = false; };
   }, []);
 
   const modelCount = modelState?.library.length ?? 0;
@@ -103,10 +163,13 @@ export function ServiceSettings({ active = true }: { active?: boolean }) {
   const pending = gateway && gatewayForm(gateway, gateways);
   const pendingId = pending ? pending.draft.id ?? newGatewayId : null;
   const pendingName = (pending?.remove ? pending.saved?.name : pending?.draft.name.trim()) || t("settings.gateway.new");
-  const providers = [...providerCredentials.map(item => ({
+  const credentials = providerCredentials.map(item => ({
+    ...item, key: keyEdits[item.clear] ? undefined : normalizeProviderApiKey(keyEdits[item.input]),
+  }));
+  const providers = [...credentials.map(item => ({
     providerId: item.id, displayName: item.displayName, configured: Boolean(settings?.[item.configured]),
     unreadable: settings?.unreadableKeys?.includes(item.id),
-    pending: Boolean(keyEdits[item.input] || keyEdits[item.clear]),
+    pending: item.key !== undefined || !!keyEdits[item.clear],
   })), ...gateways.map(item => ({
     providerId: item.id, displayName: item.name, configured: item.hasKey, unreadable: !item.hasKey, detail: item.baseURL, pending: item.id === pendingId,
   })), ...(pendingId === newGatewayId ? [{
@@ -116,13 +179,15 @@ export function ServiceSettings({ active = true }: { active?: boolean }) {
     ?? providers.find(item => item.unreadable) ?? providers[0];
   const defaultRef = modelState?.chat.model;
   const defaultModel = modelState && libraryModel(modelState, "chat", defaultRef);
+  const rejected = modelState && savedLibraryModel(modelState, "chat", defaultRef)?.accessDenied?.chat;
   const defaultProvider = providers.find(item => item.providerId === defaultRef?.providerId);
   const needsKey = defaultProvider && !defaultProvider.configured;
   const defaultDetail = !modelState ? t("ui.settings.modelConfigurationNotLoaded")
     : needsKey ? defaultProvider.displayName + " · " + t("models.availability.unconfigured")
+    : rejected && defaultRef ? tf(rejected === "key" ? "models.access.keyLabel" : "models.access.deniedLabel", { model: defaultRef.modelId })
     : defaultModel?.name ?? (defaultRef ? tf("models.connectionUnavailable", { model: defaultRef.modelId })
       : t("ui.settings.noGlobalDefaultModelSavedYet"));
-  const field = providerCredentials.find(item => item.id === current.providerId);
+  const field = credentials.find(item => item.id === current.providerId);
   const clear = !!field && !!keyEdits[field.clear];
   const selectedGateway = gateways.find(item => item.id === current.providerId);
   const form = current.providerId === pendingId ? pending : selectedGateway ? gatewayForm(gatewayEdit(selectedGateway), gateways) : null;
@@ -133,7 +198,8 @@ export function ServiceSettings({ active = true }: { active?: boolean }) {
     if (form.draft.imageModelId) features.push(t("models.mode.image"));
     if (form.draft.embeddingModelId) features.push(t("models.mode.embedding"));
   }
-  const edits = providerCredentials.filter(item => keyEdits[item.input] || keyEdits[item.clear]);
+  const edits = credentials.filter(item => item.key !== undefined || keyEdits[item.clear]);
+  const invalidKeys = edits.filter(item => item.key === null);
   // The connection fields start empty until the desktop settings load, so an
   // edit counts against what was loaded, or against empty when nothing was.
   const loaded = settings ?? { outboundProxyUrl: "", openrouterSiteName: "", openrouterHttpReferer: "" };
@@ -142,7 +208,7 @@ export function ServiceSettings({ active = true }: { active?: boolean }) {
   const keysChanged = edits.length > 0 || !!pending || connectionChanged;
   // An explicit deletion needs neither plaintext nor a working key store.
   const deleteOnly = !connectionChanged && (!pending || pending.remove) && edits.every(item => keyEdits[item.clear]);
-  const blockSubmit = isSaving || saving || !!checking || !settings || (!!pending && !pending.change)
+  const blockSubmit = isSaving || saving || !!checking || !settings || invalidKeys.length > 0 || (!!pending && !pending.change)
     || (!settings.encryptionAvailable && !deleteOnly);
   useSettingsDirty(keysChanged, isSaving);
 
@@ -192,8 +258,8 @@ export function ServiceSettings({ active = true }: { active?: boolean }) {
         return;
       }
       const keys: ProviderKeyInput = {};
-      for (const { input, clear } of providerCredentials) {
-        keys[input] = keyEdits[clear] ? "" : keyEdits[input] ?? "";
+      for (const { input, clear, key } of credentials) {
+        keys[input] = key ?? "";
         keys[clear] = keyEdits[clear] ?? false;
       }
       const result = await bridge.saveSettings({
@@ -295,6 +361,9 @@ export function ServiceSettings({ active = true }: { active?: boolean }) {
                         <Button variant="ghost" size="sm" onClick={discardGateway}>{t("settings.gateway.discard")}</Button>
                       </>}
                     </div>}
+                    {invalidKeys.length > 0 && <p id="provider-key-error" role="alert" className="text-xs text-destructive">
+                      {formatList(invalidKeys.map(item => item.displayName))} · {t("settings.invalidProviderKey")}
+                    </p>}
                     {current.unreadable && <p role="alert" className="text-xs text-destructive">{t("settings.gateway.unreadableKey")}</p>}
                     {form && <>
                       {blocked && <FieldDescription>{t("settings.gateway.single")}</FieldDescription>}
@@ -302,12 +371,13 @@ export function ServiceSettings({ active = true }: { active?: boolean }) {
                         locked={isSaving || blocked} encryptionAvailable={!!settings?.encryptionAvailable} busy={checking} setBusy={setChecking}
                         onChange={edit => setGateway(gatewayForm(edit, gateways).changed ? edit : null)} />
                     </>}
-                    {field && <Field key={field.id} orientation="horizontal" className="settings-field" data-disabled={!settings?.encryptionAvailable || clear || !!checking}>
+                    {field && <Field key={field.id} orientation="horizontal" className="settings-field" data-invalid={field.key === null} data-disabled={!settings?.encryptionAvailable || clear || !!checking}>
                       <FieldContent>
                         <FieldLabel htmlFor={`${field.id}-key`}>{field.displayName} API Key</FieldLabel>
                       </FieldContent>
                       <div className="flex min-w-0 flex-1 flex-col gap-2">
                         <Input id={`${field.id}-key`} autoComplete="off" disabled={!settings?.encryptionAvailable || clear}
+                          aria-invalid={field.key === null} aria-describedby={field.key === null ? "provider-key-error" : undefined}
                           type="password" value={keyEdits[field.input] ?? ""} placeholder={current.configured ? t("settings.keepKey") : "sk-…"}
                           onChange={event => setKeyEdits({ ...keyEdits, [field.input]: event.target.value })} />
                         {(current.configured || current.unreadable) && <label className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -318,9 +388,9 @@ export function ServiceSettings({ active = true }: { active?: boolean }) {
                       </div>
                     </Field>}
                     {field && supportsDirectProbe(field.id) && <ProviderModeTests key={"tests-" + field.id} providerId={field.id} setBusy={setChecking}
-                      draft={{ name: field.displayName, apiKey: keyEdits[field.input] || undefined,
+                      draft={field.key === null ? undefined : { name: field.displayName, apiKey: field.key,
                         protocol: field.protocol, baseURL: modelProviders[field.id].baseURL }}
-                      active={active && !clear && !isSaving && !!(current.configured || keyEdits[field.input])} />}
+                      active={active && !clear && !isSaving && field.key !== null && !!(current.configured || field.key)} />}
                   </FieldGroup>
                   <details className="settings-disclosure">
                     <summary className="settings-disclosure-trigger">{t("ui.settings.connectionSiteOptions")}<span className="ml-auto text-xs text-muted-foreground">{t("ui.settings.proxyOpenRouter")}</span><ChevronDown aria-hidden="true" className="size-4" /></summary>
