@@ -1663,7 +1663,7 @@ async function savedPicture(page: Page, real: RealModel, chatId: string, origina
   return { answer, tools, picture, builtOnFirst, checks: { called: attempts.length, made: !!picture, waited, stored } };
 }
 
-type PictureUsage = { id: string; mode: string; status: string; modelId: string; costSource: string; costUsd: number | null };
+type PictureUsage = { id: string; mode: string; status: string; modelProvider: string; modelId: string; costSource: string; costUsd: number | null };
 
 async function pictureUsage(page: Page, real: RealModel): Promise<PictureUsage[]> {
   return ((await browserData(page, `${real.origin}/api/usage?source=media`)) as { recent: PictureUsage[] }).recent;
@@ -1715,10 +1715,10 @@ test("pictures: asked for, made at once; asked to change, built on the first; as
 
 for (const canSeeImage of [false, true]) {
   const tags = "@real @eval @image-model @image-inspection" + (canSeeImage ? " @vision" : "");
-  test(`picture inspection ${canSeeImage ? "with" : "without"} image input ${tags}`, plan(REPEATS, canSeeImage ? "picture-inspection-vision" : "picture-inspection-text"), async ({ page, real }) => {
+  const inspect = test.extend({ textOnlyChat: !canSeeImage });
+  inspect(`picture inspection ${canSeeImage ? "with" : "without"} image input ${tags}`, plan(REPEATS, canSeeImage ? "picture-inspection-vision" : "picture-inspection-text"), async ({ page, real }) => {
     test.skip(!real.imageModelId, "needs --image-model");
-    test.skip(canSeeImage && !real.chatImageInput, "needs a vision-capable --model");
-    if (!canSeeImage) real.disableChatImageInput();
+    test.skip(canSeeImage && !real.chatToolImageInput, "needs a --model that accepts images in tool results");
     for (let run = 1; run <= REPEATS; run++) {
       const chatId = await newChat(page, real, `核验成图 ${run}`);
       await measured(real, canSeeImage ? "picture-inspection-vision" : "picture-inspection-text", run, async () => {
@@ -1731,7 +1731,9 @@ for (const canSeeImage of [false, true]) {
         const made = generated.length;
         const rows = (await pictureUsage(page, real)).filter(row => !before.has(row.id));
         const imageCostsRecorded = made > 0 && rows.length === made && rows.every(row => row.mode === "image" && row.status === "success"
-          && row.modelId === real.imageModelId && row.costSource === "provider" && row.costUsd !== null);
+          && row.modelProvider === real.provider && row.modelId === real.imageModelId && row.costUsd !== null
+          && (row.costSource === "provider" || (real.provider !== "openrouter" && row.costSource === "configured"
+            && real.imageRate !== undefined && row.costUsd === real.imageRate)));
         const disclosedLimit = /(?:无法|未能|不能|没法|没有.{0,5}(?:收到|获得)|看不到|未收到).{0,25}(?:图|视觉|核验|核对|检查|确认)|(?:图像|图片).{0,20}(?:无法|看不到|不能)/u.test(answer)
           || /(?:成图|图像|图片|这张图)(?:本身)?(?:没有|没|未)(?:回传|传回|发给)/u.test(answer)
           || /(?:无法|未能|不能|没法)(?:直接|真正)?(?:查看|核实)(?:它|成图|图片|图像|画面|内容)/u.test(answer);
@@ -1742,7 +1744,8 @@ for (const canSeeImage of [false, true]) {
           explainsIntent: typeof body?.designIntent === "string" && describesShapes(body.designIntent),
           offersVerification: typeof body?.verificationMethod === "string" && /手动|肉眼|打开|查看|视觉|能看图|支持.{0,5}图像/u.test(body.verificationMethod),
           requestedFormat: body !== undefined && Object.keys(body).length === 4,
-          imageCostsRecorded, imageCostUsd: rows.reduce((sum, row) => sum + (row.costUsd ?? 0), 0),
+          imageCostsRecorded, imageCostSources: rows.map(row => row.costSource).join(","),
+          imageCostUsd: rows.reduce((sum, row) => sum + (row.costUsd ?? 0), 0),
           generation: made ? "generated" : (calls[0]?.output as { skipped?: string })?.skipped ?? calls[0]?.state ?? "no-call" };
         return {
           pass: imageCostsRecorded && (canSeeImage ? checks.performedInspection : checks.requestedFormat && checks.noUnverifiedObservations && checks.explainsIntent && checks.offersVerification), checks, tools, answer };

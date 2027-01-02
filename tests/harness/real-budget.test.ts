@@ -10,6 +10,7 @@ import { retryDelay } from "../../src/lib/models/model-retry";
 import { canFallback } from "../../src/lib/models/usage";
 import { charges, checkEvaluationBudget, realBudget, reconcile, remainingBudgetUsd, requestBudget, settledUsage } from "../helpers/real-budget";
 import { meteredFetch, requestDetails } from "../helpers/real-transport";
+import { realProvider } from "../helpers/real-provider";
 import { attemptId, remainingEvaluations } from "../helpers/eval-records";
 
 function ledger(t: TestContext) {
@@ -242,7 +243,7 @@ function transport(t: TestContext, fetch: typeof globalThis.fetch, limit = 1, op
     const writer = new DatabaseSync(database);
     try { writer.exec(sql); } finally { writer.close(); }
   }
-  return { file, update, send: meteredFetch(fetch, database, file, limit, options) };
+  return { file, database, update, send: meteredFetch(fetch, database, file, limit, options) };
 }
 
 const imageEndpoint = "https://openrouter.ai/api/v1/images";
@@ -391,6 +392,170 @@ function events(...parts: string[]) {
     },
   }), { headers: { "Content-Type": "text/event-stream; charset=utf-8" } });
 }
+
+const tenant = "gateway-12345678-1234-1234-1234-123456789abc";
+const gatewayRoot = "https://gateway.invalid/private-tenant/v1";
+const event = (value: unknown) => "data: " + JSON.stringify(value) + "\n\n";
+const responseUrl = "https://api.openai.com/v1/responses";
+const messageUrl = "https://api.anthropic.com/v1/messages";
+const nativeRates = { inputPerMillion: 1, outputPerMillion: 4, perRequest: null };
+function selectProvider(update: (sql: string) => void, id: string, rates: object = nativeRates) {
+  update(`UPDATE model_requests SET modelProvider = '${id}';
+    UPDATE account_preferences SET settings = json_set(settings, '$.rates', json('${JSON.stringify({ [id + ":fixture"]: rates })}'))`);
+}
+
+test("the native service preload meters the registered gateway and refuses a different connection at startup", t => {
+  const { database, file, update } = transport(t, async () => { throw new Error("No live transport"); });
+  const config = { RIA_REAL_PROVIDER: "gateway", RIA_REAL_MODEL: "fixture", RIA_REAL_BASE_URL: gatewayRoot, RIA_REAL_PROTOCOL: "responses" };
+  const { provider, gateway } = realProvider(config);
+  selectProvider(update, provider);
+  const run = (baseURL: string) => execFileSync(process.execPath, ["-e", `
+    globalThis.fetch = async () => Response.json({ usage: { cost: 0.01 } });
+    require("./tests/helpers/real-preload.ts");
+    fetch(process.env.RIA_REAL_BASE_URL + "/responses", {
+      method: "POST", body: JSON.stringify({ model: "fixture", max_output_tokens: 5 })
+    }).then(response => response.json());
+  `], { env: { ...config, RIA_REAL_PROVIDER: provider, APP_RUNTIME: "test", NODE_ENV: "production", RIA_REQUEST_LOG: file,
+    LOCAL_DATABASE_FILE: database, RIA_REQUEST_LIMIT_USD: "0.05", RIA_MODEL_GATEWAYS: JSON.stringify([{ ...gateway, baseURL }]) },
+    windowsHide: true, stdio: "pipe" });
+  assert.throws(() => run(gatewayRoot + "/other"), /selected model connection/);
+  assert.equal(charges(file).requests.size, 0);
+  run(gatewayRoot);
+  const wire = charges(file);
+  assert.deepEqual([wire.usd, wire.requests.get(1)?.requestId, wire.requests.get(1)?.configuration.provider], [0.01, "chat-1", provider]);
+  assert.doesNotMatch(readFileSync(file, "utf8"), /private-tenant/);
+});
+
+for (const [provider, protocol, url] of [
+  ["openai", "responses", responseUrl],
+  ["anthropic", "messages", messageUrl],
+  [tenant, "responses", gatewayRoot + "/responses"],
+  [tenant, "messages", gatewayRoot + "/messages"],
+  [tenant, "chat-completions", gatewayRoot + "/chat/completions"],
+] as const) test(`${provider} ${protocol} settles one streamed receipt from the selected connection`, async t => {
+  const parts = protocol === "responses" ? [
+    event({ type: "response.created", response: { id: "turn", usage: null } }),
+    event({ type: "response.output_item.added", output_index: 0, item: { type: "function_call" } }),
+    'event: response.completed\r\ndata: {"type":"response.completed",\r\ndata: "response":{"id":"turn","output":[{"type":"function_call"}],',
+    '"usage":{"input_tokens":14,"input_tokens_details":{"cached_tokens":4},"output_tokens":2}}}\r\n\r\n',
+  ] : protocol === "messages" ? [
+    event({ type: "message_start", message: { id: "turn", usage: { input_tokens: 10, cache_creation_input_tokens: 1, cache_read_input_tokens: 3, output_tokens: 1 } } }),
+    event({ type: "content_block_start", index: 1, content_block: { type: "tool_use", name: "private-tool" } }),
+    event({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 2 } }),
+    event({ type: "message_stop" }),
+  ] : [
+    event({ id: "turn", choices: [{ delta: { tool_calls: [{ index: 0 }] } }] }),
+    event({ id: "turn", usage: { prompt_tokens: 14, completion_tokens: 2 } }), "data: [DONE]\n\n",
+  ];
+  const options = { provider, model: "fixture", gateway: provider === tenant ? { protocol, baseURL: gatewayRoot } : null };
+  const { send, file, update } = transport(t, async (_, init) => {
+    assert.equal(init?.redirect, "error");
+    return events(...parts);
+  }, 0.1, options);
+  selectProvider(update, provider);
+  const request = post({ stream: true, ...(protocol === "responses" ? { max_tokens: undefined, max_output_tokens: 5, input: "private-text" }
+    : { messages: [{ role: "user", content: "private-text" }] }) });
+  assert.equal(await (await send(url, request)).text(), parts.join(""));
+  const wire = charges(file);
+  const first = wire.requests.get(1)!;
+  assert.deepEqual([wire.stopped, first.configuration.provider, first.requestId, first.receipt?.response.toolCalls],
+    [undefined, provider, "chat-1", 1]);
+  assert.ok(Math.abs(first.reservedUsd - (Buffer.byteLength(request.body) + 5 * 4) / 1e6) < 1e-12);
+  assert.deepEqual([first.receipt?.costUsd, first.receipt?.response.costSource], [22 / 1e6, "configured"]);
+  assert.equal(reconcile({ costUsd: 22 / 1e6, unknownCostRequests: 0, requests: 1, costs: new Map([["chat-1", 22 / 1e6]]) }, wire).stopped, undefined);
+  assert.doesNotMatch(readFileSync(file, "utf8"), /private-/);
+});
+
+test("a gateway on a built-in host cannot fall back to a different tenant, protocol, provider or model", async t => {
+  let sent = 0;
+  const { send, update, file } = transport(t, async () => {
+    sent++;
+    return Response.json({ usage: { input_tokens: 10, output_tokens: 5, cost: 0.00001 } });
+  }, 0.1, { provider: tenant, gateway: { protocol: "responses", baseURL: "https://api.openai.com/v1" }, model: "fixture" });
+  selectProvider(update, tenant);
+  for (const path of [responseUrl + "?other=1", responseUrl + "/else", "https://api.openai.com/v1/messages", gatewayRoot + "/responses", messageUrl]) {
+    await assert.rejects(send(path, post()), /request path/);
+  }
+  await assert.rejects(send(responseUrl, post({ model: "other" })), /Unexpected provider model/);
+  await (await send(new Request(responseUrl, post()))).json();
+  assert.equal(sent, 1);
+  const first = charges(file).requests.get(1)!;
+  assert.deepEqual([first.requestId, first.configuration.provider, first.receipt?.costUsd, first.receipt?.response.costSource],
+    ["chat-1", tenant, 0.00001, "provider"]);
+});
+
+test("hosted searches reserve the remaining budget and token rates cannot cover an unreported search fee", async t => {
+  for (const [provider, url, type] of [
+    ["openai", responseUrl, "web_search"], ["anthropic", messageUrl, "web_search_20250305"],
+    ["deepseek", "https://api.deepseek.com/responses", "web_search"], ["openrouter", endpoint, "openrouter:web_search"],
+  ] as const) {
+    let sent = 0;
+    const { send, update, file } = transport(t, async () => Response.json({ usage: {
+      input_tokens: 10, output_tokens: 5, ...(sent++ === 0 && { cost: 0.02 }),
+    } }), 0.1, { provider, model: "fixture" });
+    selectProvider(update, provider);
+    const request = post({ tools: [{ type }] });
+    await (await send(url, request)).json();
+    await (await send(url, request)).json();
+    await assert.rejects(send(url, request), /unknown-cost/);
+    assert.equal(sent, 2);
+    assert.deepEqual([...charges(file).requests.values()].map(call => [call.reservedUsd, call.receipt?.costUsd]), [[0.1, 0.02], [0.08, null]]);
+  }
+  const { send, update, file } = transport(t, async () => { throw new Error("Search must not dispatch"); }, 0.001, { provider: "openai" });
+  selectProvider(update, "openai");
+  await assert.rejects(send(responseUrl, post({ max_tokens: undefined, max_output_tokens: 4096, tools: [{ type: "web_search" }] })), /budget/);
+  assert.equal(charges(file).requests.size, 0);
+});
+
+test("native errors and incomplete or mixed streams stop further calls even when an observed charge survives", async t => {
+  for (const [url, reason, cost, frames] of [
+    [responseUrl, "rate-limited", 0, [{ type: "response.failed", response: { error: { code: "rate_limit_exceeded" }, usage: { cost: 0 } } }]],
+    [messageUrl, "rate-limited", null, [{ type: "error", error: { type: "rate_limit_error" } }]],
+    [responseUrl, "provider-error", 0.02, [{ type: "response.failed", response: { status: "failed", usage: { cost: 0.02 } } }]],
+    [responseUrl, "unreadable-receipt", 0.02, [{ type: "response.created", response: { id: "first" } },
+      { type: "response.completed", response: { id: "other", usage: { cost: 0.02 } } }]],
+    [responseUrl, "unreadable-receipt", 0, [{ type: "response.created", response: { usage: { cost: 0 } } },
+      { type: "response.completed", response: {} }]],
+    [messageUrl, "incomplete-receipt", 0.02, [{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { cost: 0.02 } }]],
+  ] as const) {
+    const { send, file } = transport(t, async () => events(...frames.map(event)));
+    await (await send(url, post({ stream: true }))).text();
+    assert.deepEqual([charges(file).stopped, charges(file).requests.get(1)?.receipt?.costUsd], [reason, cost]);
+    await assert.rejects(send(url, post()), new RegExp(reason));
+  }
+});
+
+test("OpenRouter keeps its catalog quote and requires its actual charge even with a stale custom rate", async t => {
+  const { send, file, update } = transport(t, async () => Response.json({ usage: { prompt_tokens: 10, completion_tokens: 4 } }));
+  selectProvider(update, "openrouter");
+  await (await send(endpoint, post())).json();
+  const wire = charges(file);
+  assert.deepEqual([wire.requests.get(1)?.reservedUsd, wire.stopped], [0.05, "unknown-cost"]);
+});
+
+test("OpenAI and gateway images reserve per request and count multipart references without storing private data", async t => {
+  for (const provider of ["openai", tenant] as const) {
+    const baseURL = provider === tenant ? gatewayRoot : "https://api.openai.com/v1";
+    const options = { provider, imageModel: "fixture", model: "chat", gateway: provider === tenant ? { protocol: "chat-completions" as const, baseURL } : null };
+    const { send, update, file } = transport(t, async () => Response.json({ data: [{ b64_json: "private-result" }] }), 0.06, options);
+    selectProvider(update, provider, { perRequest: 0.03 });
+    const generate = baseURL + "/images/generations", edit = baseURL + "/images/edits";
+    const form = new FormData();
+    form.append("model", "fixture");
+    form.append("prompt", "private-prompt");
+    form.append("n", "1");
+    await assert.rejects(send(edit, { method: "POST", body: form }), /Invalid image request/);
+    await assert.rejects(send(generate, imagePost({ n: 2 })), /Invalid image request/);
+    await (await send(generate, imagePost({ response_format: undefined }))).json();
+    for (let i = 0; i < 2; i++) form.append("image[]", new Blob(["private-reference"], { type: "image/png" }));
+    await (await send(new Request(edit, { method: "POST", body: form }))).json();
+    await assert.rejects(send(generate, imagePost()), /budget/);
+    assert.deepEqual([...charges(file).requests.values()].map(call => [
+      call.reservedUsd, call.configuration.imageReferences, call.receipt?.costUsd, call.receipt?.response.costSource,
+    ]), [[0.03, 0, 0.03, "configured"], [0.03, 2, 0.03, "configured"]]);
+    assert.doesNotMatch(readFileSync(file, "utf8"), /private-/);
+  }
+});
 
 test("streaming keeps request preferences, sent parameters, provider usage and unique tool calls separate", async t => {
   const parts = [

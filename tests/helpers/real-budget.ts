@@ -118,6 +118,7 @@ function halt(receipt: Receipt, reserved: number) {
   if (receipt.failure === "unreadable") return "unreadable-receipt";
   if (receipt.failure === "cancelled" || receipt.failure === "interrupted") return "incomplete-receipt";
   if (receipt.costUsd > reserved + QUOTE_TOLERANCE_USD) return "quote-exceeded";
+  if (receipt.failure === "provider") return "provider-error";
 }
 
 export function charges(file: string) {
@@ -166,14 +167,17 @@ export function requestBudget(file: string, maxUsd: number) {
   if (!Number.isFinite(maxUsd) || maxUsd <= 0) throw new Error("Invalid request budget");
   const state = priorCharges(file);
   const append = (entry: Entry) => appendFileSync(file, JSON.stringify(entry) + "\n");
-  return (requestId: string | null, estimate: number | null, configuration: Record<string, unknown>) => {
+  return (requestId: string | null, estimate: number | null, configuration: Record<string, unknown>, unpricedExtras = false) => {
     const open = [...state.requests.values()].filter(r => !r.receipt);
     const left = remainingBudgetUsd(maxUsd, state.usd + open.reduce((sum, r) => sum + r.reservedUsd, 0));
     // Unpriced calls get exclusive use of the remainder. Missing receipts
     // halt dispatch, including retries and fallbacks inside the same test.
-    const reservedUsd = estimate ?? left;
-    const reason = state.stopped ?? (left <= 0 || !Number.isFinite(reservedUsd) || reservedUsd < 0 ||
-      reservedUsd > left + QUOTE_TOLERANCE_USD || (estimate === null && open.length) ? "budget" : null);
+    // A search can carry an extra fee. Check its known token quote as
+    // well, even though it needs the rest of the budget to itself.
+    const exclusive = estimate === null || unpricedExtras;
+    const reservedUsd = exclusive ? left : estimate;
+    const reason = state.stopped ?? (left <= 0 || (estimate !== null && (!Number.isFinite(estimate) ||
+      estimate < 0 || estimate > left + QUOTE_TOLERANCE_USD)) || (exclusive && open.length) ? "budget" : null);
     if (reason) {
       append({ event: "refused", requestId, reason, estimateUsd: estimate, availableUsd: Math.max(0, left) });
       state.stopped = reason;

@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { analyzeReport } from "../../src/lib/agents/report-analysis";
-import { searchReport } from "../../src/lib/agents/report-context";
+import { reportFollowUp, reportNotice, reportPreview, searchReport } from "../../src/lib/agents/report-context";
 import type { PersistedAssistantToolItem as Call } from "../../src/lib/ai/ui-message";
 import { historicalToolText } from "../../src/lib/chat/tool-history";
 import { createDeepSeekChatModel } from "../../src/lib/models/providers/deepseek-chat";
@@ -49,6 +49,82 @@ const score = (calls: Call[], visible?: ReportVisibility, fixture = task) => {
   const answer = fixture.answer.values[0];
   return scoreReport(fixture, { calls, answer, finalAnswer: answer, tools: calls.map(call => call.toolName) }, true, visible);
 };
+
+test("report evidence survives the three wire formats, including parallel results and appended step notes", async () => {
+  const input = { id, operation: "count" as const, records: "Record ", where: ["accepted"] };
+  const other = { toolName: "analyzeReport", toolCallId: "count", input, state: "output-available" as const,
+    output: { id, status: "done", notRunCount: 0, ...await analyzeReport(text, input) } };
+  const note = reportNotice([reportPreview(source)]);
+  const calls = [full, other], results = [other, full];
+  const responses = { stream: true, input: [
+    { role: "user", content: [{ type: "input_text", text: "context" }, { type: "input_text", text: question }] },
+    { type: "reasoning", summary: [] },
+    ...calls.map(call => ({ type: "function_call", id: "item-" + call.toolCallId, call_id: call.toolCallId,
+      name: call.toolName, arguments: JSON.stringify(call.input) })),
+    ...results.map(call => ({ type: "function_call_output", call_id: call.toolCallId,
+      output: [{ type: "input_text", text: JSON.stringify(call.output) }] })),
+    { role: "user", content: [{ type: "input_text", text: reportFollowUp("calculated") }] },
+  ] };
+  const anthropic = { stream: true, messages: [
+    { role: "user", content: [{ type: "text", text: "context" }, { type: "text", text: question }] },
+    { role: "assistant", content: [{ type: "thinking", thinking: "private" }, ...calls.map(call =>
+      ({ type: "tool_use", id: call.toolCallId, name: call.toolName, input: call.input }))] },
+    { role: "user", content: [...results.map(call => ({ type: "tool_result", tool_use_id: call.toolCallId,
+      content: [{ type: "text", text: JSON.stringify(call.output) }] })), { type: "text", text: note }] },
+  ] };
+  const baseline = await capture(request(...results));
+  assert.equal(baseline?.length, 2);
+  for (const body of [responses, anthropic]) assert.deepEqual(await capture(body), baseline);
+});
+
+test("wire observations bind the last question, matching tool batch, call ID and exact output", async () => {
+  const output = JSON.stringify(source);
+  const user = { role: "user", content: question };
+  const call = { type: "function_call", id: "item", call_id: "full", name: full.toolName, arguments: JSON.stringify(full.input) };
+  const result = { type: "function_call_output", call_id: "full", output };
+  const use = { type: "tool_use", id: "full", name: full.toolName, input: full.input };
+  const assistant = { role: "assistant", content: [use] };
+  const block = { type: "tool_result", tool_use_id: "full", content: output };
+  const reply = { role: "user", content: [block] };
+  const responses = (...input: unknown[]) => ({ stream: true, input });
+  const anthropic = (...messages: unknown[]) => ({ stream: true, messages });
+  const followup = { role: "user", content: "another question" };
+  const baseline = await capture(request(full));
+  assert.deepEqual(await capture(responses(user, call, result)), baseline);
+  assert.deepEqual(await capture(anthropic(user, assistant, reply)), baseline);
+  for (const body of [
+    anthropic(user, assistant, { role: "user", content: [{ ...block, is_error: true }] }),
+    anthropic(user, assistant, { role: "user", content: [{ ...block, tool_use_id: "other" }] }),
+    anthropic(user, assistant, { role: "user", content: [{ type: "text", text: output }] }),
+    anthropic(user, assistant, { role: "assistant", content: [] }, reply),
+    anthropic(user, assistant, { role: "user", content: [block, { type: "text", text: question }] }),
+    anthropic(user, assistant, reply, followup),
+    responses(user, call, { ...result, call_id: "item" }),
+    responses(user, call, { ...result, output: [{ type: "output_text", text: output }] }),
+    responses(user, { ...call, status: "incomplete" }, result),
+    responses(user, call, { ...result, status: "incomplete" }),
+    responses(user, call, { role: "assistant", content: [] }, result),
+    responses(user, call, followup, result),
+    responses(user, call, result, user),
+    responses(user, { ...call, name: "other" }, result),
+    responses(user, { ...call, arguments: '{"id":"other"}' }, result),
+    anthropic(user, assistant, { role: "user", content: [{ ...block, content: output.replace("T-139", "T-999") }] }),
+    responses(user, call, { ...result, output: output.replace("T-139", "T-999") }),
+    anthropic(user, followup, ...messages(full)),
+  ]) {
+    const checks = (await score([full], await capture(body))).checks;
+    assert.equal(checks.finalVisibilityKnown, true);
+    assert.equal(checks.finalVisiblePassages, 0);
+  }
+  for (const body of [
+    responses({ role: "user", content: [{ type: "text", text: question }] }, call, result),
+    responses({ role: "user", content: "altered " + question }, call, result),
+    responses({ role: "user", content: [{ type: "input_text", text: "quoted\n" + question }] }, call, result),
+    anthropic({ role: "user", content: [{ ...block, content: question }] }, assistant, reply),
+    responses(user, call, call, result),
+    anthropic(user, { role: "assistant", content: [use, use] }, reply),
+  ]) assert.equal(await capture(request(full), body), undefined);
+});
 
 test("both model adapters preserve the submitted question and receipt identity in outgoing chat requests", async () => {
   for (const provider of ["openrouter", "deepseek"]) {

@@ -5,11 +5,14 @@ import { createServer } from "node:net";
 import { randomBytes } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { gatewayDraft, isGatewayId, modelProviders, normalizeProviderApiKey, type ProviderId } from "../../electron/model-providers";
+import { acceptsToolImages, libraryModel, modelRefKey, type GenerationMode, type ModelPreferences, type ModelRef } from "../../src/lib/models/preferences-schema";
 import { TEST_ACCESS_TOKEN, openWorkspace } from "./workspace-entry";
 import { browserApi, browserData } from "./browser-api";
 import { browserWorkspaceEnvironment, getE2ERun } from "./e2e-run";
 import { charges, checkEvaluationBudget, realBudget, reconcile, remainingBudgetUsd, requestLog, settledUsage } from "./real-budget";
 import { EVAL_PLAN, remainingEvaluations } from "./eval-records";
+import { realProvider } from "./real-provider";
 
 /*
  * Scenarios against a real model provider (`npm run test:real`).
@@ -22,8 +25,7 @@ import { EVAL_PLAN, remainingEvaluations } from "./eval-records";
  * and, where available, the provider's key-level usage before the next test.
  */
 
-const KEY_VARIABLES = { openrouter: "OPENROUTER_API_KEY", deepseek: "DEEPSEEK_API_KEY" } as const;
-type Provider = keyof typeof KEY_VARIABLES;
+type Selection = ReturnType<typeof realProvider>;
 
 export type Usage = { requests: number; inputTokens: number; outputTokens: number; costUsd: number; unknownCostRequests: number };
 export type RealModel = {
@@ -31,31 +33,36 @@ export type RealModel = {
   origin: string;
   /** The isolated service's SQLite file for read-only execution evidence. */
   database: string;
-  provider: Provider;
+  provider: ProviderId;
   modelId: string;
   chatImageInput: boolean;
+  chatToolImageInput: boolean;
   /** The image model chosen as the default, when the run was given one (`--image-model`). */
   imageModelId: string | null;
+  imageRate?: number;
   /** Restarts only this scenario's service while retaining its temporary database. */
   restart(): Promise<void>;
-  /** Simulates an unavailable vision input path in this scenario's temporary library. */
-  disableChatImageInput(): void;
   /** The model's usage in this scenario's service so far. */
   usage(page: Page): Promise<Usage>;
 };
 
-function settings() {
-  const provider = process.env.RIA_REAL_PROVIDER as Provider | undefined;
-  const modelId = process.env.RIA_REAL_MODEL;
-  const key = process.env.RIA_REAL_API_KEY;
-  const maxUsd = Number(process.env.RIA_REAL_MAX_USD ?? "0.05");
-  const imageModelId = process.env.RIA_REAL_IMAGE_MODEL?.trim() || null;
-  if (!provider || !(provider in KEY_VARIABLES) || !modelId || !key) throw new Error("Run real-model scenarios with `npm run test:real -- --provider <id> --model <id>`, which asks for the key.");
-  if (!(maxUsd > 0) || !Number.isFinite(maxUsd)) throw new Error("Invalid real-model budget");
-  return { provider, modelId, imageModelId, key, maxUsd };
+function serviceCredentials({ provider, gateway, modelId, imageModelId }: Selection, key: string, textOnlyChat: boolean) {
+  if (!isGatewayId(provider)) return { [modelProviders[provider].apiKeyEnv]: key };
+  if (gateway?.id !== provider) throw new Error("Missing the selected gateway connection");
+  // Gateway capabilities are projected from this connection on every settings
+  // read. Withhold both kinds of vision before launching the text-only case.
+  const draft = gatewayDraft({
+    ...gateway, name: "Evaluation", apiKey: key, modelId, imageModelId: imageModelId ?? undefined,
+    modelChecks: textOnlyChat ? gateway.modelChecks?.map(row => ({
+      ...row, checks: { ...row.checks, image: false, toolImage: false },
+    })) : gateway.modelChecks,
+  });
+  if (!draft) throw new Error("Invalid evaluation gateway configuration");
+  return { RIA_MODEL_GATEWAYS: JSON.stringify([draft]) };
 }
 
-async function startService(provider: Provider, key: string, limit: number) {
+async function startService(selection: Selection, key: string, limit: number, textOnlyChat: boolean) {
+  const credentials = serviceCredentials(selection, key, textOnlyChat);
   const parent = resolve(".desktop-data/test");
   mkdirSync(parent, { recursive: true });
   const root = mkdtempSync(join(parent, "real-"));
@@ -77,7 +84,7 @@ async function startService(provider: Provider, key: string, limit: number) {
   let server: ChildProcess | undefined;
   async function start() {
     const child = spawn(process.execPath, ["--require", resolve("tests/helpers/real-preload.ts"), ".desktop-runtime/server.js"], {
-      env: { ...env, [KEY_VARIABLES[provider]]: key, RIA_REQUEST_LOG: log, RIA_REQUEST_LIMIT_USD: String(limit) },
+      env: { ...env, ...credentials, RIA_REQUEST_LOG: log, RIA_REQUEST_LIMIT_USD: String(limit) },
       windowsHide: true, stdio: "ignore",
     });
     server = child;
@@ -116,6 +123,36 @@ async function startService(provider: Provider, key: string, limit: number) {
   };
 }
 
+async function registerModel(page: Page, url: string, mode: GenerationMode, model: ModelRef) {
+  const { providerId, modelId } = model;
+  // A gateway offers its explicitly configured IDs through the application's
+  // manual library path, including connections without a /models endpoint.
+  if (!isGatewayId(providerId)) {
+    const catalog = await browserApi(page, url + "/catalog", "POST", { providerId, mode });
+    expect(catalog.status, "the catalog request reached the isolated service").toBe(200);
+    // An empty or stale catalog fallback can also return 200.
+    const listing = catalog.body.catalogs[providerId][mode];
+    expect(listing.failure, `${providerId} ${mode} catalog refresh`).toBeNull();
+    expect(listing.models.some((row: { modelId: string }) => row.modelId === modelId),
+      `${modelId} is listed in the ${providerId} ${mode} catalog`).toBe(true);
+  }
+  const registered = await browserApi(page, url + "/library", "POST", { action: "add", model });
+  expect(registered.status, `${modelId} is offered by ${providerId}`).toBe(200);
+}
+
+function disableChatImageInput(database: string, model: ModelRef) {
+  const db = new DatabaseSync(database, { timeout: 5000 });
+  try {
+    const result = db.prepare(`WITH target AS (
+        SELECT '$.library[' || item.key || ']' AS path FROM account_preferences prefs, json_each(prefs.settings, '$.library') item
+        WHERE prefs.id = 'local' AND json_extract(item.value, '$.providerId') = ? AND json_extract(item.value, '$.modelId') = ?
+      ) UPDATE account_preferences SET settings = json_set(settings,
+        target.path || '.supportsImageInput', json('false'), target.path || '.supportsToolImageInput', json('false')
+      ) FROM target WHERE id = 'local'`).run(model.providerId, model.modelId);
+    expect(result.changes).toBe(1);
+  } finally { db.close(); }
+}
+
 async function readUsage(page: Page, origin: string): Promise<Usage> {
   const totals = (await browserData(page, `${origin}/api/usage`) as { totals: { requests: number; inputTokens: number | null; outputTokens: number | null; costUsd: number | null; unknownCostRequests: number } }).totals;
   return { requests: totals.requests, inputTokens: totals.inputTokens ?? 0, outputTokens: totals.outputTokens ?? 0, costUsd: totals.costUsd ?? 0, unknownCostRequests: totals.unknownCostRequests };
@@ -131,9 +168,15 @@ export async function quota(key: string) {
   return { usage: Number(data.usage), left: typeof data.limit_remaining === "number" ? data.limit_remaining : Infinity };
 }
 
-export const test = base.extend<{ real: RealModel }>({
-  real: async ({ page }, runTest, info) => {
-    const { provider, modelId, imageModelId, key, maxUsd } = settings();
+export const test = base.extend<{ real: RealModel; textOnlyChat: boolean }>({
+  textOnlyChat: false,
+  real: async ({ page, textOnlyChat }, runTest, info) => {
+    const selection = realProvider();
+    const { provider, modelId, imageModelId, rates, imageRate } = selection;
+    const key = normalizeProviderApiKey(process.env.RIA_REAL_API_KEY);
+    const maxUsd = Number(process.env.RIA_REAL_MAX_USD ?? "0.05");
+    if (!key) throw new Error("Run real-model scenarios with `npm run test:real -- --provider <id> --model <id>`, which asks for the key.");
+    if (!(maxUsd > 0) || !Number.isFinite(maxUsd)) throw new Error("Invalid real-model budget");
     const pending = remainingEvaluations();
     const remaining = pending && ((scenario: string, run: number) => pending(info.testId, info.repeatEachIndex, scenario, run));
     if (remaining) {
@@ -155,43 +198,37 @@ export const test = base.extend<{ real: RealModel }>({
     const limit = Math.min(allowance, remainingBudgetUsd(initial?.left ?? Infinity, Math.max(0, lag)));
     expect(limit, "Provider and run have remaining quota").toBeGreaterThan(0);
     budget.begin();
-    const service = await startService(provider, key, limit);
+    const service = await startService(selection, key, limit, textOnlyChat);
     try {
       await openWorkspace(page, service.origin);
+      const url = `${service.origin}/api/models`;
       const model = { providerId: provider, modelId };
-      const catalog = await browserApi(page, `${service.origin}/api/models/catalog`, "POST", { providerId: provider, mode: "chat" });
-      expect(catalog.status, "the catalog request reached the isolated service").toBe(200);
-      // The catalog endpoint also returns 200 for an empty or stale fallback.
-      // Report the refresh failure before an add would obscure it with a 404.
-      const listing = catalog.body.catalogs[provider].chat;
-      expect(listing.failure, `${provider} chat catalog refresh`).toBeNull();
-      expect(listing.models.some((row: { modelId: string }) => row.modelId === modelId),
-        `${modelId} is listed in the ${provider} chat catalog`).toBe(true);
-      const registered = await browserApi(page, `${service.origin}/api/models/library`, "POST", { action: "add", model });
-      expect(registered.status, `${modelId} is offered by ${provider}`).toBe(200);
-      const preferences = (await browserApi(page, `${service.origin}/api/models`)).body.data;
+      const image = imageModelId ? { providerId: provider, modelId: imageModelId } : null;
+      await registerModel(page, url, "chat", model);
+      if (image) await registerModel(page, url, "image", image);
+      if (textOnlyChat && !isGatewayId(provider)) disableChatImageInput(service.database, model);
+      const preferences = await browserData(page, url) as ModelPreferences;
       preferences.chat.model = model;
-      if (provider === "deepseek" && (process.env.RIA_REAL_INPUT_PER_MILLION || process.env.RIA_REAL_OUTPUT_PER_MILLION)) {
-        // DeepSeek's model list has no quote. Use explicit rates for token
-        // receipts, never treat these estimates as upstream charges.
-        const inputPerMillion = Number(process.env.RIA_REAL_INPUT_PER_MILLION);
-        const outputPerMillion = Number(process.env.RIA_REAL_OUTPUT_PER_MILLION);
-        if (![inputPerMillion, outputPerMillion].every(n => Number.isFinite(n) && n > 0)) {
-          throw new Error("Set RIA_REAL_INPUT_PER_MILLION and RIA_REAL_OUTPUT_PER_MILLION for DeepSeek spending estimates");
-        }
-        preferences.rates[`${provider}:${modelId}`] = { inputPerMillion, outputPerMillion, perRequest: null };
-      }
-      if (imageModelId) {
-        const image = { providerId: provider, modelId: imageModelId };
-        expect((await browserApi(page, `${service.origin}/api/models/catalog`, "POST", { providerId: provider, mode: "image" })).status, "the provider's image catalog could be read").toBe(200);
-        expect((await browserApi(page, `${service.origin}/api/models/library`, "POST", { action: "add", model: image })).status, `${imageModelId} is offered by ${provider}`).toBe(200);
-        // The library changed: chosen again on the settings as they now are.
-        Object.assign(preferences, (await browserApi(page, `${service.origin}/api/models`)).body.data);
-        preferences.chat.model = model;
+      if (rates) preferences.rates[modelRefKey(model)] = rates;
+      if (image) {
         preferences.image.model = image;
+        if (imageRate !== undefined) {
+          // One model can serve both modes. Keep its token rates as well.
+          const id = modelRefKey(image);
+          const previous = preferences.rates[id] ?? { inputPerMillion: null, outputPerMillion: null };
+          preferences.rates[id] = { ...previous, perRequest: imageRate };
+        }
       }
-      expect((await browserApi(page, `${service.origin}/api/models`, "PUT", preferences)).status).toBe(200);
-      await runTest({ origin: service.origin, database: service.database, provider, modelId, imageModelId, chatImageInput: registered.body.data.supportsImageInput === true,
+      const saved = await browserApi(page, url, "PUT", preferences);
+      expect(saved.status).toBe(200);
+      const chat = libraryModel(saved.body.data, "chat", model);
+      if (!chat || (image && !libraryModel(saved.body.data, "image", image))) throw new Error("Selected evaluation model unavailable in the library");
+      if (textOnlyChat) {
+        expect(chat.supportsImageInput).toBe(false);
+        expect(acceptsToolImages(chat)).toBe(false);
+      }
+      await runTest({ origin: service.origin, database: service.database, provider, modelId, imageModelId, imageRate,
+        chatImageInput: chat.supportsImageInput === true, chatToolImageInput: acceptsToolImages(chat),
         restart: service.restart,
         shouldEvaluate(scenario, run) {
           if (remaining && !remaining(scenario, run)) return false;
@@ -199,17 +236,6 @@ export const test = base.extend<{ real: RealModel }>({
           return true;
         },
         usage: target => readUsage(target, service.origin),
-        disableChatImageInput() {
-          const db = new DatabaseSync(service.database, { timeout: 5000 });
-          try {
-            const result = db.prepare(`UPDATE account_preferences
-              SET settings = json_set(settings, (
-                SELECT '$.library[' || item.key || '].supportsImageInput' FROM json_each(settings, '$.library') item
-                WHERE json_extract(item.value, '$.providerId') = ? AND json_extract(item.value, '$.modelId') = ?
-              ), json('false')) WHERE id = 'local'`).run(provider, modelId);
-            expect(result.changes).toBe(1);
-          } finally { db.close(); }
-        },
       });
     } finally {
       try {
