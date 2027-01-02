@@ -244,8 +244,11 @@ jobs:
       - name: Verify the drawn window controls answer a real click
         run: npm run test:desktop:caption
 
-      - name: Verify interrupted replies and terminal receipts in Electron
-        run: npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-turn-recovery.spec.ts
+      - name: Verify streamed replies, interrupted turns and terminal receipts in Electron
+        run: npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-turn-recovery.spec.ts tests/e2e/desktop-stream-rendering.spec.ts
+
+      - name: Verify required updates at startup and during use
+        run: npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-required-update.spec.ts
 
       - name: Create Windows installer
         run: node scripts/make-desktop.mjs --skip-build

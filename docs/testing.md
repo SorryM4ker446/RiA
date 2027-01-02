@@ -25,12 +25,12 @@ On Windows, the development servers, production builds and `test:server` prepare
 | `npm run typecheck` | Application code (strict `tsconfig.json`) and tests (`tests/tsconfig.json`, which extends it) | — |
 | `npm run lint` | ESLint over the repository | — |
 
-The following suites run on demand. Windows CI also runs the interrupted reply scenarios in Electron after building the desktop runtime. The browser visual, performance and real-model suites compile the desktop migrator and prepare a fresh standalone runtime once during setup. Each scenario starts its own isolated service and checks readiness. A failed build stops the run before any scenario starts.
+The following suites run on demand. Windows CI also runs the streaming and interrupted reply scenarios in Electron after building the desktop runtime. The browser visual, performance and real-model suites compile the desktop migrator and prepare a fresh standalone runtime once during setup. Each scenario starts its own isolated service and checks readiness. A failed build stops the run before any scenario starts.
 
 | Command | What it does |
 | --- | --- |
-| `npm run test:visual` / `test:visual:update` | Compares (or records) screenshots of the main pages, at two widths, in both themes and both languages, against the git-ignored `.visual-baseline/`. Machine-specific: record before an interface change, compare after it. |
-| `npm run test:perf` | In Chromium, measures switching between long conversations, typing delay and opening the command palette, and prints the numbers with main-thread long tasks. Only a gross regression fails it. |
+| `npm run test:visual` / `test:visual:update` | Compares (or records) screenshots of the main pages at two widths, in both themes and both languages, against the git-ignored `.visual-baseline/`. The fixture uses a fixed browser clock and matching conversation and message timestamps in the isolated database. Record on the same machine before an interface change and compare after it. |
+| `npm run test:perf` | In Chromium, measures switching between long conversations, typing delay and opening the command palette, and prints the numbers with main-thread long tasks. With 4× CPU throttling, an offline provider sends four characters every 16 ms after the first visible heading. The runner sets the pace independently of the renderer. Compare frame callback gaps during writing, overall stalls and peak counts of active word ranges with motion enabled and reduced. The test checks saved text, the 20-word limit, cleanup and severe stalls. |
 | `npm run test:desktop:window:e2e` | After `npm run desktop:build`, runs the full Electron window scenarios and performance tests serially against that build. Use `-- --grep "@desktop"` or `-- --grep "@perf"` to select one mode. |
 | `npm run test:real` | Scenarios against a real model provider; they cost money. See [Real model scenarios](#real-model-scenarios). |
 
@@ -58,15 +58,17 @@ Build once for the current source. Run the caption and smoke checks together wit
 npm run desktop:build
 npm run test:desktop:window
 npm.cmd run test:desktop:window:e2e -- --grep "@desktop"
-npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-turn-recovery.spec.ts
+npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-turn-recovery.spec.ts tests/e2e/desktop-stream-rendering.spec.ts
 npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-subagent-context.spec.ts
 npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-conversation-filters.spec.ts
 npm.cmd run test:desktop:window:e2e -- --grep "@perf"
 ```
 
-[playwright.desktop.config.ts](../playwright.desktop.config.ts) selects `@desktop` and `@perf` cases in `desktop-*.spec.ts` and `chat-window.spec.ts`. It runs one worker with zero retries to keep focus in a single window. Full mode uses the production window factory, startup presentation, Windows caption, preload, IPC handlers, background throttling and quit sequence. Performance tests start at 1280 × 800 with startup animation and background throttling disabled. The chat test measures typing and streaming, instruments IPC and SQLite commits, and simulates slow commits and renderer loss.
+[playwright.desktop.config.ts](../playwright.desktop.config.ts) selects `@desktop` and `@perf` cases in `desktop-*.spec.ts` and `chat-window.spec.ts`. It runs one worker with zero retries to keep focus in a single window. Full mode uses the production window factory, startup presentation, Windows caption, preload, IPC handlers, background throttling and quit sequence. Performance tests start at 1280 × 800 with startup animation and background throttling disabled. The chat test measures typing and streaming, instruments IPC and SQLite commits, and simulates slow commits and renderer loss. The [streaming tests](../tests/e2e/desktop-stream-rendering.spec.ts) cover staged model output, interrupted replies, draft composition, Markdown, selection and motion. Playwright can keep a captured document visible after the native window hides, so the visibility scenario explicitly supplies the matching page event. For a native check, hide or minimize the app without a debugger during an answer. On return, confirm that only newly arriving words fade in.
 
 The [conversation filter test](../tests/e2e/desktop-conversation-filters.spec.ts) loads 20, 100 and 200 SQLite conversations through the real paging controls. It checks that typing leaves the sampled row alone, that selection respects the 50-row limit and that each filter returns the expected row. The `conversation-filters.json` attachment records input handling and time to the next animation frame callback in milliseconds (median, p95, maximum), a checkbox click to the next callback, and the last input to the filtered rows appearing in the DOM, including the debounce. Compare timings on the same machine. The callbacks precede physical display.
+
+The [streamed rendering cases](../tests/e2e/desktop-stream-rendering.spec.ts) use an offline provider with the local chat service and SQLite to check completion, stopping and interleaved progress across tools. They verify the saved answer and both copy actions again after restart and backup restore. Other cases inject controlled UI stream events for selection, line wrapping, code focus, footnotes and replay. They record when each word first receives a highlight and check both themes, reduced motion, forced colors and the fallback when native highlights are unavailable. The desktop checks inspect what the app writes to the clipboard. The [recovery cases](../tests/e2e/desktop-turn-recovery.spec.ts) exercise the service and saved execution receipts across a dropped connection. [Chat startup](../tests/e2e/chat-startup.spec.ts) checks code and Markdown through Chromium's clipboard.
 
 Most cases use [startDesktopWindow](../tests/helpers/desktop-window.ts). Playwright owns an offline service, a temporary workspace database, a separate composer database, a cache and an Electron profile. Restarting within the same case reuses these records. Teardown waits for the processes to exit before removing the workspace. In `desktop-service.spec.ts`, Electron itself owns the service so the test can check restart and verify that quitting closes the listener.
 
@@ -108,6 +110,7 @@ Run shards 1 to 5 for the whole server suite. With `CI=true`, use `npm.cmd run t
 | Answers held by the service, parallel conversations, steering and queueing | `live-turns`, `turn-stop`, `stream-backlog`, `conversation-session`, `model-call-controls`, `steering-display` | `parallel-conversations` | `conversation-alerts`, `chat-storage*`, `legacy-chat-storage-window`, `desktop-turns`, `desktop-turn-recovery`, `desktop-restore` |
 | Delegation, context modes and background reports | `subagents`, `subagent-*` | `subagents` | `subagent-migration`, `desktop-subagent-context`, `desktop-turns` |
 | Chat page behaviour | `chat-client`, `chat-modules`, `composer-invocation`, `ui-fixes` | `chat-actions`, `composer-tools`, `message-navigation`, `thinking`, `stream-responsiveness`, `interaction-*` | — |
+| Streaming output, message boundaries and selection | `answer-text`, `text-phase`, `stream-deltas`, `stream-receipts`, `turn-reader`, `generated-pictures`, `stream-words`, `word-fades`, `text-selection`, `markdown-blocks`, `rich-content` | `markdown-blocks-visual`, `answer-rendering`, `chat-actions` | `desktop-stream-rendering`, `desktop-turn-recovery` |
 | Context, compaction, memory | `context*`, `background-compaction`, `memory-document`, `memory-lifecycle`, `prompt-*` | `context-organizing`, `memory-document`, `usage-source` | `summary-migration`, `desktop-memory` (window) |
 | Tools, terminal, approvals | `tool-*`, `terminal*`, `approval-*`, `auto-review`, `project-files*`, `workspace-path-context`, `workspace-changes`, `restart-recovery`, `run-steps` | `terminal`, `tool-execution`, `execution-*`, `chat-permissions` | `terminal-migration`, `desktop-turns`, `desktop-workspace-paths` |
 | Documents and knowledge | `document*`, `knowledge-*`, `retrieval-diagnostics` | `document*`, `knowledge-*` | `document-*-migration` |
@@ -116,6 +119,7 @@ Run shards 1 to 5 for the whole server suite. With `CI=true`, use `npm.cmd run t
 | Media | `media*` | `media-*` | `media-library-migration` |
 | Extensions, plugins, skills | `extension*`, `plugin-packages`, `skill-marketplace` | `extension*`, `plugin-packages`, `skill-marketplace` | `extension-migration`, `plugin-migration` |
 | Backups and upgrades | `backups`, `backup-fixes`, `local-workspace-*` | `account-settings` | `*-migration`, `updater`, `windows-installer`, `release-*` |
+| Optional and required updates | `desktop-handoff` | `software-update` | `update-manifest`, `desktop-updates`, `required-update-window`, `desktop-required-update` in Electron |
 | Security and access | `security`, `access-fixes`, `local-entry`, `directory-grants` | `auth-security`, `server-diagnostics` | `bundle-boundary`, `service-environment` |
 | Interface, motion, language | `motion-tokens`, `locale`, `locale-messages`, `tooltip-placement` | `ui-transitions`, `settings-*`, `title-bar-layout`, `sidebar-*`, `i18n`, `keyboard` | `window-*`, `startup-*`, `workspace-transparency`, `desktop-window`, `desktop-overlay-motion`, `desktop-command-palette` |
 
@@ -147,7 +151,20 @@ Record the first failed assertion with the scenario, event order, run or tool ca
 
 Run `npm run test:real -- --list` to list the available cases without providing a key, building the runtime or calling a model.
 
-`npm run test:real` runs paid `@real` scenarios in Chromium. Choose `openrouter` or `deepseek` and an exact chat model ID from that provider's current catalogue. The runner reads `RIA_REAL_API_KEY` or asks for the key without echoing it. Keep keys out of commands and reports. The fixture checks the OpenRouter key status and requires a positive remaining limit when the provider returns one. It checks that the selected provider's catalogue refresh succeeded and lists the model before registering it.
+`npm run test:real` runs paid `@real` scenarios in Chromium. Supply `--provider` and `--model` (or `RIA_REAL_PROVIDER` and `RIA_REAL_MODEL`). For a built-in provider the fixture verifies a fresh catalogue entry for each selected model. OpenRouter also checks the key's remaining limit when available.
+
+| Provider | Key used for this preset | Optional `--image-model` |
+| --- | --- | --- |
+| `openrouter` | `OPENROUTER_API_KEY` | Yes |
+| `deepseek` | `DEEPSEEK_API_KEY` | No |
+| `openai` | `OPENAI_API_KEY` | Yes |
+| `anthropic` | `ANTHROPIC_API_KEY` | No |
+
+An explicit process variable `RIA_REAL_API_KEY` overrides the selected key. Otherwise the launcher looks for the matching preset variable in the process, then the repository's `.env.local`, then `.env`. Use literal values. An empty setting blocks lookup in lower-priority files. If no key is available, the terminal prompts without echoing it. Keep keys out of command arguments and reports. Electron uses its own Settings independently.
+
+For a custom connection use `--provider gateway --protocol responses --base-url https://gateway.example.invalid/v1 --model <id>`. Supported protocols are `chat-completions`, `responses` and `messages`. The root must omit the operation path, credentials and query. HTTP is limited to loopback. The corresponding variables are `RIA_REAL_PROTOCOL` and `RIA_REAL_BASE_URL`. Supply the gateway key through the hidden prompt or process `RIA_REAL_API_KEY`. Gateway runs never read preset keys from files. The fixture adds the chosen IDs manually, so the gateway does not need a catalogue. The report identifies the connection by a digest of its normalized root and protocol for resume checks.
+
+Gateway capability checks are optional. To reproduce a tested connection, set process `RIA_REAL_GATEWAY_CHECKS` to a JSON object with `basic`, `stream`, `tools`, `result`, `image` and optionally `toolImage`. Use true, false or null for each observed result. Unknown capabilities can limit which tasks the model can perform. Only Chat Completions and Responses gateways support image generation. Set `RIA_REAL_IMAGE_EDITING=true` only for an image model verified to accept edits.
 
 Each test starts an isolated service with a temporary database and the selected chat model. Use one worker. The service reserves part of `--max-usd` (default $0.05) before each model request, including retries, fallbacks and calls from sub-agents. Text estimates use the serialized input size, the quoted rates and the output limit. A large output limit alone can exceed the available budget. An unpriced request reserves the entire remainder. Actual prices, media and provider tools can exceed estimates. Use a provider limit for a hard cap.
 
@@ -155,7 +172,7 @@ The service records requests and receipts in `test-results/e2e-*/real-*.requests
 
 A local budget refusal records the estimate and available amount and prevents network retries and model fallback. A refusal linked to an application attempt is classified as `dispatch-stopped`. The trace retains the attempt. Call counts, token totals and unknown charges exclude confirmed local refusals with no outbound request or reported cost. The runner stops the isolated service before checking its committed usage so SQLite can recover an interrupted transaction.
 
-DeepSeek's catalogue provides no rate. Set both `RIA_REAL_INPUT_PER_MILLION` and `RIA_REAL_OUTPUT_PER_MILLION` in USD per million tokens to allow estimates from token receipts. These retain the configured cost source. Without prices or reported USD usage the first unknown charge stops the run.
+For DeepSeek, OpenAI, Anthropic and gateways, set both process variables `RIA_REAL_INPUT_PER_MILLION` and `RIA_REAL_OUTPUT_PER_MILLION` in USD per million tokens when the provider omits USD charges. Choose rates that cover the selected model's input, including cache writes, and output. If a connection charges a known flat price for an image request, supply `RIA_REAL_IMAGE_PER_REQUEST` in USD with `--image-model`. Estimates are labelled as configured. They cannot settle additional hosted search charges. A missing charge without an applicable rate stops further dispatch. Clear these overrides when using OpenRouter, which requires its own receipts.
 
 `real-conversations.spec.ts` checks message identities and saved replies across four simultaneous conversations, reload, stop and follow-up. `real-steering.spec.ts` holds a local extension's response while the user revises the request. It checks that the same turn uses the revised instruction, calls the extension once and restores the correct answer on reload. In delegation scenarios the evaluator waits for background reports and includes the resulting parent replies before removing the workspace.
 
@@ -329,7 +346,7 @@ $env:RIA_EVAL_OUT = ".desktop-data/eval/workflows.jsonl"
 npm.cmd run test:real -- --provider openrouter --model $modelId --max-usd 0.15 --max-failures=1 -g "@workflow"
 ```
 
-The picture scenarios need an image model of the same provider, added to the library and made the default with `--image-model`. The `pictures:` scenario checks drawing, editing by media ID and answering a how-to question without a generation. The `picture inspection` scenarios check the reply with and without visual input. Both use the same real chat model. The latter disables image input in its temporary model library. The usage report includes an OpenRouter image charge when the provider supplies it. Image generation reserves the remaining budget before dispatch. An unknown charge stops subsequent requests until a new run. Check provider billing before resuming.
+The picture scenarios need an image model of the same provider, added to the library and made the default with `--image-model`. The `pictures:` scenario checks drawing, editing by media ID and answering a how-to question without a generation. The `picture inspection` scenarios check the reply with and without visual input. The text-only case disables both direct and tool image input in its isolated connection or library. Image generation reserves the configured per-request amount when available and otherwise reserves the remaining budget. The report distinguishes provider charges from configured estimates. An unknown charge stops subsequent requests until a new run. Check provider billing before resuming.
 
 ```powershell
 $imageId = Read-Host "OpenRouter image model ID"

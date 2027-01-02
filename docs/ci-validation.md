@@ -84,9 +84,12 @@ test files vary in cost and every runner repeats installation and build steps.
 
 The browser harness creates its own database, media, cache and user folders
 for each run. The server tests use isolated fixtures too. Keep the complete
-browser gate after running targeted cases. The desktop job runs the interrupted
-reply scenarios in Electron. The rest of the window suite, visual checks,
-performance checks and paid provider scenarios run on demand.
+browser gate after running targeted cases. The desktop job checks
+[streamed rendering](../tests/e2e/desktop-stream-rendering.spec.ts),
+[interrupted replies](../tests/e2e/desktop-turn-recovery.spec.ts) and
+[required updates](../tests/e2e/desktop-required-update.spec.ts) in Electron.
+The rest of the window suite, visual checks, performance checks and paid
+provider scenarios run on demand.
 
 ## Windows desktop
 
@@ -105,7 +108,8 @@ npm.cmd run test:desktop:smoke -- --maximized
 npm run test:desktop:data-move
 npm run test:desktop:cache-move
 npm run test:desktop:caption
-npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-turn-recovery.spec.ts
+npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-turn-recovery.spec.ts tests/e2e/desktop-stream-rendering.spec.ts
+npm.cmd run test:desktop:window:e2e -- tests/e2e/desktop-required-update.spec.ts
 node scripts/make-desktop.mjs --skip-build
 npm run desktop:verify
 npm run test:desktop:package
@@ -123,7 +127,8 @@ The last command creates a blank [Windows acceptance record](windows-release-acc
 Testing both release installers in a VM remains a separate step.
 
 The [release workflow](../.github/workflows/release.yml) runs on request on
-`main`. It repeats desktop tests, packaging, packaged smoke and installer checks,
+`main`. Its optional `minimum_supported_version` input sets the [minimum supported client version](desktop.md#publishing-a-release).
+It repeats desktop tests, packaging, packaged smoke and installer checks,
 signs the update manifest and creates a draft. Acceptance and publication follow
 separately.
 
