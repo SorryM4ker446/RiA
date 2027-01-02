@@ -25,7 +25,7 @@ import { registerDesktopShutdown } from "./app-shutdown";
 import { focusMainWindow, notificationIcon, openFromNotice, applyDesktopPresence, registerGlobalHotkey } from "./desktop-presence";
 import { reserveDesktopHandoff } from "./desktop-handoff";
 import { startLocalService, restartLocalService, setDesktopCookie } from "./local-service";
-import { broadcastUpdateState, launchUpdateInstaller, scheduleUpdateChecks, updatesSupported } from "./desktop-updates";
+import { broadcastUpdateState, checkStartupVersion, launchUpdateInstaller, scheduleUpdateChecks, updatesSupported } from "./desktop-updates";
 import { registerIpcHandlers } from "./ipc-handlers";
 import { createMainWindow } from "./main-window";
 import { runSmokeAssertion } from "./smoke-run";
@@ -112,6 +112,37 @@ async function bootstrap() {
   // The data location is settled, but the renderer has not loaded its language yet.
   runtime.settingsStore = new DesktopSettingsStore(runtime.desktopPaths.settingsFile, systemLanguages);
   startupLocale = runtime.settingsStore.getLocale();
+  /*
+   * Release acceptance has to update a test machine to a build that is not
+   * published yet, so a folder served over HTTP can stand in for the release.
+   * It is no shortcut past the checks: the manifest must still verify against the
+   * shipped key and the installer against the manifest.
+   */
+  const updateFeed = process.env.RIA_UPDATE_FEED_URL?.replace(/\/+$/, "");
+  runtime.updateService = new UpdateService({
+    ...(updateFeed ? { manifestUrl: `${updateFeed}/update-manifest.json`, installerUrl: manifest => `${updateFeed}/${manifest.filename}` } : {}),
+    supported: updatesSupported,
+    currentVersion: applicationVersion,
+    directory: updateDirectory,
+    requiredManifestFile: join(app.getPath("userData"), "required-update.json"),
+    // Windows Installer copies each package it runs into %WINDIR%\Installer.
+    installerCacheDirectory: join(process.env.SystemRoot || "C:\\Windows", "Installer"),
+    publicKey: UPDATE_SIGNING_PUBLIC_KEY,
+    // Chromium's network stack, so the system proxy configuration applies.
+    fetch: (url, init) => net.fetch(url, init),
+    logger: runtime.logger,
+    checkLocation: signal => probeUpdateLocation(join(process.resourcesPath, "RiA.UpdateProbe.exe"), installationRoot(process.execPath), runtime.logger!, signal),
+    launch: launchUpdateInstaller,
+    onChange: broadcastUpdateState,
+    blocked: () => runtime.isQuitting || !!runtime.restartInProgress
+      || (!!runtime.handoff && runtime.handoff.kind !== "update"),
+    reserveInstall: () => reserveDesktopHandoff(runtime, "update"),
+    previousInstall: updatesSupported
+      ? await reconcileUpdateDirectory({ directory: updateDirectory, currentVersion: applicationVersion, logsDirectory: runtime.desktopPaths.logsDirectory, logger: runtime.logger })
+      : null,
+  });
+  if (!await checkStartupVersion()) return;
+
   runWorkspaceUpgrade({ desktopPaths: runtime.desktopPaths, logger: runtime.logger, locale: startupLocale });
 
   try {
@@ -155,34 +186,6 @@ async function bootstrap() {
   runtime.serverPort = await findAvailablePort();
   await startLocalService();
   if (runtime.isQuitting || !runtime.nextServer) return;
-  /*
-   * Release acceptance has to update a test machine to a build that is not
-   * published yet, so a folder served over HTTP can stand in for the release.
-   * It is no shortcut past the checks: the manifest must still verify against the
-   * shipped key and the installer against the manifest.
-   */
-  const updateFeed = process.env.RIA_UPDATE_FEED_URL?.replace(/\/+$/, "");
-  runtime.updateService = new UpdateService({
-    ...(updateFeed ? { manifestUrl: `${updateFeed}/update-manifest.json`, installerUrl: manifest => `${updateFeed}/${manifest.filename}` } : {}),
-    supported: updatesSupported,
-    currentVersion: applicationVersion,
-    directory: updateDirectory,
-    // Windows Installer copies each package it runs into %WINDIR%\Installer.
-    installerCacheDirectory: join(process.env.SystemRoot || "C:\\Windows", "Installer"),
-    publicKey: UPDATE_SIGNING_PUBLIC_KEY,
-    // Chromium's network stack, so the system proxy configuration applies.
-    fetch: (url, init) => net.fetch(url, init),
-    logger: runtime.logger,
-    checkLocation: signal => probeUpdateLocation(join(process.resourcesPath, "RiA.UpdateProbe.exe"), installationRoot(process.execPath), runtime.logger!, signal),
-    launch: launchUpdateInstaller,
-    onChange: broadcastUpdateState,
-    blocked: () => runtime.isQuitting || !!runtime.restartInProgress
-      || (!!runtime.handoff && runtime.handoff.kind !== "update"),
-    reserveInstall: () => reserveDesktopHandoff(runtime, "update"),
-    previousInstall: updatesSupported
-      ? await reconcileUpdateDirectory({ directory: updateDirectory, currentVersion: applicationVersion, logsDirectory: runtime.desktopPaths.logsDirectory, logger: runtime.logger })
-      : null,
-  });
   // Upgrades by earlier versions left their replaced versioned folders behind, empty.
   if (updatesSupported) void removeEmptyVersionFolders(process.execPath, runtime.logger);
   registerIpcHandlers();
@@ -226,7 +229,7 @@ async function bootstrap() {
   }
   const recoverAfterResume = createResumeRecovery({
     current: () => runtime.nextServer,
-    quitting: () => runtime.isQuitting || runtime.restartInProgress !== null || runtime.handoff !== null,
+    quitting: () => runtime.isQuitting || !!runtime.updateWindow || runtime.restartInProgress !== null || runtime.handoff !== null,
     healthy: async service => {
       try { return (await fetch(`${service.origin}/api/health`, { signal: AbortSignal.timeout(5000), redirect: "error" })).ok; }
       catch { return false; }
@@ -263,7 +266,7 @@ app.on("child-process-gone", (_event, details) => runtime.logger?.error("Child p
 
 app.on("activate", () => {
   if (runtime.isQuitting) return;
-  if (runtime.mainWindow) {
+  if (runtime.updateWindow || runtime.mainWindow) {
     focusMainWindow();
     return;
   }
@@ -289,7 +292,7 @@ app.on("window-all-closed", () => {
    * every move, so the restart that runs a move never came back. Start-up ends
    * itself when it has to, through its own failure path or the Quit choice.
    */
-  if (!mainWindowOpened || runtime.isQuitting || runtime.tray) return;
+  if (!mainWindowOpened || runtime.isQuitting || runtime.tray || runtime.updateWindow) return;
   app.quit();
 });
 

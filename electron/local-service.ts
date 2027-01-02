@@ -163,9 +163,9 @@ async function replaceService(signal: AbortSignal, destination?: string) {
   }
   if (signal.aborted) return;
   const server = await launchNextServer(signal);
-  if (signal.aborted) return;
+  signal.throwIfAborted();
   if (destination) await setDesktopCookie(server.origin);
-  if (signal.aborted) return;
+  signal.throwIfAborted();
   if (server.child.exitCode !== null || server.child.signalCode !== null) throw new Error("The local service exited during startup.");
   runtime.nextServer = server;
   runtime.pendingServer = null;
@@ -189,7 +189,7 @@ async function replaceService(signal: AbortSignal, destination?: string) {
 
 /** Initial launch and replacement are both joined by the quit handler. */
 function startServiceTransition(destination?: string) {
-  if (runtime.isQuitting) return Promise.resolve();
+  if (runtime.isQuitting || runtime.updateWindow) return Promise.resolve();
   if (runtime.restartInProgress) return runtime.restartInProgress;
   const abort = new AbortController();
   const previous = runtime.nextServer;
@@ -199,6 +199,7 @@ function startServiceTransition(destination?: string) {
     if (!runtime.nextServer && runtime.pendingServer && runtime.pendingServer !== previous) {
       await stopOwnedService().catch(() => runtime.logger?.error("Unable to stop the unready local service"));
     }
+    if (abort.signal.aborted && runtime.updateWindow) return;
     if (destination && !runtime.nextServer) await navigate(serviceStoppedPage(), abort.signal);
     throw error;
   }).finally(() => {

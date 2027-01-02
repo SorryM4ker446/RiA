@@ -17,31 +17,56 @@ export class DesktopBusy extends Error {
   }
 }
 
+const HANDOFF_TIMEOUT_MS = 10_000;
+
+function requestHandoff(runtime: typeof state, origin: string, signal: AbortSignal, action?: "required-update") {
+  return fetch(origin + "/api/desktop/handoff", {
+    method: "POST", redirect: "error", signal,
+    headers: {
+      Origin: origin, Cookie: DESKTOP_COOKIE_NAME + "=" + runtime.desktopSessionToken,
+      "X-RiA-Desktop-Handoff": runtime.desktopHandoffToken,
+      ...(action && { "X-RiA-Desktop-Action": action }),
+    },
+  });
+}
+
+/** Stop admission in this service for the rest of its life. Existing work still
+ * has to finish before the installer can take the usual exclusive reservation. */
+export async function pauseForRequiredUpdate(runtime: typeof state): Promise<void> {
+  const server = runtime.nextServer;
+  if (!server) return;
+  const response = await requestHandoff(runtime, server.origin, AbortSignal.timeout(HANDOFF_TIMEOUT_MS), "required-update");
+  if (response.status !== 204 || runtime.nextServer !== server) {
+    void response.body?.cancel().catch(() => {});
+    throw new DesktopBusy(runtime.settingsStore?.getLocale());
+  }
+}
+
 /** Reserve the next transition synchronously. Keep the service available during
  * expensive validation, then fence new work immediately before committing. */
 export function reserveDesktopHandoff(runtime: typeof state, kind: DesktopHandoff["kind"]): DesktopHandoff {
   const server = runtime.nextServer;
-  if (!server || runtime.handoff || runtime.isQuitting || runtime.restartInProgress
-    || (kind !== "update" && runtime.updateService?.getState().phase === "installing")) throw new DesktopBusy(runtime.settingsStore?.getLocale());
+  // A required update can own startup before any workspace service has started.
+  const canReserve = () => {
+    if (runtime.isQuitting || runtime.restartInProgress || runtime.nextServer !== server) return false;
+    if (kind !== "update") return !!server && !runtime.updateWindow && runtime.updateService?.getState().phase !== "installing";
+    return !!server || (!runtime.pendingServer && !!runtime.updateService?.getState().minimumSupportedVersion);
+  };
+  if (!canReserve() || runtime.handoff) throw new DesktopBusy(runtime.settingsStore?.getLocale());
   const controller = new AbortController();
   const assertCurrent = () => {
-    if (runtime.handoff !== reservation || runtime.isQuitting || runtime.nextServer !== server || controller.signal.aborted) throw new DesktopBusy(runtime.settingsStore?.getLocale());
+    if (runtime.handoff !== reservation || !canReserve() || controller.signal.aborted) throw new DesktopBusy(runtime.settingsStore?.getLocale());
   };
   const reservation = {
     kind,
     assertCurrent,
     async acquire() {
       assertCurrent();
+      if (!server) return;
       // A failed or stalled handshake must not delay a later explicit quit.
-      const deadline = setTimeout(() => controller.abort(), 10_000);
+      const deadline = setTimeout(() => controller.abort(), HANDOFF_TIMEOUT_MS);
       try {
-        const response = await fetch(server.origin + "/api/desktop/handoff", {
-          method: "POST", redirect: "error", signal: controller.signal,
-          headers: {
-            Origin: server.origin, Cookie: DESKTOP_COOKIE_NAME + "=" + runtime.desktopSessionToken,
-            "X-RiA-Desktop-Handoff": runtime.desktopHandoffToken,
-          },
-        });
+        const response = await requestHandoff(runtime, server.origin, controller.signal);
         if (response.status !== 200 || !response.body) throw new DesktopBusy(runtime.settingsStore?.getLocale());
         const reader = response.body.getReader();
         const { value } = await reader.read();

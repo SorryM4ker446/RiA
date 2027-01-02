@@ -9,7 +9,7 @@ type ShutdownState = {
   restartInProgress: Promise<void> | null;
   nextServer: Stoppable | null;
   pendingServer?: Stoppable | null;
-  updateService?: { installation?: Promise<unknown> | null } | null;
+  updateService?: { installation?: Promise<unknown> | null; cancelDownload?(): unknown } | null;
   handoff?: { release(): void } | null;
 };
 
@@ -24,6 +24,7 @@ export function beginDesktopShutdown(
   state.tray?.destroy();
   state.tray = null;
   unregisterShortcuts();
+  state.updateService?.cancelDownload?.();
   state.restartAbort?.abort(new Error("The application is quitting."));
 
   return (async () => {

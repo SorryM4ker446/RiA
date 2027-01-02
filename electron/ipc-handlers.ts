@@ -33,7 +33,7 @@ const settledLocation = () => {
 };
 
 export function assertTrustedIpcSender(event: IpcMainInvokeEvent | Electron.IpcMainEvent) {
-  if (!runtime.nextServer) throw new Error("Desktop service is not ready.");
+  if (runtime.updateWindow || !runtime.nextServer) throw new Error("Desktop service is not ready.");
   // senderFrame is the frame that actually sent this; getURL() is the top
   // frame, so a subframe would be checked against the wrong document.
   const senderUrl = event.senderFrame?.url ?? event.sender.getURL();

@@ -19,6 +19,7 @@ test("quit removes the windows and tray before service teardown and ignores repe
     conversationAlerts: { stop: async () => { calls.push("stop alerts"); } },
     restartAbort: abort,
     restartInProgress: restart,
+    updateService: { cancelDownload: () => calls.push("cancel download") },
     nextServer: null,
   };
   const hide = () => {
@@ -30,7 +31,7 @@ test("quit removes the windows and tray before service teardown and ignores repe
   assert.ok(shutdown);
   assert.equal(beginDesktopShutdown(state, hide, releaseKeys), undefined);
   assert.equal(state.tray, null);
-  assert.deepEqual(calls, ["hide windows", "remove tray", "release shortcuts", "abort restart", "stop reminders", "stop alerts"]);
+  assert.deepEqual(calls, ["hide windows", "remove tray", "release shortcuts", "cancel download", "abort restart", "stop reminders", "stop alerts"]);
   state.nextServer = { stop: async () => { calls.push("stop service"); } };
   finishRestart();
   await shutdown;

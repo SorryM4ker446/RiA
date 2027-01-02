@@ -17,6 +17,7 @@ import type { DesktopChatStorage } from "./chat-storage";
 import type { TaskNotice, TaskReminderPoller } from "./task-reminders";
 import type { ConversationAlerts } from "./conversation-alerts";
 import type { UpdateService } from "./updater";
+import type { createRequiredUpdateWindow } from "./required-update-window";
 
 export const PRODUCT_NAME = "RiA";
 export { DESKTOP_COOKIE_NAME } from "./desktop-handoff";
@@ -78,6 +79,7 @@ export const runtime: {
    */
   closeBehaviour: "quit" | "tray";
   updateService: UpdateService | null;
+  updateWindow: ReturnType<typeof createRequiredUpdateWindow> | null;
   /** One system notification per version per run; the settings card stays the record. */
   notifiedUpdateVersion: string | null;
   updateNotification: Notification | null;
@@ -94,5 +96,5 @@ export const runtime: {
   mainWindow: null, nextServer: null, desktopPaths: null, logger: null, settingsStore: null, chatStorage: null,
   desktopSessionToken: "", serverPort: 0, isQuitting: false, restartInProgress: null, restartAbort: null, dataLocation: null,
   reminderPoller: null, conversationAlerts: null, tray: null, closeBehaviour: "quit",
-  updateService: null, notifiedUpdateVersion: null, updateNotification: null, activeAccelerator: "",
+  updateService: null, updateWindow: null, notifiedUpdateVersion: null, updateNotification: null, activeAccelerator: "",
 };

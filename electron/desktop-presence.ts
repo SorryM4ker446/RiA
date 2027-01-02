@@ -18,6 +18,7 @@ export function openFromNotice(path: string | null) {
  */
 export function focusMainWindow() {
   if (runtime.isQuitting) return;
+  if (runtime.updateWindow) return runtime.updateWindow.focus();
   const window = runtime.mainWindow;
   if (!window || window.isDestroyed()) return;
   if (window.isMinimized()) window.restore();
@@ -108,7 +109,7 @@ export type HotkeyOutcome = { ok: true; hotkey: string } | { ok: false; hotkey: 
 
 export function registerGlobalHotkey(accelerator: string): HotkeyOutcome {
   const wanted = accelerator.trim();
-  if (!wanted) {
+  if (!wanted || runtime.updateWindow) {
     globalShortcut.unregisterAll();
     runtime.activeAccelerator = "";
     return { ok: true, hotkey: "" };
@@ -155,7 +156,7 @@ export function registerGlobalHotkey(accelerator: string): HotkeyOutcome {
  */
 export async function applyDesktopPresence(): Promise<void> {
   const behaviour = (await runtime.settingsStore?.getCloseBehaviour().catch(() => "quit")) ?? "quit";
-  if (runtime.isQuitting) return;
+  if (runtime.isQuitting || runtime.updateWindow) return;
   /*
    * A tray is not optional once the behaviour is "tray": closing the window then
    * hides it, so one that could not be created would leave the app running with no

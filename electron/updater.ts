@@ -1,21 +1,20 @@
 import { DesktopBusy, type DesktopHandoff } from "./desktop-handoff";
 import { spawn } from "node:child_process";
-import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
-import { createReadStream, existsSync, readFileSync, renameSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { copyFile, mkdir, open, readdir, readFile, rm, rmdir, statfs, writeFile } from "node:fs/promises";
 import { basename, dirname, join, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { DesktopLogger } from "./logger";
 import { isLocationIssue, type UpdateLocationIssue, type LocationResult } from "./update-location";
+import { compareVersions, isReleaseVersion, verifyManifest, VerificationError, type UpdateManifest, type UpdateArtifact } from "./update-manifest";
+export { compareVersions, verifyManifest, type UpdateManifest } from "./update-manifest";
 export type { UpdateLocationIssue } from "./update-location";
 
 export const UPDATE_REPOSITORY = "SorryM4ker446/RiA";
 export const UPDATE_MANIFEST_URL = `https://github.com/${UPDATE_REPOSITORY}/releases/latest/download/update-manifest.json`;
 export const installerUrl = (manifest: UpdateArtifact & { version: string }) =>
   `https://github.com/${UPDATE_REPOSITORY}/releases/download/v${manifest.version}/${manifest.filename}`;
-
-type UpdateArtifact = { filename: string; bytes: number; sha256: string };
-export type UpdateManifest = UpdateArtifact & { product: "RiA"; version: string; platform: "win32"; arch: "x64"; setup?: UpdateArtifact };
 
 export type UpdatePhase = "idle" | "checking" | "current" | "available" | "downloading" | "ready" | "installing";
 export type UpdateFailure = "network" | "verification" | "install" | "space" | "location" | "busy";
@@ -32,6 +31,8 @@ export type UpdateState = {
   phase: UpdatePhase;
   currentVersion: string;
   availableVersion: string | null;
+  /** Set only while this client is below the signed minimum. */
+  minimumSupportedVersion: string | null;
   checkedAt: string | null;
   received: number;
   total: number;
@@ -55,14 +56,11 @@ export type InstallPlan = {
   waitForPid: number;
 };
 
-class VerificationError extends Error {}
 class SpaceError extends Error {
   constructor(readonly shortfall: SpaceShortfall) { super(`Not enough free space on ${shortfall.volume}`); }
 }
 
-const VERSION = /^(\d+)\.(\d+)\.(\d+)$/;
 const MAX_MANIFEST_BYTES = 64 * 1024;
-const MAX_INSTALLER_BYTES = 2 * 1024 * 1024 * 1024;
 const DOWNLOAD_STALL_MS = 60_000;
 const USER_CANCELLED = 1602;
 const PENDING_FILE = "pending.json";
@@ -85,48 +83,6 @@ const INSTALL_HEADROOM_BYTES = 128 * 1024 * 1024;
 const DISK_FULL_NOTE = /Note: 1: (?:1601 2: ([A-Za-z]:)|1307 2: ([A-Za-z]:)\\)/;
 const SETUP_PACKAGE_LOG = /^install_\d+_RiAMsi\.log$/i;
 const isSetup = (filename: string) => filename.endsWith(".exe");
-
-export function compareVersions(left: string, right: string): number {
-  const a = VERSION.exec(left), b = VERSION.exec(right);
-  if (!a || !b) throw new VerificationError(`Not a release version: ${a ? right : left}`);
-  for (let index = 1; index <= 3; index++) {
-    const difference = Number(a[index]) - Number(b[index]);
-    if (difference) return Math.sign(difference);
-  }
-  return 0;
-}
-
-/**
- * The release a signed manifest describes, or a refusal.
- *
- * The signature covers the payload string exactly as published. The fields are
- * checked after it verifies, and the file name is required to be the one the
- * version implies, because it later becomes a path on disk.
- */
-export function verifyManifest(document: unknown, publicKeyPem: string): UpdateManifest {
-  const { payload, signature } = (document ?? {}) as { payload?: unknown; signature?: unknown };
-  if (typeof payload !== "string" || typeof signature !== "string") throw new VerificationError("The update manifest is malformed.");
-  const signed = verify(null, Buffer.from(payload, "utf8"), createPublicKey(publicKeyPem), Buffer.from(signature, "base64"));
-  if (!signed) throw new VerificationError("The update manifest signature is invalid.");
-  let manifest: Partial<UpdateManifest>;
-  try { manifest = JSON.parse(payload) as Partial<UpdateManifest>; }
-  catch { throw new VerificationError("The update manifest payload is not JSON."); }
-  const { product, version, platform, arch, setup } = manifest ?? {};
-  if (product !== "RiA" || platform !== "win32" || arch !== "x64") throw new VerificationError("The update is for another product or platform.");
-  if (typeof version !== "string" || !VERSION.test(version)) throw new VerificationError("The update version is invalid.");
-  const msi = verifyArtifact(manifest, `RiA-${version}-x64.msi`);
-  return { product, version, platform, arch, ...msi,
-    ...(setup === undefined ? {} : { setup: verifyArtifact(setup, `RiA-Setup-${version}-x64.exe`) }) };
-}
-
-function verifyArtifact(value: unknown, expectedName: string): UpdateArtifact {
-  const { filename, bytes, sha256 } = (value ?? {}) as Partial<UpdateArtifact>;
-  if (filename !== expectedName) throw new VerificationError("The installer name does not match the version.");
-  if (typeof bytes !== "number" || !Number.isSafeInteger(bytes) || bytes <= 0 || bytes > MAX_INSTALLER_BYTES)
-    throw new VerificationError("The installer size is invalid.");
-  if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) throw new VerificationError("The installer checksum is invalid.");
-  return { filename, bytes, sha256 };
-}
 
 async function fileDigest(path: string): Promise<{ bytes: number; sha256: string }> {
   const hash = createHash("sha256");
@@ -361,7 +317,7 @@ export async function reconcileUpdateDirectory(input: { directory: string; curre
   let previous: PreviousInstall | null = null;
   try {
     const pending = JSON.parse(await readFile(join(directory, PENDING_FILE), "utf8")) as { version?: unknown };
-    const version = typeof pending.version === "string" && VERSION.test(pending.version) ? pending.version : null;
+    const version = isReleaseVersion(pending.version) ? pending.version : null;
     if (version) {
       const exitCode = await readFile(join(directory, RESULT_FILE), "utf8")
         .then(text => (JSON.parse(text.replace(/^﻿/, "")) as { exitCode?: unknown }).exitCode)
@@ -447,6 +403,9 @@ async function readManifest(response: Response, signal: AbortSignal): Promise<un
 export class UpdateService {
   private state: UpdateState;
   private checking: Promise<UpdateState> | null = null;
+  /** Null while a background minimum check leaves optional update state untouched. */
+  private beforeCheck: UpdatePhase | null = null;
+  private lastCheck: number | null = null;
   private manifest: UpdateManifest | null = null;
   private installer: string | null = null;
   private download: AbortController | null = null;
@@ -467,6 +426,8 @@ export class UpdateService {
     onChange: (state: UpdateState) => void;
     previousInstall?: PreviousInstall | null;
     manifestUrl?: string;
+    /** Outside the temporary installer directory, which is emptied on every launch. */
+    requiredManifestFile?: string;
     installerUrl?: (manifest: UpdateManifest) => string;
     /** True while something else owns the next start-up (a data folder move); no download or install begins then. */
     blocked?: () => boolean;
@@ -474,7 +435,7 @@ export class UpdateService {
   }) {
     this.state = {
       supported: options.supported, phase: "idle", currentVersion: options.currentVersion, availableVersion: null,
-      checkedAt: null, received: 0, total: 0, failure: null, shortfall: null, previousInstall: options.previousInstall ?? null,
+      minimumSupportedVersion: null, checkedAt: null, received: 0, total: 0, failure: null, shortfall: null, previousInstall: options.previousInstall ?? null,
     };
   }
 
@@ -488,33 +449,95 @@ export class UpdateService {
     this.options.onChange(this.getState());
   }
 
-  /** Whether a check may replace what is known: never while a found update is being downloaded or installed. */
-  private settled() {
-    return this.state.phase !== "downloading" && this.state.phase !== "ready" && this.state.phase !== "installing";
+  get lastCheckedAt() { return this.lastCheck; }
+
+  private requiresUpdate(manifest: UpdateManifest) {
+    return !!manifest.minimumSupportedVersion && compareVersions(this.options.currentVersion, manifest.minimumSupportedVersion) < 0;
   }
 
-  check(): Promise<UpdateState> {
-    if (!this.options.supported || !this.settled()) return Promise.resolve(this.getState());
-    this.checking ??= this.runCheck().finally(() => { this.checking = null; });
+  /** Never trust a local version string. Recheck the release signature after every restart. */
+  private readRequirement(): UpdateManifest | null {
+    const file = this.options.requiredManifestFile;
+    if (!file) return null;
+    try {
+      if (!existsSync(file)) return null;
+      if (statSync(file).size > MAX_MANIFEST_BYTES) throw new VerificationError("Saved manifest is too large.");
+      const saved = verifyManifest(JSON.parse(readFileSync(file, "utf8")), this.options.publicKey);
+      if (this.requiresUpdate(saved)) return saved;
+      rmSync(file, { force: true });
+    } catch (error) {
+      this.options.logger.warn("Could not load the saved update requirement", error);
+    }
+    return null;
+  }
+
+  private saveRequirement(document: unknown) {
+    const file = this.options.requiredManifestFile;
+    if (!file) return;
+    const temporary = file + ".new";
+    try {
+      if (!document) { rmSync(file, { force: true }); return; }
+      writeFileSync(temporary, JSON.stringify(document), { flush: true });
+      renameSync(temporary, file);
+    } catch (error) {
+      this.options.logger.warn("Could not persist the update requirement", error);
+    }
+  }
+
+  check({ requiredOnly = false } = {}): Promise<UpdateState> {
+    if (!this.options.supported || this.state.minimumSupportedVersion || this.state.phase === "installing") return Promise.resolve(this.getState());
+    // A manual check joining a silent one must still receive ordinary releases.
+    if (!requiredOnly && !this.beforeCheck && this.state.phase !== "ready" && this.state.phase !== "downloading") {
+      this.beforeCheck = this.state.phase;
+      this.update({ phase: "checking", failure: null });
+    }
+    this.checking ??= this.runCheck().finally(() => { this.checking = null; this.beforeCheck = null; });
     return this.checking;
   }
 
+  private async requireUpdate(manifest: UpdateManifest) {
+    // An optional install may have started during a silent network check. A
+    // successful handoff already owns exit. On failure, replace its retry.
+    if (this.installation) await this.installation;
+    if (this.state.phase === "installing") return;
+    this.cancelDownload();
+    this.installer = null;
+    this.manifest = manifest;
+    this.options.logger.info("Update required", { current: this.options.currentVersion, minimum: manifest.minimumSupportedVersion, latest: manifest.version });
+    this.update({ phase: "available", availableVersion: manifest.version, minimumSupportedVersion: manifest.minimumSupportedVersion!,
+      checkedAt: new Date().toISOString(), received: 0, total: 0, failure: null });
+  }
+
   private async runCheck(): Promise<UpdateState> {
-    const before = this.state.phase;
-    this.update({ phase: "checking", failure: null });
+    const saved = this.readRequirement();
     try {
       const signal = AbortSignal.timeout(20_000);
       const response = await this.options.fetch(this.options.manifestUrl ?? UPDATE_MANIFEST_URL, { signal, cache: "no-store", redirect: "follow" });
       if (!response.ok) void response.body?.cancel().catch(() => {});
-      // No published release, or one without a manifest, offers nothing.
       if (response.status === 404) {
-        this.manifest = null;
+        if (saved) throw new VerificationError("The saved requirement has no signed replacement.");
+        this.lastCheck = Date.now();
         this.options.logger.info("Update check: no release manifest is published");
+        if (!this.beforeCheck) return this.getState();
+        this.manifest = null;
         this.update({ phase: "current", availableVersion: null, checkedAt: new Date().toISOString() });
         return this.getState();
       }
       if (!response.ok) throw new Error(`Update manifest request failed (${response.status})`);
-      const manifest = verifyManifest(await readManifest(response, signal), this.options.publicKey);
+      const document = await readManifest(response, signal);
+      const manifest = verifyManifest(document, this.options.publicKey);
+      if (saved && compareVersions(manifest.version, saved.version) < 0) throw new VerificationError("The release predates the saved update requirement.");
+      this.lastCheck = Date.now();
+      if (this.requiresUpdate(manifest)) {
+        this.saveRequirement(document);
+        await this.requireUpdate(manifest);
+        return this.getState();
+      }
+      if (saved) this.saveRequirement(null);
+      if (!this.beforeCheck) {
+        this.options.logger.info("Minimum version check: current version supported");
+        return this.getState();
+      }
       const newer = compareVersions(manifest.version, this.options.currentVersion) > 0;
       this.manifest = newer ? manifest : null;
       this.options.logger.info(newer ? "Update available" : "Update check: up to date", { current: this.options.currentVersion, latest: manifest.version });
@@ -522,7 +545,8 @@ export class UpdateService {
     } catch (error) {
       const failure = error instanceof VerificationError ? "verification" : "network";
       this.options.logger.warn("Update check failed", error instanceof Error ? error.message : error);
-      this.update({ phase: before === "checking" ? "idle" : before, failure });
+      if (saved) await this.requireUpdate(saved);
+      else if (this.beforeCheck) this.update({ phase: this.beforeCheck, failure });
     }
     return this.getState();
   }

@@ -51,12 +51,13 @@ function streamed(bytes: Buffer, gate?: Promise<void>): Response {
   }));
 }
 
-function service(directory: string, options: { checkLocation?: ConstructorParameters<typeof UpdateService>[0]["checkLocation"]; manifest?: unknown; installer?: () => Response; launch?: () => Promise<void>; status?: number; freeSpace?: (path: string) => Promise<number>; logger?: DesktopLogger; blocked?: () => boolean; reserveInstall?: () => DesktopHandoff } = {}) {
+function service(directory: string, options: { requiredManifestFile?: string; currentVersion?: string; checkLocation?: ConstructorParameters<typeof UpdateService>[0]["checkLocation"]; manifest?: unknown; installer?: () => Response; launch?: () => Promise<void>; status?: number; freeSpace?: (path: string) => Promise<number>; logger?: DesktopLogger; blocked?: () => boolean; reserveInstall?: () => DesktopHandoff } = {}) {
   const requests: string[] = [];
   const launched: unknown[] = [];
   const states: UpdateState[] = [];
   const updates = new UpdateService({
-    supported: true, currentVersion: "1.2.3", directory, publicKey, logger: options.logger ?? silent,
+    supported: true, currentVersion: options.currentVersion ?? "1.2.3", directory, publicKey, logger: options.logger ?? silent,
+    requiredManifestFile: options.requiredManifestFile,
     checkLocation: options.checkLocation ?? (async () => ({ reason: "ok", directory })),
     installerCacheDirectory: join(directory, "..", "installer-cache"),
     freeSpace: options.freeSpace ?? (async () => Number.MAX_SAFE_INTEGER),
@@ -240,6 +241,108 @@ test("a check offers only a newer verified release and shares one request", asyn
   } finally {
     folder.remove();
   }
+});
+
+test("only clients strictly below a signed, attainable minimum must update", async t => {
+  const folder = temporary("ria-minimum-");
+  t.after(folder.remove);
+  for (const minimumSupportedVersion of [null, "", "1.2", "1.3.0", "1.2.5", 3]) {
+    const manifest = signed({ minimumSupportedVersion } as UpdateManifest);
+    assert.throws(() => verifyManifest(manifest, publicKey), /minimumSupportedVersion/);
+    const invalid = service(folder.root, { manifest });
+    assert.equal((await invalid.updates.check()).failure, "verification");
+    assert.equal(invalid.updates.getState().minimumSupportedVersion, null);
+  }
+  const manifest = signed({ version: "1.3.0", minimumSupportedVersion: "1.2.10" });
+  for (const currentVersion of ["1.2.10", "1.2.11", "1.3.0"]) {
+    const run = service(folder.root, { manifest, currentVersion });
+    assert.equal((await run.updates.check({ requiredOnly: true })).phase, "idle");
+    assert.deepEqual(run.states, []);
+    assert.ok(run.updates.lastCheckedAt);
+    const manual = await run.updates.check();
+    assert.equal(manual.minimumSupportedVersion, null);
+    assert.equal(manual.phase, currentVersion === "1.3.0" ? "current" : "available");
+  }
+  const required = service(folder.root, { manifest, currentVersion: "1.2.9" });
+  const state = await required.updates.check({ requiredOnly: true });
+  assert.equal(state.minimumSupportedVersion, "1.2.10");
+  assert.equal(state.availableVersion, "1.3.0");
+  assert.equal(required.requests.length, 1);
+  assert.equal((await required.updates.apply()).phase, "installing");
+  assert.match(required.requests[1], /RiA-1\.3\.0-x64\.msi$/);
+  assert.equal(required.launched.length, 1);
+});
+
+test("a manual check joining a required-only check can still discover optional releases", async t => {
+  const folder = temporary("ria-check-join-");
+  t.after(folder.remove);
+  const run = service(folder.root);
+  const check = run.updates.check({ requiredOnly: true });
+  assert.equal((await run.updates.check()).availableVersion, "1.2.4");
+  assert.equal((await check).minimumSupportedVersion, null);
+  assert.equal(run.requests.length, 1);
+});
+
+test("a failed silent check promoted after cancellation cannot restore a cancelled download", async t => {
+  const folder = temporary("ria-check-cancel-");
+  t.after(folder.remove);
+  const options = { status: 0 };
+  const run = service(folder.root, options);
+  await run.updates.check();
+  const downloading = run.updates.apply();
+  options.status = 503;
+  const silent = run.updates.check({ requiredOnly: true });
+  assert.equal(run.updates.cancelDownload().phase, "available");
+  const visible = run.updates.check();
+  assert.equal(run.updates.getState().phase, "checking");
+  await Promise.all([downloading, silent, visible]);
+  assert.equal(run.updates.getState().phase, "available");
+  assert.equal(run.updates.getState().failure, "network");
+  assert.equal((await run.updates.apply()).phase, "installing");
+});
+
+test("a verified requirement survives restarts, failed checks and failed downloads, until superseded", async t => {
+  const folder = temporary("ria-update-restart-");
+  t.after(folder.remove);
+  const requiredManifestFile = join(folder.root, "requirement.json");
+  const manifest = signed({ version: "1.3.0", minimumSupportedVersion: "1.2.4" });
+  const directory = join(folder.root, "downloads");
+  const run = service(directory, { requiredManifestFile, manifest, installer: () => new Response(null, { status: 503 }) });
+  await run.updates.check();
+  assert.equal((await run.updates.apply()).failure, "network");
+  assert.equal(run.updates.getState().minimumSupportedVersion, "1.2.4");
+  assert.deepEqual(JSON.parse(readFileSync(requiredManifestFile, "utf8")), manifest);
+  for (const outcome of [{ status: 503 }, { status: 404 }, { manifest: signed() }, { manifest: { ...manifest, payload: signed().payload } }]) {
+    const again = service(directory, { requiredManifestFile, ...outcome });
+    const state = await again.updates.check({ requiredOnly: true });
+    assert.deepEqual([state.phase, state.availableVersion, state.minimumSupportedVersion], ["available", "1.3.0", "1.2.4"]);
+    assert.equal(again.launched.length, 0);
+  }
+  const withdrawn = service(directory, { requiredManifestFile, manifest: signed({ version: "1.4.0" }) });
+  assert.equal((await withdrawn.updates.check({ requiredOnly: true })).phase, "idle");
+  assert.equal(existsSync(requiredManifestFile), false);
+  writeFileSync(requiredManifestFile, JSON.stringify(manifest));
+  const upgraded = service(directory, { requiredManifestFile, currentVersion: "1.2.4", status: 503 });
+  assert.equal((await upgraded.updates.check()).minimumSupportedVersion, null);
+  assert.equal(existsSync(requiredManifestFile), false);
+  writeFileSync(requiredManifestFile, JSON.stringify({ ...manifest, signature: "invalid" }));
+  const invalid = service(directory, { requiredManifestFile, status: 503 });
+  assert.equal((await invalid.updates.check()).minimumSupportedVersion, null);
+});
+
+test("a pending optional installer cannot prevent a later minimum check or be substituted for it", async t => {
+  const folder = temporary("ria-optional-installer-");
+  t.after(folder.remove);
+  const options = { manifest: signed() };
+  const run = service(folder.root, options);
+  await run.updates.check();
+  assert.equal((await run.updates.startDownload()).phase, "ready");
+  assert.equal((await run.updates.check({ requiredOnly: true })).phase, "ready");
+  options.manifest = signed({ version: "2.0.0", minimumSupportedVersion: "2.0.0" });
+  assert.equal((await run.updates.check({ requiredOnly: true })).minimumSupportedVersion, "2.0.0");
+  assert.equal((await run.updates.apply()).phase, "installing");
+  assert.match(run.requests.at(-1)!, /RiA-2\.0\.0-x64\.msi$/);
+  assert.equal(run.launched.length, 1);
 });
 
 test("no download or install starts while a data folder move owns the next start", async () => {

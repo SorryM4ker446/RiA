@@ -648,7 +648,7 @@ export const pageMessages = {
   "settings.updates.automatic": "自动检查更新",
   "settings.updates.autoOn": "已开启自动检查更新",
   "settings.updates.autoOff": "已关闭自动检查更新",
-  "settings.updates.note": "每 6 小时检查一次已发布的版本。下载和安装都由你确认，安装时 Windows 会请求管理员权限；数据保存在 %APPDATA%\\RiA，不受影响。安装完成后，安装包和临时文件会自动删除。",
+  "settings.updates.note": "关闭自动检查后，RiA 仍会在启动时和每 6 小时检查最低支持版本。低于该版本时，只能立即更新或退出应用。安装时 Windows 会请求管理员权限，更新会保留你的数据。",
   "settings.updates.unsupported": "开发版本不检查更新，安装版才会检查。",
   "settings.updates.installed": "已更新到 {version}，安装包和临时文件已清理。",
   "settings.updates.cancelled": "{version} 的安装已取消，安装包已删除。",

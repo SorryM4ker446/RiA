@@ -27,7 +27,7 @@ async function updateBridge(page: Page, initial: Record<string, unknown> = {}) {
     const openers = new Set<() => void>();
     let checks = 0;
     let state: Record<string, unknown> = {
-      supported: true, phase: "idle", currentVersion: "0.1.15", availableVersion: null, checkedAt: null,
+      supported: true, phase: "idle", currentVersion: "0.1.15", availableVersion: null, minimumSupportedVersion: null, checkedAt: null,
       received: 0, total: 0, failure: null, shortfall: null, previousInstall: null, ...initial,
     };
     const change = (next: Record<string, unknown>) => { state = { ...state, ...next }; listeners.forEach(listener => listener(state)); return state; };
@@ -254,6 +254,7 @@ test("the settings card checks, reports the last install and starts the same upd
   await automatic.click();
   await expect(automatic).not.toBeChecked();
   await expect(toasts(page)).toContainText("已关闭自动检查更新");
+  await expect(card).toContainText("仍会在启动时和每 6 小时检查最低支持版本");
   const calls = await recorded(page);
   expect(calls.calls).toEqual(["check", "check", "apply"]);
   expect(calls.saved).toEqual([{ autoCheckUpdates: false }]);

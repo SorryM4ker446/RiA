@@ -6,6 +6,7 @@ import type { DesktopLogger } from "./logger";
 import { runtime } from "./runtime-state";
 import { DesktopBusy, reserveDesktopHandoff } from "./desktop-handoff";
 import { DATABASE_FILE_NAME } from "./paths";
+import { serveWindowFonts, windowFontPolicy, windowFontStyles } from "./window-fonts";
 import {
   acknowledgeResult, assertUpdateSettled, availableDataCopies, DataLocationError, deleteDataCopy, folderSize, forgetDataCopy,
   inspectDataRoot, loadDataLocationState, readDataLocationState, recordLowSpaceHint, requestCacheMove, requestDataMove,
@@ -55,10 +56,10 @@ function progressPage(title: string, from: string, to: string) {
   const dark = nativeTheme.shouldUseDarkColors;
   const escape = (value: string) => value.replace(/[&<>"']/g, character => `&#${character.charCodeAt(0)};`);
   return `<!doctype html><html lang="${chinese() ? "zh-CN" : "en"}"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
-<title>${escape(title)}</title><style>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; ${windowFontPolicy}; script-src 'unsafe-inline'">
+<title>${escape(title)}</title>${windowFontStyles}<style>
 :root{color-scheme:${dark ? "dark" : "light"};--bg:${dark ? "#161616" : "#ffffff"};--fg:${dark ? "#ededed" : "#171717"};--muted:${dark ? "#a1a1a1" : "#666666"};--track:${dark ? "#2e2e2e" : "#ebebeb"};--fill:${dark ? "#ededed" : "#171717"};--line:${dark ? "#2e2e2e" : "#e5e5e5"}}
-*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:13px/1.5 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;-webkit-user-select:none;user-select:none}
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font-size:13px;line-height:1.5;-webkit-user-select:none;user-select:none}
 body{display:flex;flex-direction:column;padding:22px 24px 18px;border:1px solid var(--line);-webkit-app-region:drag}
 h1{margin:0;font-size:15px;font-weight:600;letter-spacing:-.01em}
 .route{margin:6px 0 0;color:var(--muted);font-size:12px;word-break:break-all;line-height:1.45}
@@ -106,6 +107,7 @@ function openProgressWindow(input: { title: string; from: string; to: string; co
     // Its own in-memory session: it shows progress only, and must not open the profile's caches while the data moves.
     webPreferences: { partition: "ria-data-move", sandbox: true, contextIsolation: true, nodeIntegration: false, spellcheck: false, devTools: false },
   });
+  serveWindowFonts(window.webContents.session);
   window.webContents.on("will-navigate", event => event.preventDefault());
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   let finished = false, switching = false;
@@ -118,8 +120,14 @@ function openProgressWindow(input: { title: string; from: string; to: string; co
       void window.webContents.executeJavaScript(`window.showCancelling(${JSON.stringify(phaseText("cancelling"))})`).catch(() => {});
     }
   });
-  window.once("ready-to-show", () => window.show());
-  void window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(progressPage(input.title, input.from, input.to))}`);
+  window.webContents.once("did-finish-load", () => {
+    const show = () => { if (!window.isDestroyed()) window.show(); };
+    void window.webContents.executeJavaScript("document.fonts.ready.then(() => true)").then(show, show);
+  });
+  const source = `data:text/html;charset=utf-8,${encodeURIComponent(progressPage(input.title, input.from, input.to))}`;
+  void window.loadURL(source).catch(error => {
+    if (!finished) console.warn("Could not load the move progress window", error.code);
+  });
   return {
     update(progress: MoveProgress) {
       if (window.isDestroyed() || input.controller.signal.aborted) return;

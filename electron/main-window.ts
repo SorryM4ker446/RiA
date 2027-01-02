@@ -55,7 +55,7 @@ export async function createMainWindow(initialPath: string, animateStartup = fal
   * place the window off-screen with no way to drag it back.
   */
   const savedBounds = !smokeTest ? await runtime.settingsStore?.getView().then((view) => view.windowBounds).catch(() => null) : null;
-  if (runtime.isQuitting) throw new Error("The application is quitting.");
+  if (runtime.isQuitting || runtime.updateWindow) throw new Error("The workspace is no longer available.");
   const usableBounds = savedBounds && isBoundsOnAScreen(savedBounds) ? savedBounds : null;
 
   const window = new BrowserWindow({

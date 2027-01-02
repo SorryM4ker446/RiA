@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { beginDesktopShutdown } from "../../electron/desktop-shutdown";
-import { reserveDesktopHandoff, DesktopBusy } from "../../electron/desktop-handoff";
+import { pauseForRequiredUpdate, reserveDesktopHandoff, DesktopBusy } from "../../electron/desktop-handoff";
 import type { runtime as desktopState } from "../../electron/runtime-state";
 
 const { outputText } = ts.transpileModule(readFileSync(new URL("../../electron/local-service.ts", import.meta.url), "utf8"), {
@@ -19,7 +19,7 @@ function fixture(navigate: (url: string) => Promise<void>, launch?: (signal: Abo
   });
   const poller = (name: string) => ({ start: () => calls.push("start " + name), stop: async () => { calls.push("stop " + name); } });
   const runtime = {
-    settingsStore: { getServerEnvironment: async () => ({}) },
+    settingsStore: { getServerEnvironment: async () => ({}), getLocale: () => "en-US" },
     desktopPaths: {}, logger: { info() {}, warn() {}, error() {} }, isQuitting: false, nextServer: service("old"),
     mainWindow: { isDestroyed: () => false, loadURL: navigate, webContents: { stop: () => calls.push("abort navigation") } },
     reminderPoller: poller("polling"), conversationAlerts: poller("alerts"), restartInProgress: null, pendingServer: null,
@@ -125,6 +125,28 @@ test("quit joins a cold launch and a late replacement, without adopting the new 
   }
 });
 
+test("a required update interrupts a restart without adopting a new service or leaving a child", async () => {
+  for (const during of ["stop", "launch"]) {
+    let reached!: () => void, finish!: () => void;
+    const ready = new Promise<void>(resolve => { reached = resolve; });
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    const blocked = async () => { reached(); await gate; };
+    const desktop = fixture(async () => {}, during === "launch" ? blocked : undefined);
+    if (during === "stop") desktop.runtime.nextServer!.stop = blocked;
+    const replacement = desktop.restartLocalService();
+    await ready;
+    desktop.runtime.updateWindow = {} as NonNullable<typeof desktop.runtime.updateWindow>;
+    desktop.runtime.restartAbort!.abort();
+    finish();
+    await replacement;
+    await desktop.restartLocalService();
+    assert.equal(desktop.calls.filter(call => call === "launch").length, during === "launch" ? 1 : 0);
+    assert.equal(desktop.calls.includes("stop new"), during === "launch");
+    assert.equal(desktop.runtime.nextServer, null);
+    assert.equal(desktop.runtime.pendingServer, null);
+  }
+});
+
 test("moves reserve before validation, block other transitions and release on failure", async () => {
   const state = { nextServer: {}, handoff: null } as unknown as typeof desktopState;
   const move = reserveDesktopHandoff(state, "move");
@@ -137,4 +159,69 @@ test("moves reserve before validation, block other transitions and release on fa
   assert.throws(install.assertCurrent, DesktopBusy);
   install.release();
   assert.throws(() => reserveDesktopHandoff(state, "move"), DesktopBusy);
+});
+
+test("only required updates can reserve startup without a service", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => assert.fail());
+  let minimumSupportedVersion: string | null = null;
+  const state = { nextServer: null, updateService: { getState: () => ({ minimumSupportedVersion }) } } as unknown as typeof desktopState;
+  await pauseForRequiredUpdate(state);
+  assert.throws(() => reserveDesktopHandoff(state, "update"), DesktopBusy);
+  minimumSupportedVersion = "1.5.0";
+  for (const kind of ["move", "settings"] as const) assert.throws(() => reserveDesktopHandoff(state, kind), DesktopBusy);
+  const install = reserveDesktopHandoff(state, "update");
+  await install.acquire();
+  install.assertCurrent();
+  assert.throws(() => reserveDesktopHandoff(state, "update"), DesktopBusy);
+  state.pendingServer = {} as NonNullable<typeof state.pendingServer>;
+  assert.throws(install.assertCurrent, DesktopBusy);
+  install.release();
+  assert.throws(() => reserveDesktopHandoff(state, "update"), DesktopBusy);
+  state.pendingServer = null;
+  const retry = reserveDesktopHandoff(state, "update");
+  state.isQuitting = true;
+  await assert.rejects(retry.acquire(), DesktopBusy);
+  retry.release();
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("a required update prevents pending settings changes and data moves from committing", async () => {
+  for (const kind of ["settings", "move"] as const) {
+    const { runtime } = fixture(async () => {});
+    const prior = reserveDesktopHandoff(runtime, kind);
+    runtime.updateWindow = {} as NonNullable<typeof runtime.updateWindow>;
+    assert.throws(prior.assertCurrent, DesktopBusy);
+    await assert.rejects(prior.acquire(), DesktopBusy);
+    prior.release();
+    assert.throws(() => reserveDesktopHandoff(runtime, kind), DesktopBusy);
+    reserveDesktopHandoff(runtime, "update").release();
+  }
+});
+
+test("required update admission closes only on acknowledgement from the same service", async t => {
+  const { runtime } = fixture(async () => {});
+  runtime.desktopSessionToken = "test-session";
+  runtime.desktopHandoffToken = "test-handoff";
+  const server = runtime.nextServer!;
+  let status = 204;
+  let replaced = false;
+  const fetch = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(url, server.origin + "/api/desktop/handoff");
+    assert.equal(init.method, "POST");
+    assert.equal(init.redirect, "error");
+    assert.ok(init.signal);
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get("origin"), server.origin);
+    assert.equal(headers.get("cookie"), "desktop_session=" + runtime.desktopSessionToken);
+    assert.equal(headers.get("X-RiA-Desktop-Handoff"), runtime.desktopHandoffToken);
+    assert.equal(headers.get("X-RiA-Desktop-Action"), "required-update");
+    if (replaced) runtime.nextServer = { ...server };
+    return new Response(null, { status });
+  });
+  await pauseForRequiredUpdate(runtime);
+  assert.equal(fetch.mock.callCount(), 1);
+  for (status of [403, 409, 200]) await assert.rejects(pauseForRequiredUpdate(runtime), DesktopBusy);
+  status = 204;
+  replaced = true;
+  await assert.rejects(pauseForRequiredUpdate(runtime), DesktopBusy);
 });

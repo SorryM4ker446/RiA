@@ -9,11 +9,23 @@ import type { NextRequest } from "next/server";
 
 type Job = "title" | "terminal" | "subagent" | "reports" | "index" | "folders" | "ocr" | "checkpoints" | "scheduler";
 type Context = { requestId: string; workspaceId?: string };
-const state = globalThis as typeof globalThis & { dataOperations?: { active: number; jobs: Map<Job, number>; exclusive: Set<() => void> | null; context: AsyncLocalStorage<Context> } };
-const operations = state.dataOperations ??= { active: 0, jobs: new Map<Job, number>(), exclusive: null, context: new AsyncLocalStorage<Context>() };
+const state = globalThis as typeof globalThis & { dataOperations?: { updateRequired: boolean; active: number; jobs: Map<Job, number>; exclusive: Set<() => void> | null; context: AsyncLocalStorage<Context> } };
+const operations = state.dataOperations ??= { updateRequired: false, active: 0, jobs: new Map<Job, number>(), exclusive: null, context: new AsyncLocalStorage<Context>() };
+
+/** This service cannot reopen after a required update. Existing leases still
+ * count toward the installer's exclusive handoff, including streaming replies. */
+export function pauseForRequiredUpdate() {
+  operations.updateRequired = true;
+}
+
+function assertAcceptingWork() {
+  if (operations.updateRequired) throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("server.desktop.requiredUpdate") });
+}
+
 export const dataRequestContext = () => operations.context.getStore();
 export function identifyDataOperation(workspaceId: string) { const context = dataRequestContext(); if (context) context.workspaceId = workspaceId; }
 export function retainDataOperation(kind?: Job) {
+  assertAcceptingWork();
   if (operations.exclusive) throw new ApiError({ code: "SERVICE_UNAVAILABLE", message: t("lib.server.backupRestoreBusy") });
   operations.active++;
   if (kind) operations.jobs.set(kind, (operations.jobs.get(kind) ?? 0) + 1);
@@ -69,7 +81,8 @@ export function protectDataOperation<Args extends [NextRequest, ...unknown[]]>(h
 
 // Backup endpoints authenticate before reading their body. An earlier
 // restore may have committed by the time the body arrives.
-export function exclusiveWorkspaceRequest<T>(request: NextRequest, operation: () => Promise<T>) {
+export async function exclusiveWorkspaceRequest<T>(request: NextRequest, operation: () => Promise<T>) {
+  assertAcceptingWork();
   return exclusiveDataOperation(async () => {
     await checkWorkspaceVersion(request);
     request.signal.throwIfAborted();
@@ -103,6 +116,7 @@ export async function availableWorkspaceVersion(signal?: AbortSignal) {
 // Maintenance that starts from a fresh database query can be coalesced
 // across an exclusive operation. Never enqueue a captured write or old job.
 export function deferMaintenance(rescan: () => void) {
+  if (operations.updateRequired) return true;
   if (!operations.exclusive) return false;
   operations.exclusive.add(rescan);
   return true;

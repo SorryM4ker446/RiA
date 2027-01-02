@@ -44,13 +44,16 @@ export function resolveDataRoot(input: Pick<ResolveDesktopPathsInput, "isPackage
       : join(projectRoot, ".desktop-data", "dev");
 }
 
+/** Startup windows need bundled assets before the data directory can be opened. */
+export function resolveRuntimeDirectory(input: Pick<ResolveDesktopPathsInput, "isPackaged" | "resourcesPath" | "compiledDirectory" | "projectRootOverride" | "runtimeDirectoryOverride">) {
+  if (input.runtimeDirectoryOverride) return resolve(input.runtimeDirectoryOverride);
+  const root = input.isPackaged ? input.resourcesPath : input.projectRootOverride || join(input.compiledDirectory, "..");
+  return resolve(root, ".desktop-runtime");
+}
+
 export function resolveDesktopPaths(input: ResolveDesktopPathsInput): DesktopPaths {
   const projectRoot = resolve(input.projectRootOverride || join(input.compiledDirectory, ".."));
-  const runtimeDirectory = input.runtimeDirectoryOverride
-    ? resolve(input.runtimeDirectoryOverride)
-    : input.isPackaged
-      ? join(input.resourcesPath, ".desktop-runtime")
-      : join(projectRoot, ".desktop-runtime");
+  const runtimeDirectory = resolveRuntimeDirectory(input);
   const dataRoot = resolveDataRoot(input);
   const logsDirectory = join(dataRoot, "logs");
   const backupsDirectory = join(dataRoot, "backups");
