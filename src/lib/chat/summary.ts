@@ -4,6 +4,7 @@ import { historicalText } from "@/lib/chat/context";
 import { appliedInstructions } from "./steering";
 import { userStatements } from "./user-statements";
 import { deliveryNote } from "./finish-reason";
+import { savedAnswerText } from "@/lib/ai/answer-text";
 import { decodePersistedUserMessage, decodePersistedAssistantToolMessage, type PersistedAssistantToolItem } from "@/lib/ai/ui-message";
 import { decodeMediaMessage } from "@/lib/media/message-codec";
 import { db } from "@/db";
@@ -246,7 +247,7 @@ export function describeSummaryCoverage(params: { upToMessageId: string | null }
   return params.upToMessageId ? t("chat.summary.coverage") : t("chat.summary.none");
 }
 
-function summaryRecord(message: { id: string; role: string; content: string }, folded: Set<string>, recordCharacters: number,
+function summaryRecord(message: { id: string; role: string; content: string; status: string }, folded: Set<string>, recordCharacters: number,
   toolCalls: PersistedAssistantToolItem[]) {
   const pictures = messageImages(message.id, message.content).map(image => `[Saved picture: ${image.name ?? image.source}, media id: ${image.mediaId}]`);
   const user = message.role === "user" && decodePersistedUserMessage(message.content);
@@ -262,8 +263,11 @@ function summaryRecord(message: { id: string; role: string; content: string }, f
     toolCalls.push(...added);
     const updates = appliedInstructions(assistant.steering).map((text, index) =>
       `user: [messageId ${message.id}, appliedUserUpdate ${index + 1}] ${text}\n`).join("");
+    const { full, earlier, body } = savedAnswerText(assistant);
+    const text = message.status === "success" && assistant.completion?.delivery === "reported" && earlier.trim() && body.trim()
+      ? `[Earlier assistant output]\n${earlier}\n[Final answer]\n${body}` : full;
     return updates + label + historicalText({ id: message.id, role: "assistant", parts: [
-      { type: "text", text: [deliveryNote(assistant.completion), assistant.text].filter(Boolean).join("\n") },
+      { type: "text", text: [deliveryNote(assistant.completion), text].filter(Boolean).join("\n") },
       ...added.map(tool => ({ type: `tool-${tool.toolName}`, toolCallId: tool.toolCallId, state: tool.state,
         input: tool.input, output: tool.output, errorText: tool.errorText, approval: tool.approval,
       })),

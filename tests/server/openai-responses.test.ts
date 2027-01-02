@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, test, type TestContext } from "node:test";
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
-import { generateText, stepCountIs, streamText, tool, type ModelMessage, type UIMessage } from "ai";
+import { generateText, readUIMessageStream, stepCountIs, streamText, tool, type ModelMessage, type UIMessage } from "ai";
 import { z } from "zod";
 import { createTestDatabase } from "../helpers/database";
 import { testPng } from "../helpers/model-provider";
@@ -41,7 +41,7 @@ const brokenEndings = ["incomplete", "incomplete-without-reason", "duplicate", "
   "conflicting-item-id", "conflicting-arguments"] as const;
 type Ending = "completed" | typeof brokenEndings[number];
 
-function textEvents(item: typeof preamble, output_index: number) {
+function textEvents(item: Omit<typeof preamble, "phase"> & { phase?: string }, output_index: number) {
   return [
     { type: "response.output_item.added", output_index, item: { ...item, status: "in_progress", content: [] } },
     { type: "response.output_text.delta", output_index, item_id: item.id, delta: item.content[0].text },
@@ -368,7 +368,11 @@ test("a reply without tools keeps commentary and answer phases on the next reque
     content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: steps[0].text!, steps, tools: [] }),
   } });
   const [display] = mapStoredMessagesToUI([row]).uiMessages;
-  assert.doesNotMatch(JSON.stringify(display), /textPhases|riaReasoning|openai-responses|commentary|final_answer/);
+  assert.doesNotMatch(JSON.stringify(display), /textPhases|riaReasoning|openai-responses|responseId|connectionTag/);
+  const boundary = preamble.content[0].text.length;
+  assert.deepEqual((display.metadata as { steps: unknown[] }).steps, [{ calls: [], text: steps[0].text, phases: [
+    { phase: "commentary", start: 0, end: boundary }, { phase: "final_answer", start: boundary, end: steps[0].text!.length },
+  ] }]);
   const { modelMessages } = await prepareModelContext(await parseChatRequest({ chatId: chat.id, model: ref, messages: [
     { id: "q", role: "user", parts: [{ type: "text", text: "Check." }] }, display,
     { id: "next", role: "user", parts: [{ type: "text", text: "Continue." }] },
@@ -377,6 +381,106 @@ test("a reply without tools keeps commentary and answer phases on the next reque
   const input: { role?: string; content?: { text: string }[]; phase?: string }[] = JSON.parse(requests[0]).input;
   assert.deepEqual(input.filter(item => item.role === "assistant").map(item => [item.content?.[0].text, item.phase]),
     [preamble, answer].map(item => [item.content[0].text, item.phase]));
+});
+
+test("a Responses continuation keeps interleaved text and phases on their own items in start order", async t => {
+  const requests = await configure(t, step => {
+    if (step > 1) return eventStream(step);
+    const head = response(step, ref.modelId);
+    const [first, delta, close] = textEvents(preamble, 0);
+    const [second, more, end] = textEvents(answer, 1);
+    const empty = textEvents({ ...answer, id: "unused", content: [{ ...answer.content[0], text: "" }] }, 2);
+    const events = [
+      { type: "response.created", response: { ...head, output: [], status: "in_progress", usage: null } },
+      first, second, more, delta, close, end, ...empty,
+      { type: "response.incomplete", response: { ...head, status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } },
+    ];
+    return new Response(events.map(event => "data: " + JSON.stringify(event) + "\n\n").join(""),
+      { headers: { "content-type": "text/event-stream" } });
+  });
+  const result = streamText({ model: getChatModel(ref), prompt: "Continue.", maxRetries: 0 });
+  await result.consumeStream();
+  assert.equal(requests.length, 2);
+  const turns = JSON.parse(requests[1]).input.filter((item: { role?: string }) => item.role === "assistant");
+  assert.deepEqual(turns, [preamble, answer].map(item => ({
+    role: "assistant", phase: item.phase, content: [{ type: "output_text", text: item.content[0].text }],
+  })));
+});
+
+for (const late of [false, true]) test(`Responses keeps tool previews and approvals with a ${late ? "terminal-only" : "missing"} phase`, async t => {
+  const { replyPresentation } = await import("@/features/chat/reply-presentation");
+  const { finalStepText } = await import("@/lib/ai/answer-text");
+  const { stepsOfMessage } = await import("@/lib/ai/ui-message");
+  const requests = await configure(t, step => {
+    const head = response(step, ref.modelId);
+    const events = [
+      { type: "response.created", response: { ...head, output: [], status: "in_progress", usage: null } },
+      ...textEvents({ ...preamble, phase: undefined }, 0),
+      { type: "response.output_item.added", output_index: 1, item: { ...call, arguments: "", status: "in_progress" } },
+      { type: "response.function_call_arguments.delta", output_index: 1, item_id: call.id, delta: call.arguments },
+      { type: "response.output_item.done", output_index: 1, item: call },
+      { type: "response.completed", response: { ...head, output: [late ? preamble : { ...preamble, phase: undefined }, call] } },
+    ];
+    return new Response(events.map(event => "data: " + JSON.stringify(event) + "\n\n").join(""),
+      { headers: { "content-type": "text/event-stream" } });
+  });
+  let executed = false;
+  const result = streamText({ model: getChatModel(ref), prompt: "Check.", maxRetries: 0,
+    tools: { inspect: tool({ inputSchema: z.object({ page: z.number() }), needsApproval: true,
+      execute: async () => { executed = true; return "ok"; } }) },
+  });
+  let reply: UIMessage | undefined, writing = false, preview = false;
+  for await (const message of readUIMessageStream({ stream: result.toUIMessageStream() })) {
+    const live = replyPresentation(message, "streaming");
+    writing ||= live.writing;
+    if (message.parts.some(part => part.type === "tool-inspect" && part.state === "input-streaming")) {
+      preview = true;
+      assert.equal(live.writing, false);
+    }
+    reply = message;
+  }
+  assert.ok(writing && preview && reply);
+  assert.equal(executed, false);
+  assert.equal(requests.length, 1);
+  assert.ok(replyPresentation(reply, "ready").waitingFor);
+  const [step] = await result.steps;
+  assert.equal(finalStepText(step.content), late ? "" : preamble.content[0].text);
+  const metadata = late ? { riaDisplay: { phase: "commentary" } } : undefined;
+  assert.deepEqual(step.content.find(part => part.type === "text")?.providerMetadata, metadata);
+  assert.deepEqual(reply.parts.find(part => part.type === "text")?.providerMetadata, metadata);
+  const [saved] = stepsOfMessage(reply.parts)!;
+  assert.equal(saved.textPhases, undefined);
+  assert.deepEqual(saved.phases, late ? [{ phase: "commentary", start: 0, end: preamble.content[0].text.length }] : undefined);
+  assert.deepEqual(saved.calls, [call.call_id]);
+});
+
+test("a late phase on a continuation does not relabel the previous response's unmarked prefix", async t => {
+  const { stepsOfMessage } = await import("@/lib/ai/ui-message");
+  const { displaySteps } = await import("@/lib/ai/message-steps");
+  const prefix = "Halfway. ";
+  const requests = await configure(t, step => {
+    const head = response(step, ref.modelId);
+    const message = { ...answer, ...(step === 1 && { phase: undefined, content: [{ ...answer.content[0], text: prefix }] }) };
+    const events = [
+      { type: "response.created", response: { ...head, output: [], status: "in_progress", usage: null } },
+      { type: "response.output_item.added", output_index: 0, item: { ...message, phase: undefined, status: "in_progress", content: [] } },
+      { type: "response.output_text.delta", output_index: 0, item_id: message.id, delta: message.content[0].text },
+      { type: "response.output_item.done", output_index: 0, item: message },
+      step === 1 ? { type: "response.incomplete", response: { ...head, output: [message], status: "incomplete",
+        incomplete_details: { reason: "max_output_tokens" } } } : { type: "response.completed", response: { ...head, output: [message] } },
+    ];
+    return new Response(events.map(event => "data: " + JSON.stringify(event) + "\n\n").join(""),
+      { headers: { "content-type": "text/event-stream" } });
+  });
+  const result = streamText({ model: getChatModel(ref), prompt: "Continue.", maxRetries: 0 });
+  let reply: UIMessage | undefined;
+  for await (const message of readUIMessageStream({ stream: result.toUIMessageStream() })) reply = message;
+  assert.ok(reply);
+  assert.equal(requests.length, 2);
+  assert.doesNotMatch(requests[1], /"phase"/);
+  const text = prefix + answer.content[0].text;
+  assert.deepEqual(displaySteps.parse(stepsOfMessage(reply.parts)), [{ text, calls: [],
+    phases: [{ phase: answer.phase, start: prefix.length, end: text.length }] }]);
 });
 
 test("replay keeps the order of interleaved reasoning, text and calls within one step", async () => {
@@ -435,10 +539,15 @@ test("an interrupted answer keeps prior tool steps but never replays unfinished 
   assert.equal(payload.steps?.length, 2);
   assert.equal(payload.steps[0].reasoningParts?.[0].replay?.openai?.reasoningEncryptedContent, "opaque-first");
   assert.equal(payload.steps[0].textPhases?.[0].phase, "commentary");
-  assert.doesNotMatch(row.content, /opaque-partial|rs_partial|final_answer/);
+  assert.doesNotMatch(row.content, /opaque-partial|rs_partial/);
+  assert.equal(payload.steps[1].textPhases, undefined);
+  assert.deepEqual(payload.steps[1].phases, [{ phase: "final_answer", start: 0, end: "partial output.".length }]);
   const [display] = mapStoredMessagesToUI([row]).uiMessages;
   assert.match(JSON.stringify(display), /partial output/);
-  assert.doesNotMatch(JSON.stringify(display), /opaque-first|rs_first|commentary/);
+  assert.doesNotMatch(JSON.stringify(display), /opaque-first|rs_first|textPhases|riaReasoning|responseId|connectionTag/);
+  assert.deepEqual((display.metadata as { steps: { phases: unknown[] }[] }).steps.map(step => step.phases), [
+    [{ phase: "commentary", start: 0, end: "first output.".length }], payload.steps[1].phases,
+  ]);
   const { modelMessages } = await prepareModelContext(await parseChatRequest({ chatId, model: ref, messages: [
     question, display, { id: "next", role: "user", parts: [{ type: "text", text: "Continue." }] },
   ] }));
@@ -526,7 +635,12 @@ test("stored tool steps keep exact text phases for the same model and exclude re
     }),
   } });
   const [display] = mapStoredMessagesToUI([saved]).uiMessages;
-  assert.doesNotMatch(JSON.stringify(display), /textPhases|riaReasoning|openai-responses|commentary|final_answer/);
+  assert.doesNotMatch(JSON.stringify(display), /textPhases|riaReasoning|openai-responses|responseId|connectionTag|unrelated-/);
+  assert.deepEqual((display.metadata as { steps: { phases: unknown[] }[] }).steps.map(step => step.phases), [
+    [{ phase: "commentary", start: 0, end: "Checking 🔎".length },
+      { phase: "commentary", start: "Checking 🔎 — ".length, end: steps[0].text!.length }],
+    [{ phase: "final_answer", start: 0, end: "All clear.".length }],
+  ]);
   const shorter = withSteps(display, [{ ...steps[0], text: "Edited" }]);
   assert.deepEqual(shorter.parts.filter(part => part.type === "text"), [{ type: "text", text: "Edited" }]);
   const { modelMessages } = await prepareModelContext(await parseChatRequest({

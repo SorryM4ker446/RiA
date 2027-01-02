@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { LanguageModelV3, LanguageModelV3StreamPart as Part } from "@ai-sdk/provider";
+import { finalStepText } from "@/lib/ai/answer-text";
 import { displayReasoningMetadata, reasoningKindOf } from "@/lib/chat/thinking";
 import { gatewayChatModel } from "@/lib/models/providers/gateway";
 import { getModelProvider, type ChatTransport } from "@/lib/models/providers";
 import { toolStreamGuard } from "@/lib/models/providers/tool-stream";
+import { projectReasoning, readTextPhase, reasoningOrigin, tagGeneratedReasoning, tagReasoningPart } from "@/lib/models/reasoning-replay";
 
 delete process.env.RIA_TEST_PROVIDER;
 process.env.OPENROUTER_API_KEY = "offline-router";
@@ -171,6 +173,205 @@ test("Responses completes a partial output once at its first matching snapshot, 
     assert.deepEqual(result.deltas.map(part => part.text), deltas ? ["He", "llo"] : ["Hello"]);
     assert.ok(result.deltas.every(part => part.type === "text"));
   }
+});
+
+test("Responses matches late or omitted phases to overlapping output items by id", async t => {
+  const second = { ...item, id: "msg_2" };
+  let events: unknown[];
+  t.mock.method(globalThis, "fetch", async () => sse(events));
+  for (const phase of ["commentary", undefined]) {
+    const first = { ...item, phase };
+    events = [startResponse, { ...open, item: { ...open.item, phase } },
+      { ...open, output_index: 1, item: { ...open.item, id: second.id, phase: "final_answer" } },
+      partial, close, { ...close, output_index: 1, item: second }, completed([first, second])];
+    const { stream } = await gateway("responses").doStream({ ...request, includeRawChunks: true });
+    const parts: Part[] = [];
+    await toolStreamGuard({ protocol: "responses" }).transform(stream).pipeTo(new WritableStream({
+      write(part) { parts.push(part); },
+    }));
+    assert.deepEqual(parts.flatMap(p => p.type === "finish" ? [p.finishReason.unified] : []), ["stop"]);
+    assert.deepEqual(parts.flatMap(p => p.type === "text-start" ? [p.id] : []), [item.id, second.id]);
+    assert.deepEqual(parts.flatMap(p => p.type === "text-end" ? [[p.id, p.providerMetadata?.openai?.phase]] : []),
+      [[item.id, phase], [second.id, "final_answer"]]);
+    assert.deepEqual(parts.flatMap(p => p.type === "text-delta" ? [[p.id, p.delta]] : []),
+      [[item.id, "He"], [item.id, "llo"], [second.id, "Hello"]]);
+  }
+  const final = { ...item, phase: "final_answer" };
+  events = [startResponse, open, partial, { ...close, item: final }, completed([final])];
+  const result = await output(gateway("responses"), { protocol: "responses" });
+  assert.equal(result.parts.find(p => p.type === "text-start")?.providerMetadata?.openai?.phase, undefined);
+  assert.equal(result.parts.find(p => p.type === "text-end")?.providerMetadata?.openai?.phase, "final_answer");
+  assert.equal(result.deltas.map(part => part.text).join(""), "Hello");
+});
+
+test("Responses cannot authenticate a message phase for another role", async t => {
+  let events: unknown[];
+  t.mock.method(globalThis, "fetch", async () => sse(events));
+  for (const role of ["user", "developer", "tool", undefined]) for (const first of [true, false]) {
+    const start = first ? { ...open, item: { ...open.item, role, phase: "commentary" } } : open;
+    const message = first ? item : { ...item, role, phase: "final_answer" };
+    events = [startResponse, start, partial, { ...close, item: message }, completed([message])];
+    const { deltas, parts } = await output(gateway("responses"), { protocol: "responses" }, role ? "error" : "stop");
+    assert.equal(deltas.map(part => part.text).join(""), !role ? "Hello" : first ? "" : "He");
+    if (role) assert.doesNotMatch(JSON.stringify(parts.filter(p => p.type.startsWith("text-"))), /"phase"/);
+  }
+});
+
+test("Responses rejects a contradictory text phase at either completion snapshot", async t => {
+  const commentary = { ...item, phase: "commentary" }, final = { ...item, phase: "final_answer" };
+  let events: unknown[];
+  t.mock.method(globalThis, "fetch", async () => sse(events));
+  for (const done of [commentary, final]) {
+    events = [startResponse, { ...open, item: { ...open.item, phase: "commentary" } },
+      partial, { ...close, item: done }, completed([final])];
+    const result = await output(gateway("responses"), { protocol: "responses" }, "error");
+    assert.equal(result.deltas.map(part => part.text).join(""), done === final ? "He" : "Hello");
+  }
+});
+
+test("a Responses completion can label matching text for display only after a valid finish", async t => {
+  const commentary = { ...item, phase: "commentary" };
+  const receipt = completed([commentary]);
+  const ref = { providerId: "openai", modelId } as const;
+  const origin = reasoningOrigin(ref, modelId, crypto.randomUUID())!;
+  let events: unknown[];
+  t.mock.method(globalThis, "fetch", async () => sse(events));
+  for (const [trailer, finish, phase] of [
+    [[receipt], "stop", "commentary"],
+    [[completed([{ ...item, phase: "final_answer" }])], "stop", "final_answer"],
+    [[completed([{ ...item, phase: "unknown" }])], "stop"],
+    [[completed([{ ...commentary, role: "user" }])], "stop"],
+    [[completed([{ ...commentary, content: undefined }])], "stop"],
+    [[completed([{ ...commentary, id: "foreign" }])], "error"],
+    [[completed([{ ...commentary, content: [{ ...item.content[0], text: "other" }] }])], "error"],
+    [[receipt, receipt], "error"],
+    [[close, receipt], "error"],
+    [[{ ...open, output_index: 1 }, { ...close, output_index: 1 }, completed([commentary, item])], "error"],
+    [[partial, receipt], "error"],
+  ] as const) {
+    events = [startResponse, open, partial, close, ...trailer];
+    const result = await output(gateway("responses"), { protocol: "responses" }, finish);
+    assert.equal(result.deltas.map(part => part.text).join(""), "Hello");
+    const end = result.parts.find(p => p.type === "text-end")!;
+    for (const source of [origin, undefined]) {
+      const metadata = tagReasoningPart(end, source, "responses").providerMetadata;
+      assert.deepEqual(metadata, phase ? { riaDisplay: { phase } } : undefined);
+      assert.equal(readTextPhase(metadata), undefined);
+      const prompt = projectReasoning([{ role: "assistant", content: [{ type: "text", text: "Hello", providerOptions: metadata }] }], ref, true);
+      assert.doesNotMatch(JSON.stringify(prompt), /phase|riaDisplay|openai/);
+    }
+  }
+});
+
+for (const [count, hasAnswer] of [[33, false], [70, true]] as const) test(`Responses streams ${count} identical items immediately and checks every late phase`, async t => {
+  const citation = { type: "url_citation", start_index: 0, end_index: 5, url: "https://example.org", title: "Example" };
+  const items = Array.from({ length: count }, (_, index) => ({ ...item, id: "msg_" + index,
+    content: [{ ...item.content[0], annotations: hasAnswer && index === count - 1 ? [citation] : [] }] }));
+  let send!: (part: unknown) => void, closeWire!: () => void;
+  t.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      send = event => controller.enqueue(new TextEncoder().encode("data: " + JSON.stringify(event) + "\n\n"));
+      closeWire = () => controller.close();
+      send(startResponse);
+      send({ ...open, item: { ...open.item, id: items[0].id } });
+    },
+  }), { headers: { "content-type": "text/event-stream" } }));
+  const { stream } = await gateway("responses").doStream({ ...request, includeRawChunks: true });
+  const deltas: string[] = [];
+  const ends: Extract<Part, { type: "text-end" }>[] = [];
+  const sources: string[] = [];
+  const finished = toolStreamGuard({ protocol: "responses" }).transform(stream).pipeTo(new WritableStream({
+    write(part) {
+      if (part.type === "error") throw part.error;
+      if (part.type === "text-end") ends.push(part);
+      if (part.type === "source" && part.sourceType === "url") sources.push(part.url);
+      if (part.type === "text-delta") deltas.push(part.id);
+    },
+  }));
+  for (const [output_index, entry] of items.entries()) {
+    if (output_index) send({ ...open, output_index, item: { ...open.item, id: entry.id } });
+    send({ ...partial, output_index, item_id: entry.id, delta: "Hello" });
+    if (!output_index) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.deepEqual(deltas, [entry.id]);
+    }
+    for (const annotation of entry.content[0].annotations) send({ type: "response.output_text.annotation.added",
+      item_id: entry.id, output_index, content_index: 0, annotation_index: 0, annotation });
+    send({ ...close, output_index, item: entry });
+  }
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(deltas, items.map(entry => entry.id));
+  assert.deepEqual(sources, hasAnswer ? [citation.url] : []);
+  const receipt = items.map((entry, i) => ({ ...entry, phase: hasAnswer && i === count - 1 ? "final_answer" : "commentary" }));
+  send(completed(receipt));
+  closeWire();
+  await finished;
+  assert.deepEqual(ends.map(end => end.id), items.map(entry => entry.id));
+  const content = ends.map(end => ({ type: "text", text: "Hello", providerMetadata: tagReasoningPart(end, undefined, "responses").providerMetadata }));
+  assert.equal(finalStepText(content), hasAnswer ? "Hello" : "");
+  assert.deepEqual(content.map(part => part.providerMetadata), receipt.map(({ phase }) => ({ riaDisplay: { phase } })));
+});
+
+for (const cancel of [true, false]) test(`a Responses end awaiting a receipt handles ${cancel ? "reader cancellation" : "connection loss"}`, async () => {
+  const failure = new TypeError("Connection lost");
+  const metadata = { openai: { itemId: item.id } };
+  let cut!: () => void, waiting!: () => void, cancelled = false;
+  const reading = new Promise<void>(resolve => { waiting = resolve; });
+  const source = new ReadableStream<Part>({
+    start(controller) {
+      cut = () => controller.error(failure);
+      controller.enqueue({ type: "raw", rawValue: startResponse });
+      controller.enqueue({ type: "raw", rawValue: open });
+      controller.enqueue({ type: "text-start", id: item.id, providerMetadata: metadata });
+      controller.enqueue({ type: "raw", rawValue: close });
+      controller.enqueue({ type: "text-end", id: item.id, providerMetadata: metadata });
+    },
+    pull() { waiting(); },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 });
+  const reader = toolStreamGuard({ protocol: "responses" }).transform(source).getReader();
+  assert.equal((await reader.read()).value?.type, "text-start");
+  assert.deepEqual((await reader.read()).value, { type: "text-delta", id: item.id, delta: "Hello" });
+  const next = reader.read();
+  await reading;
+  if (cancel) {
+    await reader.cancel();
+    assert.equal((await next).done, true);
+    assert.ok(cancelled);
+  } else {
+    cut();
+    assert.deepEqual((await next).value, { type: "text-end", id: item.id, providerMetadata: metadata });
+    await assert.rejects(reader.read(), error => error === failure);
+  }
+  assert.equal(source.locked, false);
+});
+
+test("a compatible Responses gateway generates display phases and retains SDK errors for unsupported values", async t => {
+  let phase = "commentary";
+  const model = gateway("responses");
+  const calls = t.mock.method(globalThis, "fetch", async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const message = { ...item, phase };
+    const receipt = completed([message]);
+    if (!JSON.parse(String(init?.body)).stream) return Response.json(receipt.response);
+    return sse([startResponse, open, partial, { ...close, item: message }, receipt]);
+  });
+  for (phase of ["commentary", "final_answer"]) {
+    const result = tagGeneratedReasoning(await model.doGenerate(request), undefined, "responses");
+    assert.deepEqual(result, [{ type: "text", text: "Hello", providerMetadata: { riaDisplay: { phase } } }]);
+  }
+  for (phase of ["partial_answer", "unrecognized"]) {
+    await assert.rejects(async () => model.doGenerate(request));
+    const { stream } = await model.doStream({ ...request, includeRawChunks: true });
+    const parts: Part[] = [];
+    await toolStreamGuard({ protocol: "responses" }).transform(stream).pipeTo(new WritableStream({
+      write(part) { parts.push(part); },
+    }));
+    assert.ok(parts.some(part => part.type === "error"));
+    assert.ok(parts.some(part => part.type === "finish" && part.finishReason.unified === "error"));
+    assert.equal(parts.some(part => part.type === "tool-call"), false);
+    assert.equal(parts.filter(part => part.type === "text-delta").map(part => part.delta).join(""), partial.delta);
+  }
+  assert.equal(calls.mock.callCount(), 6);
 });
 
 test("Responses rejects conflicting, foreign and unclosed output without displaying a foreign delta", async t => {

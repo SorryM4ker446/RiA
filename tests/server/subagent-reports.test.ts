@@ -351,6 +351,28 @@ test("a stop delivered during report persistence cannot claim it cancelled the c
   assert.equal((await readSubagent(chatId, child.id))?.status, "done");
 });
 
+test("a child report excludes progress from the same step and cannot succeed on progress alone", async t => {
+  const { id: chatId } = await db.chat.create({ data: { title: "Report body" } });
+  let calls = 0;
+  t.mock.method(languageModel, "doGenerate", async (): Promise<LanguageModelV3GenerateResult> => {
+    const content: LanguageModelV3GenerateResult["content"] = [
+      { type: "text", text: "Checking the index.", providerMetadata: { riaDisplay: { phase: "commentary" } } },
+    ];
+    calls++;
+    if (calls === 1) content.push({ type: "text", text: "  Index ready. ", providerMetadata: { riaDisplay: { phase: "final_answer" } } });
+    return { content, finishReason: { unified: "stop", raw: "stop" }, warnings: [],
+      usage: { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 5, text: 5, reasoning: 0 } } };
+  });
+  for (const report of ["Index ready.", ""]) {
+    const child = await startSubagent({ chatId, title: "Review", task: "Check", background: false,
+      modelRef: CHAT_MODEL_REF, parentToolCallId: crypto.randomUUID(), userText: [] });
+    const outcome = await child.outcome;
+    assert.deepEqual([outcome.status, outcome.report, outcome.error], report ? ["done", report, undefined] : ["failed", "", "empty-report"]);
+    assert.equal((await readSubagent(chatId, child.id))?.report, report || null);
+  }
+  assert.equal(calls, 2);
+});
+
 for (const [reason, text, error] of [
   ["length", "The first part", "output-limit"],
   ["content-filter", "Visible excerpt", "content-filter"],

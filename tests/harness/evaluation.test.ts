@@ -130,6 +130,22 @@ test("a submitted answer uses only its linked runs, even past the latest run pag
   assert.throws(() => readTurn(database, { chatId: "chat", id: "mismatched" }), /missing execution/);
 });
 
+test("evaluation retains progress for strict format checks and scores only the answer body", () => {
+  for (const [id, body] of [["phased", "T-94"], ["progress-only", ""]]) {
+    const progress = "Checking T-28." + (body ? "\n\n" : "");
+    const text = progress + body;
+    message.run(id, id, "user", "Return one code.");
+    message.run(id + "-answer", id + "-answer", "assistant", encodePersistedAssistantToolMessage({
+      type: "assistant-tool-message", text, tools: [], completion: { delivery: body ? "reported" : "incomplete" },
+      steps: [{ calls: [], text, phases: [{ phase: "commentary", start: 0, end: progress.length },
+        ...(body ? [{ phase: "final_answer" as const, start: progress.length, end: text.length }] : [])] }],
+    }));
+    const turn = readTurn(database, { chatId: "chat", id });
+    assert.equal(turn.answer, text);
+    assert.equal(turn.finalAnswer, body);
+  }
+});
+
 test("a missing answer cannot borrow another failure or its cost from the same chat", async () => {
   const file = process.env.RIA_EVAL_OUT = resolve(database, "../missing.jsonl");
   await assert.rejects(measure(database, "sample/missing/0/0", "missing", 1, async () => {

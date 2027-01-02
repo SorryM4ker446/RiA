@@ -579,7 +579,8 @@ test("portable restore keeps public reasoning and tool order without trusting im
       { calls: ["lookup"], reasoning: "First", text: "Progress.", order: [9, "reasoning", "call"],
         reasoningParts: [{ text: "First", replay }], toolReasoning: [{ id: "lookup", replay }],
         textPhases: [{ start: 0, end: 9, phase: "commentary", origin }] },
-      { calls: [], reasoning: "Second", text: "Answer.", reasoningParts: [{ text: "Second", replay }] },
+      { calls: [], reasoning: "Second", text: "Answer.", reasoningParts: [{ text: "Second", replay }],
+        phases: [{ start: 0, end: 7, phase: "final_answer", signature: "private-signature" }] },
     ],
   };
   const messages = [[item], [null, item]].map(tools => ({ role: "assistant" as const,
@@ -593,8 +594,12 @@ test("portable restore keeps public reasoning and tool order without trusting im
   const restored = await db.message.findMany({ where: { role: "assistant" } });
   assert.equal(restored.length, 2);
   for (const row of restored) {
-    assert.doesNotMatch(row.content, /private-cipher|rs_import|openai-responses-v1|commentary/);
+    assert.doesNotMatch(row.content, /private-cipher|rs_import|openai-responses-v1|private-signature|responseId/);
     const saved = decodePersistedAssistantToolMessage(row.content)!;
+    assert.deepEqual(saved.steps?.map(step => step.phases), [
+      [{ phase: "commentary", start: 0, end: 9 }], [{ phase: "final_answer", start: 0, end: 7 }],
+    ]);
+    assert.ok(saved.steps?.every(step => !step.textPhases));
     assert.deepEqual(saved.tools[0].output, output);
     assert.deepEqual(saved.thinking, thinking);
     const [display] = mapStoredMessagesToUI([row]).uiMessages;

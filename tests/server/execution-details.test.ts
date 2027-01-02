@@ -102,9 +102,9 @@ test("message pages, individual receipts and run links expose the same display s
   ];
   for (const row of receipts) {
     assert.equal(row.id, saved.id);
-    assert.doesNotMatch(row.content, /opaque-saved|connectionTag|rs_saved|openai-responses-v1|commentary/);
+    assert.doesNotMatch(row.content, /opaque-saved|connectionTag|rs_saved|openai-responses-v1|responseId/);
     const visible = decodePersistedAssistantToolMessage(row.content)!;
-    assert.deepEqual(visible.steps, [step]);
+    assert.deepEqual(visible.steps, [{ ...step, phases: [{ phase: "commentary", start: 0, end: 5 }] }]);
     assert.deepEqual(visible.tools[0].output, output);
     assert.equal(visible.runId, run.id);
     assert.deepEqual(mapStoredMessagesToUI([row]), mapStoredMessagesToUI([saved]));
@@ -222,6 +222,44 @@ test("approval continuations retain every server run link and display one reques
     const response = await runRoute.GET(request(`/api/conversations/${chat.id}/runs?runId=${run.id}`), { params: Promise.resolve({ id: chat.id }) });
     assert.equal((await response.json()).data.id, reply.id);
   }
+});
+
+test("an approval restores only stored display phases without altering the model's text parts", async () => {
+  const { prepareModelContext } = await import("@/lib/chat/model-context");
+  const { stepsOfMessage } = await import("@/lib/ai/ui-message");
+  const chat = await createChat({ title: "Review" });
+  const user = await db.message.create({ data: { chatId: chat.id, role: "user", content: "Schedule it." } });
+  const text = "  Checking.\nNext step. ";
+  const phases = [{ phase: "commentary" as const, start: 2, end: 11 }];
+  const pending = { toolName: "createTask", toolCallId: "task-call", state: "approval-requested",
+    input: { title: "Reviewed task", prompt: "Do it.", cron: "0 9 * * *", timeZone: "UTC" }, approval: { id: "task-approval" } };
+  const stored = await db.message.create({ data: { chatId: chat.id, role: "assistant", clientMessageId: "approval-message",
+    content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: text.trim(), tools: [pending],
+      steps: [{ calls: [pending.toolCallId], text, phases }] }) } });
+  const decision = mapStoredMessagesToUI([stored]).uiMessages[0];
+  decision.metadata = { steps: [{ calls: [pending.toolCallId], text, phases: [{ phase: "final_answer", start: 0, end: text.length }] }] };
+  Object.assign(decision.parts.find(part => "toolCallId" in part)!, { state: "approval-responded",
+    approval: { id: pending.approval.id, approved: true } });
+  const input = await readChatRequest(request("/api/chat", "POST", { chatId: chat.id, model: CHAT_MODEL_REF,
+    messages: [{ id: user.id, role: "user", parts: [{ type: "text", text: user.content }] }, decision], storedHistory: true }));
+  const { historyMessages, modelMessages } = await prepareModelContext(input);
+  assert.doesNotMatch(JSON.stringify(modelMessages), /phase|riaDisplay|riaReasoning/);
+  assert.deepEqual(modelMessages.flatMap(message => message.role === "assistant" && Array.isArray(message.content)
+    ? message.content.flatMap(part => part.type === "text" ? [part.text] : []) : []), [text]);
+  const resumed = historyMessages.at(-1)!;
+  const next = [{ type: "step-start" }, { type: "text", text: "Done." }] as const;
+  const prefix = { calls: [pending.toolCallId], text, phases };
+  // A decision alone is not a result. Only the completed call separates
+  // earlier output from the final answer on the resumed step.
+  assert.deepEqual(stepsOfMessage([...resumed.parts, ...next]),
+    [{ ...prefix, continuesText: true }, { calls: [], text: "Done." }]);
+  const completed = resumed.parts.map(part => "toolCallId" in part && part.toolCallId === pending.toolCallId
+    ? { type: "tool-createTask" as const, toolCallId: part.toolCallId, input: pending.input,
+        state: "output-available" as const, output: { created: true } } : part);
+  const steps = stepsOfMessage([...completed, ...next]);
+  assert.deepEqual(steps, [prefix, { calls: [], text: "Done." }]);
+  assert.doesNotMatch(JSON.stringify(steps), /final_answer|textPhases|riaReasoning/);
+  assert.equal((await db.message.findUniqueOrThrow({ where: { id: stored.id } })).content, stored.content);
 });
 
 async function legacyRequest() {

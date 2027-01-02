@@ -4,7 +4,7 @@ import { buildChatContext, withSteps } from "@/lib/chat/context";
 import { historyPart } from "./history-validation";
 import { replayRequestChoices } from "./invocation";
 import { historicalToolText } from "./tool-history";
-import { decodePersistedAssistantToolMessage, getLatestUserMessage } from "@/lib/ai/ui-message";
+import { decodePersistedAssistantToolMessage, getLatestUserMessage, restoreApprovalPhases, type PersistedAssistantToolMessagePayload } from "@/lib/ai/ui-message";
 import { withoutReasoningReplay } from "@/lib/models/reasoning-replay";
 import { replayForCurrentCredentials } from "@/lib/models/replay-credentials";
 import { terminalInputSchema } from "@/lib/terminal/schema";
@@ -108,6 +108,7 @@ const fromOn = (row: StoredPosition) => ({ OR: [{ createdAt: { gt: row.createdAt
  */
 async function storedConversation(chatId: string | undefined, messages: UIMessage[], options: { fillNewer: boolean; approvalResume: boolean; recovered: ReadonlySet<string>; regenerationFrom?: StoredPosition }): Promise<{
   messages: UIMessage[]; anchor: string[]; originalUser?: ReturnType<typeof getLatestUserMessage>; resumedRecords?: SteeringRecord[];
+  resumedSteps?: PersistedAssistantToolMessagePayload["steps"];
 }> {
   const restore = (message: UIMessage, content?: string) => {
     if (message.role !== "assistant") return message;
@@ -200,7 +201,8 @@ async function storedConversation(chatId: string | undefined, messages: UIMessag
   // Run history needs the original request separately from the updates
   // attached to it for model replay.
   const originalUser = options.approvalResume ? getLatestUserMessage(history) : undefined;
-  const resumedRecords = approvalRow ? decodePersistedAssistantToolMessage(approvalRow.content)?.steering : undefined;
+  const resumed = approvalRow ? decodePersistedAssistantToolMessage(approvalRow.content) : undefined;
+  const resumedRecords = resumed?.steering;
   // Keep the original turn boundary and approval tool/result pairs intact.
   // Only persisted instructions may extend the user's words on replay.
   for (let i = 1; i < history.length; i++) {
@@ -210,7 +212,7 @@ async function storedConversation(chatId: string | undefined, messages: UIMessag
     const records = approvalRow && i === history.length - 1 ? resumedRecords : decodePersistedAssistantToolMessage(row)?.steering;
     history[i - 1] = withUserUpdates(user, records);
   }
-  return { messages: history, anchor, originalUser, resumedRecords };
+  return { messages: history, anchor, originalUser, resumedRecords, resumedSteps: resumed?.steps };
 }
 
 function withUserUpdates(user: UIMessage, records?: SteeringRecord[]) {
@@ -434,7 +436,9 @@ export async function prepareModelContext(input: ChatRequest, signal?: AbortSign
   });
 
   // Preserve the same branch before adding references, request notes or excerpts.
-  return { context, modelMessages, historyAttachments, historyMessages: stored.messages,
+  const historyMessages = approvalMessage && stored.resumedSteps?.some(step => step.phases?.length)
+    ? [...stored.messages.slice(0, -1), restoreApprovalPhases(approvalMessage, stored.resumedSteps)] : stored.messages;
+  return { context, modelMessages, historyAttachments, historyMessages,
     originalUser: stored.originalUser, resumedRecords: stored.resumedRecords };
 }
 /**

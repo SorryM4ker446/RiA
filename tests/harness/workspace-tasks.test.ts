@@ -16,7 +16,7 @@ function turn(body: unknown, operations: Pick<Call, "toolName" | "output">[], de
   const calls = operations.map((op, i) => ({ ...op, toolCallId: String(i), state: "output-available" }));
   const steps = calls.map(op => ({ ...op, state: "done" }));
   const savedContent = encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: answer, tools: calls,
-    steps: calls.map(call => ({ calls: [call.toolCallId] })),
+    steps: [...calls.map(call => ({ calls: [call.toolCallId] })), { calls: [], text: answer }],
     completion: { delivery, offeredTools: [] } });
   return { answer, finalAnswer: answer, calls, steps, savedContent, runIds: new Set(), tools: steps.map(step => step.toolName) };
 }

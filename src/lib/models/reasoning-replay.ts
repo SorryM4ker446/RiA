@@ -94,9 +94,17 @@ export function reasoningOrigin(ref: ModelRef, responseModelId: string, response
 export function tagReasoningPart<T extends LanguageModelV3StreamPart | LanguageModelV3Content>(
   part: T, origin?: ReasoningOrigin, protocol?: GatewayProtocol,
 ): T {
-  if ((part.type === "text" || part.type === "text-start" || part.type === "text-end") && part.providerMetadata?.openai) {
+  if ((part.type === "text" || part.type === "text-start" || part.type === "text-delta" || part.type === "text-end") && part.providerMetadata) {
     const phase = origin && readTextPhase({ ...part.providerMetadata, riaReasoning: origin });
-    return { ...part, providerMetadata: phase ? textPhaseMetadata(phase) : withoutReasoningReplay(part.providerMetadata) };
+    if (phase) return { ...part, providerMetadata: textPhaseMetadata(phase) };
+    // A compatible Responses gateway can supply a display label without
+    // identifying a provider whose native history RiA can safely resume.
+    // The adapter can recover a display label from the final snapshot.
+    // The SDK did not decode that label, so it cannot carry an origin.
+    const reported = part.providerMetadata.openai?.phase
+      ?? (part.type === "text-end" && part.providerMetadata.openai?.itemId === part.id ? part.providerMetadata.riaDisplay?.phase : undefined);
+    const label = protocol === "responses" && reported != null && textPhaseSchema.shape.phase.safeParse(reported).data;
+    return { ...part, providerMetadata: label ? { riaDisplay: { phase: label } } : withoutReasoningReplay(part.providerMetadata) };
   }
   if (part.type !== "reasoning" && part.type !== "reasoning-start" && part.type !== "reasoning-delta" && part.type !== "reasoning-end"
     && !(part.type === "tool-call" && part.providerMetadata?.openrouter?.reasoning_details)) return part;
@@ -154,6 +162,11 @@ export function withoutReasoningReplay(options?: SharedV3ProviderOptions, keepDe
   // Responses item IDs and ciphertext must come from a validated reasoning
   // part. Discard references attached to text, tools or untrusted UI history.
   const { riaReasoning: _origin, openai: _openai, ...rest } = options;
+  if (rest.riaDisplay?.phase !== undefined) {
+    const { phase: _phase, ...display } = rest.riaDisplay;
+    if (Object.keys(display).length) rest.riaDisplay = display;
+    else delete rest.riaDisplay;
+  }
   // The Messages adapter alone keeps verified blocks for its next tool
   // step. Keep them out of SDK step history as well as persisted messages.
   if (rest.anthropic?.signature !== undefined || rest.anthropic?.redactedData !== undefined) {

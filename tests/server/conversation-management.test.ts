@@ -224,6 +224,32 @@ test("exports include complete ordered text and safe references without binary, 
   assert.equal((await routes.export.GET(request(`/${chat.id}/export?format=xml`), context(chat.id))).status, 400);
 });
 
+test("text exports preserve earlier output and the position of applied instructions without replay metadata", async () => {
+  const chat = await create();
+  const first = "Checking 👩‍🔬.";
+  const final = "## Answer";
+  const applied = "Different scope\n```\n<script>";
+  const content = ASSISTANT_TOOL_MESSAGE_PREFIX + JSON.stringify({ type: "assistant-tool-message", text: first + final,
+    tools: [], steps: [
+      { calls: [], text: first, phases: [{ start: 0, end: first.length, phase: "commentary" }],
+        reasoningParts: [{ text: "private-thought" }] },
+      { calls: [], text: final },
+    ],
+    steering: [
+      { id: randomUUID(), state: "applied", text: applied, textOffset: first.length, started: ["private-tool"] },
+      { id: randomUUID(), state: "expired", text: "unused-update", started: [] },
+    ],
+  });
+  await db.message.create({ data: { chatId: chat.id, role: "assistant", content } });
+  const json = await (await routes.export.GET(request(`/${chat.id}/export?format=json`), context(chat.id))).json();
+  assert.equal(json.messages[0].text, first + final);
+  assert.deepEqual(json.messages[0].updates, [{ text: applied, textOffset: first.length }]);
+  const markdown = await (await routes.export.GET(request(`/${chat.id}/export?format=markdown`), context(chat.id))).text();
+  assert.ok(markdown.includes("````text\n" + applied + "\n````"));
+  assert.ok(markdown.includes(first) && markdown.indexOf(first) < markdown.indexOf(applied) && markdown.indexOf(applied) < markdown.indexOf(final));
+  for (const text of [JSON.stringify(json), markdown]) assert.doesNotMatch(text, /private-thought|private-tool|unused-update|commentary/);
+});
+
 test("export refuses oversized histories instead of silently truncating them", async () => {
   const chat = await create();
   await db.message.createMany({ data: Array.from({ length: 5001 }, (_, i) => ({ chatId: chat.id, role: "user", content: `Line ${i}` })) });

@@ -3,7 +3,7 @@ import { historicalToolText, historyTextExcerpt, previousToolPart } from "./tool
 import { readMessageNotice } from "./invocation-schema";
 import { restoreSummaryParts } from "./thinking";
 import { estimateTextTokens } from "@/lib/models/context-budget";
-import { displaySteps, type PersistedStep } from "@/lib/ai/message-steps";
+import { displaySteps, splitsSurrogatePair, type PersistedStep } from "@/lib/ai/message-steps";
 import { currentToolId } from "@/tools/legacy-names";
 import { isTerminalOutputTool, terminalResultForModel } from "@/lib/terminal/model-output";
 import { projectInstructionReadReference, readEvidence, readEvidenceReference } from "./tool-read-evidence";
@@ -166,7 +166,8 @@ function stepTextParts({ text, textPhases }: PersistedStep): UIMessage["parts"] 
   let position = 0;
   for (const span of textPhases ?? []) {
     // If the original boundaries are unavailable, replay the text unmarked.
-    if (span.start < position || span.end <= span.start || span.end > text.length) return [{ type: "text", text }];
+    if (span.start < position || span.end <= span.start || span.end > text.length ||
+      splitsSurrogatePair(text, span.start) || splitsSurrogatePair(text, span.end)) return [{ type: "text", text }];
     if (position < span.start) parts.push({ type: "text", text: text.slice(position, span.start) });
     parts.push({ type: "text", text: text.slice(span.start, span.end), providerMetadata: textPhaseMetadata(span) });
     position = span.end;
@@ -190,7 +191,7 @@ function orderedStepParts(step: PersistedStep, reasoning: UIMessage["parts"], ca
       const part = calls[call++];
       if (part) parts.push(part);
     } else {
-      if (item <= start || item > text.length) return;
+      if (item <= start || item > text.length || splitsSurrogatePair(text, item)) return;
       const span = step.textPhases?.[phase];
       const value = text.slice(start, item);
       if (span && span.start < item) {
@@ -210,6 +211,14 @@ export function withSteps(message: UIMessage, savedSteps?: PersistedStep[]): UIM
   if (!savedSteps && (!display || message.parts.some(part => part.type === "step-start"))) return message;
   const steps: PersistedStep[] | undefined = savedSteps ?? displaySteps.safeParse(display).data;
   if (!steps?.length) return message;
+  // If the step boundaries themselves split a character, keep the
+  // original, unsegmented reply and its calls together.
+  let tail = "";
+  for (const { text } of steps) {
+    if (!text) continue;
+    if (tail && splitsSurrogatePair(tail + text[0], 1)) return message;
+    tail = text.slice(-1);
+  }
   const calls = new Map(message.parts.flatMap(part => "toolCallId" in part && typeof part.toolCallId === "string" ? [[part.toolCallId, part] as const] : []));
   const parts = steps.flatMap((step, index): UIMessage["parts"] => {
     const reasoning = savedSteps && step.reasoningParts ? step.reasoningParts.map(part => ({ type: "reasoning" as const, text: part.text,

@@ -7,6 +7,7 @@ import { stepPrompt, stepResources } from "@/lib/chat/step-resources";
 import { createStepHarness } from "@/lib/agent/step-harness";
 import { createModelRuntime } from "@/lib/agent/model-runtime";
 import { getChatModel } from "@/lib/ai/client";
+import { finalStepText } from "@/lib/ai/answer-text";
 import { prepareDelegation, type Delegation, type TaskRequest, type TaskLifetime } from "./task-runtime";
 import { createStepContext } from "@/lib/chat/step-context";
 import { summarizeWithInternalAgent } from "@/lib/chat/task-summary";
@@ -216,7 +217,7 @@ export async function runTaskAgent(params: TaskRequest & TaskLifetime & {
     }));
     params.signal?.throwIfAborted();
     await delegation.verifyWorkspace();
-    const report = result.text.trim();
+    const report = finalStepText(result.content).trim();
     const failure = runtime.refusal ?? reportFailure(result.finishReason, report);
     if (failure) return { status: "failed", report, notRun, toolCalls, error: failure };
     // Only this child's own holds may be set aside when checking the report

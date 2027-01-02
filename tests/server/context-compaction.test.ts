@@ -3,7 +3,7 @@ import { after, beforeEach, test, type TestContext } from "node:test";
 import { mkdtempSync, readFileSync, realpathSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, basename, join } from "node:path";
-import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import type { UIMessage } from "ai";
 import { NextRequest } from "next/server";
 import { createTestDatabase } from "../helpers/database";
@@ -233,6 +233,34 @@ test("persisted task state folds only new evidence and an obsolete summarizer ca
   assert.equal(await summarizeOlderTurns({ chatId: chat.id, messages, keepRecent: 2, force: true }), null);
   assert.match((await db.chat.findUniqueOrThrow({ where: { id: chat.id } })).summary!, /Newer verified state/);
   assert.equal(await db.message.count({ where: { chatId: chat.id } }), 8);
+});
+
+test("summary evidence distinguishes earlier output only for confirmed answers and keeps incomplete text", async t => {
+  const chat = await db.chat.create({ data: { title: "Reported and interrupted answers" } });
+  const rows = [];
+  const outcomes = [["success", "reported"], ["success", "incomplete"], ["error", "reported"]] as const;
+  for (const [i, [status, delivery]] of outcomes.entries()) {
+    const earlier = "Checking item " + i + ".\n\n";
+    const text = earlier + "Findings " + i;
+    rows.push(await db.message.create({ data: { chatId: chat.id, role: "assistant", createdAt: new Date(i * 1000),
+      status, content: encodePersistedAssistantToolMessage({
+        type: "assistant-tool-message", tools: [], text, completion: { delivery },
+        steps: [{ calls: [], text, reasoning: "PRIVATE-THOUGHT", phases: [{ phase: "commentary", start: 0, end: earlier.length },
+          { phase: "final_answer", start: earlier.length, end: text.length }] }],
+      }) } }));
+  }
+  const prompts: string[] = [];
+  t.mock.method(languageModel, "doGenerate", async (options: LanguageModelV3CallOptions) => {
+    prompts.push(JSON.stringify(options.prompt));
+    return summaryAnswer("Reviewed one item.");
+  });
+  assert.ok(await summarizeOlderTurns({ chatId: chat.id, messages: rows, keepRecent: 0, force: true }));
+  const input = prompts.join("\n");
+  assert.match(input, /\[Earlier assistant output\].*Checking item 0.*\[Final answer\].*Findings 0/);
+  assert.equal(input.match(/\[Final answer\]/g)?.length, 1);
+  assert.match(input, /this response was incomplete.*Checking item 1.*Findings 1/);
+  assert.match(input, /Checking item 2.*Findings 2/);
+  assert.doesNotMatch(input, /PRIVATE-THOUGHT/);
 });
 
 test("older-turn summaries receive every tool result of a long assistant message, not only the last three", async t => {

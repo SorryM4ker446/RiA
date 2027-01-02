@@ -5,7 +5,7 @@ import { buildChatContext, isToolApprovalContinuation, withSteps } from "@/lib/c
 import { estimateTextTokens } from "@/lib/models/context-budget";
 import { encodePersistedAssistantToolMessage, stepsOfMessage } from "@/lib/ai/ui-message";
 import { displaySteps } from "@/lib/ai/message-steps";
-import { projectReasoning, reasoningOrigin, reasoningReplayMetadata } from "@/lib/models/reasoning-replay";
+import { projectReasoning, readTextPhase, reasoningOrigin, reasoningReplayMetadata } from "@/lib/models/reasoning-replay";
 import { readThinking, thinkingMarks } from "@/lib/chat/thinking";
 import { mapStoredMessagesToUI, type ToolPart } from "@/features/chat/page-utils";
 
@@ -112,6 +112,36 @@ test("history exposes only display fields even when a new adapter adds private s
   assert.deepEqual((message.metadata as { steps: unknown }).steps, [visible]);
   const restored = withSteps({ ...message, metadata: { steps: [step] } });
   assert.doesNotMatch(JSON.stringify(restored.parts), /native|private/);
+});
+
+test("replay keeps a whole character and its tool receipt when a saved boundary splits a surrogate pair", async () => {
+  const ref = { providerId: "openai", modelId: "sample" } as const;
+  const origin = reasoningOrigin(ref, ref.modelId, crypto.randomUUID())!;
+  const span = (start: number, end: number) => ({ origin, phase: "commentary" as const, start, end });
+  const text = "A🧭B";
+  const tool = { type: "tool-readFile", toolCallId: "read", state: "output-available", input: {}, output: "Result" } as const;
+  const turn = message("a", "assistant", text);
+  turn.parts.push(tool);
+  const step = { text, calls: [tool.toolCallId] };
+  for (const steps of [
+    [{ ...step, textPhases: [span(0, 2)] }],
+    [{ ...step, textPhases: [span(2, 4)] }],
+    [{ ...step, order: [2, "call" as const, 4] }],
+    [{ ...step, order: [2, "call" as const, 4], textPhases: [span(0, 2)] }],
+    [{ ...step, text: text.slice(0, 2) }, { calls: [] }, { text: text.slice(2), calls: [] }],
+  ]) {
+    const restored = withSteps(turn, steps);
+    assert.deepEqual(restored.parts.filter(part => part.type !== "step-start"), turn.parts);
+    const model = await convertToModelMessages([restored]);
+    assert.deepEqual(model.flatMap(item => item.role === "assistant" && Array.isArray(item.content)
+      ? item.content.map(part => part.type === "text" ? part.text : part.type) : []), [text, "tool-call"]);
+    assert.deepEqual(model.flatMap(item => item.role === "tool" ? item.content.map(part => part.type) : []), ["tool-result"]);
+  }
+  const valid = withSteps(turn, [{ ...step, order: [1, 3, "call", 4], textPhases: [span(1, 3)] }]);
+  assert.deepEqual(valid.parts.map(part => part.type === "text" ? part.text : part.type),
+    ["step-start", "A", "🧭", "tool-readFile", "B"]);
+  assert.deepEqual(valid.parts.flatMap(part => part.type === "text" ? [readTextPhase(part.providerMetadata)?.phase] : []),
+    [undefined, "commentary", undefined]);
 });
 
 test("approval resumes public summary paragraphs without creating private replay data", async () => {

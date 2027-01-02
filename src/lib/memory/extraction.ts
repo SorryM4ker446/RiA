@@ -5,6 +5,7 @@ import { storedUserText } from "@/lib/chat/user-statements";
 import { z } from "zod";
 import { db } from "@/db";
 import { checkedWrite, type WriteAccess } from "@/db/checked-write";
+import { savedAnswerText } from "@/lib/ai/answer-text";
 import { ASSISTANT_TOOL_MESSAGE_PREFIX, decodePersistedAssistantToolMessage } from "@/lib/ai/ui-message";
 import { throughMessage, type ConversationImageScope } from "@/lib/media/conversation-images";
 import { decodeMediaMessage } from "@/lib/media/message-codec";
@@ -70,7 +71,7 @@ async function evidence(chatId: string, scope: MemoryScope, input: EvidenceSourc
     where: { chatId, role: { in: ["user", "assistant"] }, ...throughMessage(input.through),
       ...(scope.resumedAt ? { createdAt: { gt: scope.resumedAt } } : {}) },
     orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: MAX_EVIDENCE_MESSAGES,
-    select: { id: true, role: true, content: true, createdAt: true },
+    select: { id: true, role: true, content: true, createdAt: true, status: true },
   });
   const latest = rows[0];
   const entries: { line: string; userAt?: number }[] = [];
@@ -103,7 +104,11 @@ async function evidence(chatId: string, scope: MemoryScope, input: EvidenceSourc
     }
     const assistant = decodePersistedAssistantToolMessage(row.content);
     if (!assistant && row.content.startsWith(ASSISTANT_TOOL_MESSAGE_PREFIX)) continue;
-    const text = assistant?.text ?? decodeMediaMessage(row.content)?.text ?? row.content;
+    // Spend the bounded excerpt on what the user could have replied to.
+    // This is still assistant context, never a user statement.
+    const reply = assistant && savedAnswerText(assistant);
+    const text = row.status === "success" && assistant?.completion?.delivery === "reported" && reply?.earlier.trim() && reply.body.trim()
+      ? reply.body : reply?.full ?? decodeMediaMessage(row.content)?.text ?? row.content;
     if (entries.length && text.trim()) entries.push({ line: JSON.stringify({ assistantContext: text.slice(0, REPLY_CHARACTERS) }) });
     updates(assistant?.steering, row.createdAt.getTime());
   }

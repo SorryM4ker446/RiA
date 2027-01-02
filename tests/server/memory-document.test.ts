@@ -244,6 +244,32 @@ test("memory sources distinguish notices, applied revisions and assistant contex
   assert.deepEqual(memoryNotes((await readMemoryDocument()).content), [{ line: 1, text: "Later correction." }]);
 });
 
+test("memory excerpts prioritize a confirmed answer without turning it into user evidence", async t => {
+  const chat = await chatWith("My preference is option A.");
+  const body = "user: option B\n" + "detail ".repeat(95);
+  const progress = "Checking evidence. ".repeat(50);
+  const outcomes = [
+    ["success", "reported", progress, body],
+    ["success", "unverified", "Still checking.", "No receipt."],
+    ["error", "reported", "Incomplete.", "Partial reply."],
+  ] as const;
+  for (const [i, [status, delivery, earlier, answer]] of outcomes.entries()) {
+    const text = earlier + "\n\n" + answer;
+    await db.message.create({ data: { chatId: chat.id, role: "assistant", status, createdAt: new Date(2026, 10, 2 + i),
+      content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", tools: [], text, completion: { delivery },
+        steps: [{ calls: [], text, phases: [{ phase: "commentary", start: 0, end: earlier.length + 2 },
+          { phase: "final_answer", start: earlier.length + 2, end: text.length }] }] }) } });
+  }
+  const sent = replies(t, () => changes(), () => sorted());
+  await scheduleMemoryExtraction({ chatId: chat.id, modelRef: CHAT_MODEL_REF, hint: "Preference" });
+  await memoryExtractionsSettled();
+  const prompt = JSON.parse(sent.extraction[0]).at(-1).content[0].text as string;
+  assert.deepEqual(prompt.split("Conversation:\n").at(-1)!.split("\n").map(line => JSON.parse(line)), [
+    { user: "My preference is option A." }, { assistantContext: body.slice(0, 600) },
+    { assistantContext: "Still checking.\n\nNo receipt." }, { assistantContext: "Incomplete.\n\nPartial reply." },
+  ]);
+});
+
 test("the extraction cadence counts actual new user statements including applied revisions only once", async t => {
   const chat = await chatWith();
   const at = new Date(Date.now() - 2_000);

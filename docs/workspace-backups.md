@@ -54,7 +54,7 @@ Pending messages become errors and unresolved tool approvals are denied. Restore
 
 [Access records](../src/lib/models/access.ts) belong to this installation and its current credentials. Restoring preferences cannot grant or clear provider permissions.
 
-An archive can contain native provider data from the original messages. During [restore](../src/lib/backups/restore.ts), [`parsePortableMessage`](../src/lib/backups/archive.ts) keeps visible reasoning, text and tool order. It removes private replay items and native text phases because the archive cannot establish their origin. The [restore tests](../tests/server/backups.test.ts) compare archive contents with restored messages, including similarly named fields inside extension results.
+An archive can contain native provider data from the original messages. During [restore](../src/lib/backups/restore.ts), [`parsePortableMessage`](../src/lib/backups/archive.ts) keeps visible reasoning, text and tool order. It preserves validated [display labels and text ranges](local-api.md#reconnect-steer-or-stop) so RiA can still separate earlier output from the answer. It removes private replay items and native text phases because the archive cannot establish their origin. The [restore tests](../tests/server/backups.test.ts) compare archive contents with restored messages, including similarly named fields inside extension results.
 
 Connected windows reload after a restore. The safety backup ID identifies the new workspace version on this installation. Drafts, outgoing queues and unconfirmed submissions stay on the device with the previous version. Restoring the archive cannot send them again. See [desktop data location](data-location.md#what-lives-where).
 

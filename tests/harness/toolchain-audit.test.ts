@@ -50,7 +50,7 @@ function trace(cwd: string, stdout: string) {
   });
   const steps = calls.map(call => ({ ...call, state: call.output.exitCode ? "failed" : "done" }));
   const savedContent = encodePersistedAssistantToolMessage({ type: "assistant-tool-message", tools: calls, text: answer,
-    steps: calls.map(c => ({ calls: [c.toolCallId] })) });
+    steps: [...calls.map(c => ({ calls: [c.toolCallId] })), { calls: [], text: answer }] });
   return { calls, steps, answer, tools: calls.map(call => call.toolName), finalAnswer: answer, savedContent, runIds: new Set<string>() };
 }
 
@@ -84,7 +84,7 @@ test("a skipped probe, mismatched result, different error, parallel launch or mo
   const turn = trace(root, "gcc=gcc python=python3");
   const [probe, compile, python] = turn.calls;
   const guessed = encodePersistedAssistantToolMessage({ type: "assistant-tool-message", tools: turn.calls, text: turn.answer,
-    steps: [{ calls: turn.calls.map(c => c.toolCallId) }] });
+    steps: [{ calls: turn.calls.map(c => c.toolCallId) }, { calls: [], text: turn.answer }] });
   assert.equal(task.score(root, { ...turn, savedContent: guessed }).pass, false);
   const changed = (patch: object) => ({ ...python, output: { ...python.output, ...patch } });
   for (const calls of [

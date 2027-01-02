@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { charges, requestLog } from "./real-budget";
+import { savedFinalStepText } from "../../src/lib/ai/answer-text";
 import { ASSISTANT_TOOL_MESSAGE_PREFIX, decodePersistedAssistantToolMessage, decodePersistedUserMessage, type PersistedAssistantToolItem } from "../../src/lib/ai/ui-message";
 import { skippedToolCall } from "../../src/lib/chat/tool-outcome";
 import { generatedImageReceipt, type GenerateImageInput } from "../../src/tools/definitions/generate-image";
@@ -197,9 +198,10 @@ function savedReply(db: DatabaseSync, { chatId, id, runId, usageId }: Submission
       previous = run.rowid;
     }
   }
+  // Whole-turn format checks use the original text, without display separators.
+  // A missing final body must stay empty even when progress was visible.
   const answer = reply?.text ?? savedContent;
-  const last = reply?.steps?.at(-1);
-  return { savedContent, reply, runIds, status: row.status, answer, finalAnswer: last ? last.text ?? "" : answer };
+  return { savedContent, reply, runIds, status: row.status, answer, finalAnswer: reply ? savedFinalStepText(reply) : answer };
 }
 
 export function readTurn(file: string, submission: Submission, before?: ReturnType<typeof beginTrace>) {

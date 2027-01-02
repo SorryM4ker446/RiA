@@ -20,10 +20,12 @@ type Chunk = { id?: string; error?: unknown; usage?: unknown; choices?: { index?
 /** A provider can send an action before a preview can be displayed.
  * That first fragment ends retry eligibility, even on a broken connection. */
 export function toolStreamGuard({ protocol, sdkFormat }: ChatTransport, includeRawChunks = false) {
+  const responses = protocol === "responses" ? responsesContent() : undefined;
   const guard = protocol === "chat-completions" ? chatStreamGuard(includeRawChunks)
-    : eventStreamGuard(protocol, includeRawChunks, sdkFormat !== "normalized");
+    : eventStreamGuard(protocol, includeRawChunks, sdkFormat !== "normalized", responses);
   let transport: ReadableStreamDefaultReader<Part> | undefined;
   return Object.assign(guard, {
+    phaseAtTextEnd: protocol === "responses",
     // The observer starts this read immediately before cancellation. Reading
     // from the transformed stream would discard an already queued receipt.
     async readReceipt() {
@@ -42,18 +44,29 @@ export function toolStreamGuard({ protocol, sdkFormat }: ChatTransport, includeR
       const reader = transport = stream.getReader();
       let cancelled = false;
       let finished = false;
+      let readFailure: { error: unknown } | undefined;
       // Do not prefetch an extra event after an error. The observer owns
       // cancellation and can decide whether to read a trailing receipt.
       return new ReadableStream<Part>({
         async pull(controller) {
+          if (readFailure) throw readFailure.error;
           let emitted = false;
           const output = { enqueue(part: Part) { emitted = true; controller.enqueue(part); } };
           while (!emitted) {
             let item: ReadableStreamReadResult<Part>;
             try { item = await reader.read(); }
-            catch (error) { reader.releaseLock(); throw error; }
+            catch (error) {
+              reader.releaseLock();
+              if (cancelled) return;
+              // A dropped connection cannot certify a phase. Deliver any
+              // already accepted item ends before propagating the same error.
+              responses?.release(output);
+              if (!emitted) throw error;
+              readFailure = { error };
+              return;
+            }
             if (cancelled) return;
-            if (item.done) { reader.releaseLock(); controller.close(); return; }
+            if (item.done) { responses?.release(output); reader.releaseLock(); controller.close(); return; }
             const part = item.value;
             if (part.type === "raw") {
               onRaw?.(part.rawValue);
@@ -64,6 +77,9 @@ export function toolStreamGuard({ protocol, sdkFormat }: ChatTransport, includeR
               }
             }
             const accepted = guard.accept(part, output);
+            if (responses && (accepted?.type === "finish" || accepted?.type === "error")) {
+              responses.release(output, accepted.type === "finish" && !guard.invalid && completedGeneration(accepted.finishReason.unified));
+            }
             if (part.type === "raw" && accepted?.type === "error") {
               output.enqueue(accepted);
               return;
@@ -114,7 +130,9 @@ export function toolStreamGuard({ protocol, sdkFormat }: ChatTransport, includeR
           }
         },
         async cancel(reason) {
+          if (readFailure) return;
           cancelled = true;
+          responses?.release();
           try { await reader.cancel(reason); } finally { reader.releaseLock(); }
         },
       }, { highWaterMark: 0 });
@@ -297,13 +315,13 @@ export function indexedToolCalls(tools: LanguageModelV3CallOptions["tools"], com
 
 // Both SDKs expose native events. A normalized finish can hide an incomplete
 // response or a second terminal event. Only a sealed batch may execute.
-function eventStreamGuard(protocol: Exclude<GatewayProtocol, "chat-completions">, includeRawChunks: boolean, native: boolean) {
+function eventStreamGuard(protocol: Exclude<GatewayProtocol, "chat-completions">, includeRawChunks: boolean, native: boolean,
+  responses?: ReturnType<typeof responsesContent>) {
   type Call = { id: string; previewId?: string; name?: string; itemId?: string; args?: string; fragments?: string };
   type Item = { type: string; id: string; call_id: string; status?: string; name?: string; arguments?: string };
   const pending = new Map<number, Call>();
   const ended = new Map<number, Call | undefined>();
   const otherBlocks = new Map<number, string>();
-  const responses = protocol === "responses" ? responsesContent() : undefined;
   const visible = new Map<string, "text" | "reasoning">();
   let prefix: { id: string; text: string; reasoning: boolean } | undefined;
   const itemIds = new Set<string>();
@@ -436,7 +454,7 @@ function eventStreamGuard(protocol: Exclude<GatewayProtocol, "chat-completions">
         if (!Array.isArray(output) || output.filter(item => item?.type === "function_call").length !== ended.size) invalid = true;
         for (const [index, call] of ended) if (!completedItem(call, output[index])) invalid = true;
       } else if (complete && receivedInput && !hasAllBlocks()) invalid = true;
-      if (complete && !invalid && !responses!.complete(response?.output)) invalid = true;
+      if (complete && !invalid && !responses!.complete(response?.output, opened && !!response?.id && response.status === "completed")) invalid = true;
     } else {
       type Block = { type: string; id: string; name?: string; text?: string; thinking?: string };
       const { type, index, content_block: block, delta, message } = value as {
@@ -527,6 +545,7 @@ function eventStreamGuard(protocol: Exclude<GatewayProtocol, "chat-completions">
       if (part.type === "text-end" || part.type === "reasoning-end") {
         if (!visible.delete(part.id) && invalid) return null;
         if (invalid) return { ...part, providerMetadata: undefined };
+        if (responses && part.type === "text-end") return responses.textEnd(part, output);
         if (output && responses && part.type === "reasoning-end") {
           output.enqueue(part);
           responses.remaining(part, output);

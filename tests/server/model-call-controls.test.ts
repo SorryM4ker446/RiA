@@ -951,6 +951,63 @@ const cutOffText: LanguageModelV3StreamPart[] = [
   { type: "finish", finishReason: { unified: "length", raw: "length" }, usage: usage(11, 3) },
 ];
 
+test("a continuation must add answer text before a normal stop can clear the output limit", async () => {
+  const { continueTruncated } = await import("@/lib/models/continuation");
+  const { reasoningOrigin, textPhaseMetadata } = await import("@/lib/models/reasoning-replay");
+  const origin = reasoningOrigin({ providerId: "openai", modelId: "sample" }, "sample", crypto.randomUUID())!;
+  const commentary = textPhaseMetadata({ origin, phase: "commentary" });
+  const late = { riaDisplay: { phase: "commentary" } };
+  const [start, delta, end] = [
+    { type: "text-start", id: "note" }, { type: "text-delta", id: "note", delta: "Checking." }, { type: "text-end", id: "note" },
+  ] as const;
+  const interleaved = (answer: string) => [
+    start, { type: "text-start", id: "answer" }, { type: "text-delta", id: "answer", delta: answer }, delta,
+    { ...end, providerMetadata: late }, { type: "text-end", id: "answer" },
+  ];
+  for (const [parts, reason, expected] of [
+    [[], "stop", "length"],
+    [[{ ...start, providerMetadata: commentary }, delta, end], "stop", "length"],
+    [[start, { ...delta, providerMetadata: commentary }, end], "stop", "length"],
+    [interleaved(" \t\n"), "stop", "length"],
+    [interleaved(" last"), "stop", "stop"],
+    [[start, delta, { ...end, providerMetadata: { riaDisplay: { phase: "final_answer" } } }], "stop", "stop"],
+    [[{ type: "tool-call", toolName: "inspect", toolCallId: "go", input: "{}" }], "tool-calls", "tool-calls"],
+    [[], "content-filter", "content-filter"],
+    [[], "error", "error"],
+  ] as const) {
+    let calls = 0;
+    const stream = continueTruncated(streamOf(cutOffText).stream, { prompt: userPrompt }, async () => {
+      calls++;
+      return streamOf([...parts, { type: "finish", finishReason: { unified: reason, raw: reason }, usage: usage(17, 2) }]);
+    }, undefined, { preventsContinuation: false, phaseAtTextEnd: true });
+    const seen: LanguageModelV3StreamPart[] = [];
+    for await (const part of stream) seen.push(part);
+    assert.equal(calls, 1);
+    assert.deepEqual(seen.flatMap(part => part.type === "finish" ? [part.finishReason] : []), [{ unified: expected, raw: expected }]);
+    assert.deepEqual(seen.map(part => part.type), ["text-start", "text-delta", "text-end", ...parts.map(part => part.type), "finish"]);
+  }
+});
+
+test("an empty last continuation keeps all earlier fragments and charges each attempt once", async () => {
+  const streams = [
+    streamOf(cutOffText),
+    streamOf([{ type: "text-start", id: "b" }, { type: "text-delta", id: "b", delta: " second" }, { type: "text-end", id: "b" },
+      { type: "finish", finishReason: { unified: "length", raw: "length" }, usage: usage(21, 5) }]),
+    streamOf([{ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: usage(32, 1) }]),
+  ];
+  const provider = new MockLanguageModelV3({ doStream: async () => streams.shift() ?? assert.fail("Unexpected extra request") });
+  const model = observeLanguageModel(provider, CHAT_MODEL_REF, () => provider);
+  const result = streamText({ model, prompt: "Continue.", maxRetries: 0 });
+  await result.consumeStream();
+  assert.equal(await result.text, "First second");
+  assert.equal(await result.finishReason, "length");
+  assert.equal((await result.usage).inputTokens, 11);
+  assert.equal((await result.usage).outputTokens, 9);
+  assert.equal(provider.doStreamCalls.length, 3);
+  assert.deepEqual(await db.modelRequest.findMany({ orderBy: { inputTokens: "asc" }, select: { inputTokens: true, outputTokens: true } }),
+    [{ inputTokens: 11, outputTokens: 3 }, { inputTokens: 21, outputTokens: 5 }, { inputTokens: 32, outputTokens: 1 }]);
+});
+
 test("a continuation drains the previous transport and settles its usage before reusing a single slot", async () => {
   const { runInTurn } = await import("@/lib/agent/turn-context");
   const { activeAttemptIds, slotUsage } = await import("@/lib/models/call-slots");

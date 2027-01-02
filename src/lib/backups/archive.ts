@@ -2,6 +2,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { open, rename, rm } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { db } from "@/db";
+import { displayStep } from "@/lib/ai/message-steps";
 import { Prisma } from "@prisma/client";
 import { t } from "@/lib/locale";
 import { ApiError } from "@/lib/server/api-error";
@@ -86,6 +87,9 @@ export function parsePortableMessage(content: string, source: "local" | "archive
     // cannot attest which provider issued signed items or earlier phases.
     if (source === "archive" && Array.isArray(payload.steps)) for (const step of payload.steps) {
       if (!step || typeof step !== "object") continue;
+      const phases = displayStep.safeParse(step).data?.phases;
+      if (phases) step.phases = phases;
+      else delete step.phases;
       delete step.toolReasoning;
       delete step.textPhases;
       const visible = [];

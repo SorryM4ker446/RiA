@@ -1,4 +1,5 @@
 import type { LanguageModelV3CallOptions, LanguageModelV3Prompt, LanguageModelV3StreamPart, LanguageModelV3TextPart, LanguageModelV3Usage } from "@ai-sdk/provider";
+import { readDisplayPhase } from "@/lib/ai/text-phase";
 import { readTextPhase, textPhaseMetadata } from "./reasoning-replay";
 import { completedGeneration, CONTINUE_INSTRUCTION, MAX_CONTINUATIONS } from "./response-finish";
 
@@ -27,19 +28,25 @@ function addUsage(first: LanguageModelV3Usage, next: LanguageModelV3Usage): Lang
 /**
  * When a text answer stops at the output limit, ask the same model to continue
  * and join adjacent plain text while preserving reasoning and phase boundaries.
- * Callers see one answer with the final finish reason. A step that started a tool call
+ * A continuation that stops without adding answer text leaves the original
+ * answer incomplete. A step that started a tool call
  * is never continued: its input would be cut mid-argument and cannot be resumed,
  * so it keeps its `length` finish and is reported as incomplete.
  */
 export function continueTruncated(stream: ReadableStream<Part>, params: LanguageModelV3CallOptions, next: Continue,
-  yieldTextLimit?: () => boolean, tools?: { readonly preventsContinuation: boolean; readonly callOrder?: readonly number[] }): ReadableStream<Part> {
+  yieldTextLimit?: () => boolean,
+  tools?: { readonly preventsContinuation: boolean; readonly callOrder?: readonly number[]; readonly phaseAtTextEnd?: boolean }): ReadableStream<Part> {
   let reader = stream.getReader();
   let opening: AbortController | undefined;
   let cancelled = false;
   const text: LanguageModelV3TextPart[] = [];
+  // Responses can open another item before the first one finishes.
+  // The SDK places the parts in start order, irrespective of delta order.
+  const active = tools?.phaseAtTextEnd ? new Map<string, LanguageModelV3TextPart>() : undefined;
   let currentText: LanguageModelV3TextPart | undefined;
   let heldEnd: Extract<Part, { type: "text-end" }> | null = null;
-  let sawToolOrError = false, splicing = false, first: Extract<Part, { type: "finish" }> | null = null;
+  let sawToolOrError = false, first: Extract<Part, { type: "finish" }> | null = null;
+  let splicing: { open: Map<string, { visible: boolean; commentary: boolean }>; extended: boolean } | undefined;
   // Adapters can publish a syntactically complete argument before a
   // truncation, error or disconnect. Keep previews live and hold only the
   // local calls until their stream has a single, successful terminal receipt.
@@ -51,7 +58,7 @@ export function continueTruncated(stream: ReadableStream<Part>, params: Language
   const depth = continuationDepth(params.prompt);
   const suffix = `-continued-${depth + 1}`;
   const flush = (controller: ReadableStreamDefaultController<Part>) => { if (heldEnd) { controller.enqueue(heldEnd); heldEnd = null; } };
-  const continuable = () => !invalid && !sawToolOrError && !tools?.preventsContinuation && text.length > 0
+  const continuable = () => !invalid && !sawToolOrError && !tools?.preventsContinuation && text.some(part => part.text)
     && !params.abortSignal?.aborted && !yieldTextLimit?.() && depth < MAX_CONTINUATIONS;
   return new ReadableStream<Part>({
     async pull(controller) {
@@ -64,7 +71,7 @@ export function continueTruncated(stream: ReadableStream<Part>, params: Language
           reader.releaseLock();
           if (!splicing && first?.finishReason.unified === "length" && continuable()) {
             const prompt: LanguageModelV3Prompt = [...params.prompt,
-              { role: "assistant", content: text },
+              { role: "assistant", content: active ? text.filter(part => part.text) : text },
               { role: "user", content: [{ type: "text", text: CONTINUE_INSTRUCTION }] }];
             // Between streams there is no reader to cancel. Stop admission
             // immediately and also dispose of a late response from the provider.
@@ -78,7 +85,7 @@ export function continueTruncated(stream: ReadableStream<Part>, params: Language
             }
             reader = continued.stream.getReader();
             opening = undefined;
-            splicing = true;
+            splicing = { open: new Map(), extended: false };
             continue;
           }
           flush(controller);
@@ -108,6 +115,17 @@ export function continueTruncated(stream: ReadableStream<Part>, params: Language
           // part after reasoning would put new text ahead of that reasoning.
           if (part.type === "stream-start" || part.type === "response-metadata") continue;
           if (part.type === "raw") { controller.enqueue(part); return; }
+          // A late phase can mark an entire block as commentary. Wait for
+          // its end to count it, without retaining the continued text again.
+          if (part.type === "text-start" || part.type === "text-delta" || part.type === "text-end") {
+            const block = splicing.open.get(part.id) ?? { visible: false, commentary: false };
+            if (part.providerMetadata) block.commentary = readDisplayPhase(part.providerMetadata) === "commentary";
+            if (part.type === "text-delta") block.visible ||= /\S/.test(part.delta);
+            if (part.type === "text-end") {
+              splicing.extended ||= block.visible && !block.commentary;
+              splicing.open.delete(part.id);
+            } else splicing.open.set(part.id, block);
+          }
           if (part.type === "text-start") {
             if (heldEnd && !part.providerMetadata) { mergeId = heldEnd.id; continue; }
             flush(controller);
@@ -128,20 +146,35 @@ export function continueTruncated(stream: ReadableStream<Part>, params: Language
             controller.enqueue({ ...part, id: part.id + suffix });
             return;
           }
-          if (part.type === "finish") { flush(controller); controller.enqueue({ ...part, usage: addUsage(first!.usage, part.usage) }); continue; }
+          if (part.type === "finish") {
+            flush(controller);
+            const finishReason = part.finishReason.unified === "stop" && !splicing.extended ? first!.finishReason : part.finishReason;
+            controller.enqueue({ ...part, finishReason, usage: addUsage(first!.usage, part.usage) });
+            continue;
+          }
         }
         if (part.type === "text-start" || part.type === "text-delta" || part.type === "text-end") {
-          if (part.type === "text-start" || !currentText) currentText = { type: "text", text: "" };
+          if (active) currentText = active.get(part.id);
+          if (part.type === "text-start" || !currentText) {
+            currentText = { type: "text", text: "" };
+            if (active) {
+              active.set(part.id, currentText);
+              text.push(currentText);
+            }
+          }
           // Carry authenticated text phases through the normal prompt projection.
           // A truncated attempt cannot supply a complete native reasoning item.
           const phase = readTextPhase(part.providerMetadata);
           if (phase) currentText.providerOptions = textPhaseMetadata(phase);
           if (part.type === "text-delta") {
-            if (!currentText.text && part.delta) text.push(currentText);
+            if (!active && !currentText.text && part.delta) text.push(currentText);
             currentText.text += part.delta;
           } else flush(controller);
           if (part.type === "text-end") {
-            const mergeable = !currentText.providerOptions && !part.providerMetadata;
+            // A continuation may first declare its phase when it closes.
+            // Joining it here would relabel the previous response's text.
+            const mergeable = !tools?.phaseAtTextEnd && !currentText.providerOptions && !part.providerMetadata;
+            active?.delete(part.id);
             currentText = undefined;
             if (mergeable) { heldEnd = part; continue; }
           }

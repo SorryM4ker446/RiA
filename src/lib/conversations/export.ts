@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { db } from "@/db";
+import { splitsSurrogatePair } from "@/lib/ai/message-steps";
+import { appliedUpdates } from "@/lib/chat/steering";
 import { ApiError } from "@/lib/server/api-error";
 import { decodePersistedAssistantToolMessage, decodePersistedUserMessage, ASSISTANT_TOOL_MESSAGE_PREFIX, USER_MESSAGE_PREFIX } from "@/lib/ai/ui-message";
 import { documentSourceSchema } from "@/lib/documents/types";
@@ -26,8 +28,11 @@ function exportContent(content: string) {
   // RiA's own notice that sub-agents ended is marked as such: the user did not write it.
   if (user) return { text: user.text, hasMedia: user.files.length > 0, ...(user.notice ? { automaticNotice: true as const } : {}) };
   const assistant = decodePersistedAssistantToolMessage(content);
+  // Include user instructions visible in the timeline, without their
+  // internal IDs, tool history or private provider replay fields.
+  const updates = appliedUpdates(assistant?.steering).map(({ text, textOffset }) => ({ text, textOffset }));
   if (assistant) return {
-    text: assistant.text, hasMedia: false,
+    text: assistant.text, hasMedia: false, ...(updates.length ? { updates } : {}),
     tools: assistant.tools.map(tool => ({ name: tool.toolName, state: tool.state })),
     documentSources: sourcesOf(assistant).map(source => ({
       documentId: source.documentId, chunkId: source.chunkId, filename: source.filename,
@@ -48,6 +53,24 @@ function literalBlock(value: string) {
   const fence = "`".repeat(length);
   return `${fence}text\n${value}\n${fence}`;
 }
+function literalReply(text: string, updates?: { text: string; textOffset?: number }[]) {
+  if (!updates?.length) return literalBlock(text);
+  const parts: string[] = [];
+  let from = 0;
+  for (const { text: instruction, textOffset: at } of updates) {
+    if (at === undefined || at < from || at > text.length || splitsSurrogatePair(text, at)) {
+      // Older histories may lack positions. Keep the full original reply.
+      return [literalBlock(text), "Applied user instructions (positions unavailable)",
+        ...updates.map(item => literalBlock(item.text))].join("\n\n");
+    }
+    if (at > from) parts.push(literalBlock(text.slice(from, at)));
+    parts.push("Applied user instruction", literalBlock(instruction));
+    from = at;
+  }
+  if (from < text.length) parts.push(literalBlock(text.slice(from)));
+  return parts.join("\n\n");
+}
+
 function heading(value: string) {
   return value.replace(/[\r\n]/g, " ").replace(/[\\`*_{}[\]()#+.!|<>]/g, "\\$&");
 }
@@ -85,7 +108,8 @@ export async function exportConversation(id: string, format: "json" | "markdown"
     `Tags: ${snapshot.conversation.tags.map(heading).join(", ") || "—"}`,
     `Pinned: ${snapshot.conversation.pinned} · Archived: ${snapshot.conversation.archived}`,
     ...snapshot.messages.map(message => [
-      `## ${"automaticNotice" in message && message.automaticNotice ? "RiA notice" : message.role} · ${message.createdAt} · ${message.status}`, literalBlock(message.text),
+      `## ${"automaticNotice" in message && message.automaticNotice ? "RiA notice" : message.role} · ${message.createdAt} · ${message.status}`,
+      literalReply(message.text, "updates" in message ? message.updates : undefined),
       ...message.attachments.map(asset => `Attachment: ${asset.mediaType} (${asset.byteSize} bytes), authenticated local reference: ${asset.url}`),
       ...("tools" in message && message.tools ? message.tools.map(tool => `Tool: ${heading(tool.name)} (${heading(tool.state)})`) : []),
       ...("documentSources" in message && message.documentSources ? message.documentSources.map(source => `Source: ${heading(source.filename)}${source.pageNumber ? ` · page ${source.pageNumber}` : ""}\n\n${literalBlock(source.excerpt)}`) : []),

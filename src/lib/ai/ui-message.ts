@@ -1,7 +1,8 @@
 import { steeringRecords } from "@/lib/chat/steering";
 import { thinkingRecordSchema, type ThinkingRecord } from "@/lib/chat/thinking";
 import { readReasoningReplay, readTextPhase } from "@/lib/models/reasoning-replay";
-import { persistedSteps, type PersistedStep } from "./message-steps";
+import { displayStep, hasLocalToolResult, persistedSteps, type PersistedStep } from "./message-steps";
+import { readDisplayPhase } from "./text-phase";
 import { messageNoticeSchema, readMessageInvocation, readMessageNotice, type MessageInvocation, type MessageNotice } from "@/lib/chat/invocation-schema";
 import { documentDiagnosticsSchema, type DocumentDiagnostics } from "@/lib/documents/diagnostics";
 import { UIMessage } from "ai";
@@ -138,17 +139,15 @@ export function getReasoningFromUIMessage(message: UIMessage): string {
     .trim();
 }
 
-export function getTextFromUIMessage(message: UIMessage): string {
+/** Exact-reply checks and step offsets must retain whitespace between
+ * and around all model text parts, including earlier progress. */
+export function rawMessageText(message: UIMessage): string {
   const parts = Array.isArray(message.parts) ? message.parts : [];
+  return parts.filter(part => part.type === "text").map(part => part.text).join("");
+}
 
-  const text = parts
-    .filter(
-      (part): part is Extract<(typeof message.parts)[number], { type: "text" }> =>
-        part.type === "text",
-    )
-    .map((part) => part.text)
-    .join("")
-    .trim();
+export function getTextFromUIMessage(message: UIMessage): string {
+  const text = rawMessageText(message).trim();
 
   if (text.length > 0) {
     return text;
@@ -270,9 +269,14 @@ export function partsInCallOrder(parts: UIMessage["parts"], ids: unknown) {
  * separate commentary, reasoning and final-answer items. */
 export function stepsOfMessage(parts: UIMessage["parts"], incomplete = false): PersistedStep[] | undefined {
   const steps: PersistedStep[] = [{ calls: [] }];
+  let result = false;
   for (const part of parts) {
     const step = steps.at(-1)!;
-    if (part.type === "step-start") { if (step.calls.length || step.text || step.reasoningParts?.length) steps.push({ calls: [] }); }
+    if (part.type === "step-start") {
+      if (step.calls.length && !result) step.continuesText = true;
+      if (step.calls.length || step.text || step.reasoningParts?.length) steps.push({ calls: [] });
+      result = false;
+    }
     else if (part.type === "reasoning") {
       (step.order ??= []).push("reasoning");
       step.reasoning = `${step.reasoning ?? ""}${part.text}`;
@@ -282,13 +286,18 @@ export function stepsOfMessage(parts: UIMessage["parts"], incomplete = false): P
     else if (part.type === "text") {
       const start = step.text?.length ?? 0;
       step.text = `${step.text ?? ""}${part.text}`;
-      if (part.text) (step.order ??= []).push(step.text.length);
-      const phase = readTextPhase(part.providerMetadata);
-      if (phase && part.text) (step.textPhases ??= []).push({ ...phase, start, end: step.text.length });
+      if (part.text) {
+        (step.order ??= []).push(step.text.length);
+        const native = readTextPhase(part.providerMetadata);
+        const phase = native?.phase ?? readDisplayPhase(part.providerMetadata);
+        if (native) (step.textPhases ??= []).push({ ...native, start, end: step.text.length });
+        if (phase) (step.phases ??= []).push({ phase, start, end: step.text.length });
+      }
     }
     else if ("toolCallId" in part && typeof part.toolCallId === "string") {
       (step.order ??= []).push("call");
       step.calls.push(part.toolCallId);
+      result ||= hasLocalToolResult(part);
       const replay = "callProviderMetadata" in part ? readReasoningReplay(part.callProviderMetadata, "tool-call") : undefined;
       if (replay) (step.toolReasoning ??= []).push({ id: part.toolCallId, replay });
     }
@@ -302,6 +311,9 @@ export function stepsOfMessage(parts: UIMessage["parts"], incomplete = false): P
     for (const part of last.reasoningParts ?? []) delete part.replay;
   }
   for (const step of steps) {
+    // A complete native record supplies its own public ranges. Keep a
+    // separate projection only when some labels have no replay authority.
+    if (step.textPhases && step.textPhases.length === step.phases?.length) delete step.phases;
     const interleaved = step.order?.some((item, i, order) => {
       const previous = order[i - 1];
       return previous === "call" && item !== "call" || typeof previous === "number" && item === "reasoning";
@@ -309,7 +321,40 @@ export function stepsOfMessage(parts: UIMessage["parts"], incomplete = false): P
     if (!interleaved) delete step.order;
     if (!interleaved && !step.reasoningParts?.some(part => part.replay)) delete step.reasoningParts;
   }
-  return steps.some(step => step.calls.length || step.textPhases || step.reasoningParts?.some(part => part.replay)) ? steps : undefined;
+  // A user update can start a second text-only step. Preserve it for
+  // replay without inserting a separator into either provider message.
+  return steps.length > 1 || steps.some(step => step.calls.length || step.phases || step.textPhases || step.reasoningParts?.some(part => part.replay)) ? steps : undefined;
+}
+
+/** The SDK appends to the approved reply. Restore display-only boundaries
+ * on its stored prefix, leaving native parts and the model prompt intact. */
+export function restoreApprovalPhases(message: UIMessage, steps: PersistedStep[]) {
+  let index = -1, offset = 0, next = 0;
+  let phases: PersistedStep["phases"];
+  const parts = message.parts.flatMap((part): UIMessage["parts"] => {
+    if (part.type === "step-start") {
+      const step = steps[++index];
+      phases = step?.phases && displayStep.parse(step).phases;
+      offset = next = 0;
+    }
+    if (part.type !== "text" || !phases?.length) return [part];
+    const start = offset;
+    offset += part.text.length;
+    if (readTextPhase(part.providerMetadata) || steps[index].text?.slice(start, offset) !== part.text) return [part];
+    const result: UIMessage["parts"] = [];
+    let from = 0;
+    while (next < phases.length && phases[next].start < offset) {
+      const { start: left, end, phase } = phases[next++];
+      if (left < start || end > offset) continue;
+      if (left > start + from) result.push({ ...part, text: part.text.slice(from, left - start) });
+      result.push({ ...part, text: part.text.slice(left - start, end - start), providerMetadata: { riaDisplay: { phase } } });
+      from = end - start;
+    }
+    if (!from) return [part];
+    if (from < part.text.length) result.push({ ...part, text: part.text.slice(from) });
+    return result;
+  });
+  return { ...message, parts };
 }
 
 export function interruptedApprovalError() {
@@ -397,7 +442,12 @@ export function decodePersistedAssistantToolMessage(
     const completion = completionSchema.safeParse(parsed.completion);
     const progressBoundary = parsed.progressBoundary && progressBoundarySchema.safeParse(parsed.progressBoundary);
     const answeredBy = modelRefSchema.safeParse(parsed.answeredBy);
-    const steps = persistedSteps.safeParse(parsed.steps);
+    // A damaged layout cannot replace the authoritative transcript, even
+    // when replaying a tool or continuing an approval. Keep the tools intact.
+    const layout = persistedSteps.safeParse(parsed.steps).data;
+    const ids = layout?.flatMap(step => step.calls) ?? [];
+    const steps = layout && new Set(ids).size === ids.length &&
+      layout.map(step => step.text ?? "").join("").trim() === parsed.text.trim() ? layout : undefined;
     const report = contextReportSchema.safeParse(parsed.contextBudget);
     if (report.success && answeredBy.success) report.data.modelLabel ??= chatModelLabel(answeredBy.data);
     return closeInterruptedApprovals({
@@ -417,7 +467,7 @@ export function decodePersistedAssistantToolMessage(
       ...(report.success ? { contextBudget: report.data } : {}),
       ...(reasoning ? { reasoning } : {}),
       ...(thinkingRecordSchema.safeParse(parsed.thinking).success ? { thinking: thinkingRecordSchema.parse(parsed.thinking) } : {}),
-      ...(steps.success ? { steps: steps.data } : {}),
+      ...(steps ? { steps } : {}),
       ...(unavailableTools?.length ? { unavailableTools } : {}),
       ...(typeof parsed.skippedTool === "string" ? { skippedTool: parsed.skippedTool.slice(0, 100) } : {}),
       tools,
