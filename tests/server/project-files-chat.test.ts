@@ -919,6 +919,51 @@ for (const approvalRule of ["full", "ask"] as const) test(`updated instructions 
   assert.match(prompts[3], /保留原件/);
 });
 
+test("a revision keeps provider order when the second text block produces the first delta", async t => {
+  const { currentTurn } = await import("@/lib/agent/turn-context");
+  const { observeLanguageModel } = await import("@/lib/models/observe-language");
+  const { savedAnswerText, savedFinalStepText } = await import("@/lib/ai/answer-text");
+  providerState.chatFactory = (ref, options) => observeLanguageModel(languageModel, ref, () => languageModel, options);
+  const { id: chatId } = await db.chat.create({ data: { title: "Interleaved revision" } });
+  const prompts: LanguageModelV3Prompt[] = [];
+  t.mock.method(languageModel, "doStream", async options => {
+    prompts.push(options.prompt);
+    const first = prompts.length === 1;
+    if (first) {
+      const state = currentTurn()!.steering!;
+      assert.ok(state.submit({ target: state.snapshot().target, id: crypto.randomUUID(), text: "Use a heading." }));
+    }
+    return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      controller.enqueue({ type: "text-start", id: "a" });
+      if (prompts.length === 2) {
+        controller.enqueue({ type: "text-start", id: "b" });
+        controller.enqueue({ type: "text-delta", id: "b", delta: "ings" });
+        controller.enqueue({ type: "text-delta", id: "a", delta: "## Find" });
+        controller.enqueue({ type: "text-end", id: "b" });
+      } else controller.enqueue({ type: "text-delta", id: "a", delta: first ? "Draft 📝." : "OK." });
+      controller.enqueue({ type: "text-end", id: "a" });
+      controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage });
+      controller.close();
+    } }) };
+  });
+  const send = async (id: string) => wireText(await route.POST(request({ chatId, storedHistory: true, messages: [ui(id, id)] })));
+  const wire = await send("draft");
+  assert.match(wire, /"state":"applied"/);
+  const row = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
+  const saved = decodePersistedAssistantToolMessage(row.content)!;
+  assert.equal(saved.text, "Draft 📝.## Findings");
+  assert.equal(saved.steering?.[0].textOffset, "Draft 📝.".length);
+  assert.equal(savedFinalStepText(saved), "## Findings");
+  assert.deepEqual(savedAnswerText(saved), { earlier: "Draft 📝.", body: "## Findings",
+    full: "Draft 📝.\n\n## Findings", sections: ["Draft 📝.", "## Findings"] });
+  await send("follow-up");
+  const replay = prompts[2].filter(item => item.role === "assistant").flatMap(item =>
+    typeof item.content === "string" ? [item.content] : item.content.flatMap(part => part.type === "text" ? [part.text] : []));
+  // Plain assistant history joins the provider's steps with a newline.
+  assert.deepEqual(replay, ["Draft 📝.\n## Findings"]);
+});
+
 test("an update takes precedence over automatically continuing a truncated answer", async t => {
   const { currentTurn } = await import("@/lib/agent/turn-context");
   const { observeLanguageModel } = await import("@/lib/models/observe-language");

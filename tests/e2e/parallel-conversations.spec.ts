@@ -1,30 +1,44 @@
 import { test as base, expect, type Page } from "@playwright/test";
-import { decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
+import { decodePersistedAssistantToolMessage, decodePersistedUserMessage } from "../../src/lib/ai/ui-message";
 import { chatTitle } from "../helpers/chat-header";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { openWorkspace } from "../helpers/workspace-entry";
 import { browserApi, browserData } from "../helpers/browser-api";
 import { configureOfflineModels } from "../helpers/model-fixture";
 import { openRecentConversations } from "../helpers/conversations";
+import { fadedWords, recordWordFades, wordHighlights } from "../helpers/word-fades";
 import { testPng } from "../helpers/model-provider";
 
 /*
  * Answers the service holds: leaving a conversation while it answers leaves
  * the answer running; coming back, or reloading, shows it as it is written;
  * one that ends unseen is unread until opened; stopping is the one thing that
- * ends it early. Against the real service with the offline model, which echoes
- * the prompt; the service writes the answer out word by word, so a long prompt
- * makes an answer that takes several seconds.
+ * ends it early. The offline provider releases a known prefix and pauses
+ * until the test observes the corresponding state in the real service.
  */
 
+const tokens = Array.from({ length: 300 }, (_, i) => `w${i}`);
+const question = (gate: string) => "OFFLINE_STREAM_GATE_" + gate + " " + tokens.join(" ");
+const LONG = question("long");
+const LAST_WORD = tokens.at(-1)!;
+const prefix = "离线回答：" + tokens.slice(0, 50).join(" ");
+const rest = " " + tokens.slice(50).join(" ");
+const firstPrefix = "甲的" + prefix;
+const secondPrefix = "乙的" + prefix;
+
 const test = base.extend<{ app: Awaited<ReturnType<typeof startStandaloneServer>> }>({
-  app: async ({}, runTest) => { const app = await startStandaloneServer({ modelFixture: true }); try { await runTest(app); } finally { await app.close(); } },
+  app: async ({}, runTest) => {
+    const app = await startStandaloneServer({ modelFixture: true, gatedReplies: {
+      long: [prefix, rest],
+      first: [firstPrefix, " " + tokens.slice(50, 150).join(" "), " " + tokens.slice(150).join(" ")],
+      second: [secondPrefix, rest],
+      next: [prefix, rest + " again"],
+    } });
+    try { await runTest(app); } finally { await app.close(); }
+  },
 });
 test.describe.configure({ timeout: 90_000 });
-
-const LONG = Array.from({ length: 300 }, (_, i) => `w${i}`).join(" ");
-const LAST_WORD = "w299";
-type Message = { role: string; content: string; status?: string };
+type Message = { role: string; content: string; status?: string; clientMessageId: string | null };
 
 declare global {
   interface Window {
@@ -147,6 +161,7 @@ test("an answer keeps being written after leaving its conversation, shows live o
   await expect(title(page)).toHaveText("第一段");
   await expect(transcript(page)).toContainText("离线回答：w0");
   await expect(page.getByRole("button", { name: "停止", exact: true })).toBeVisible();
+  app.releaseProvider("long");
   await expect(answer(page)).toContainText(LAST_WORD, { timeout: 30_000 });
   await expect(page.getByRole("button", { name: "发送", exact: true })).toBeVisible();
   // Saved once, whole, by the service.
@@ -157,8 +172,11 @@ test("an answer keeps being written after leaving its conversation, shows live o
 
   // An answer that ends while another conversation is open is unread until opened.
   await send(page, LONG);
-  await expect(transcript(page)).toContainText("离线回答：w0");
+  await expect(answer(page)).toContainText(prefix);
+  await expect(answer(page)).not.toContainText(LAST_WORD);
   await row(sidebar, "第二段").click();
+  await expect(title(page)).toHaveText("第二段");
+  app.releaseProvider("long");
   await expect(row(sidebar, "第一段").locator(".sidebar-chat-dot")).toHaveAttribute("data-state", "unread", { timeout: 30_000 });
   await expect(row(sidebar, "第一段")).toHaveAccessibleName(/有新回答/);
   await row(sidebar, "第一段").click();
@@ -181,9 +199,13 @@ test("stopping asks the service to stop, and what was written is kept once", asy
   await expect.poll(async () => (await summaryOf(page, app.origin, id)).answering).toBe(false);
   await expect.poll(async () => (await messagesOf(page, app.origin, id)).map(message => message.role)).toEqual(["user", "assistant"]);
   const kept = (await messagesOf(page, app.origin, id))[1].content;
+  expect(kept).toContain(prefix);
   expect(kept).not.toContain(LAST_WORD);
-  // Really stopped: nothing more is written to it afterwards.
-  await page.waitForTimeout(1_500);
+  // Releasing the stopped request cannot append anything to the saved row.
+  app.releaseProvider("long");
+  await page.reload();
+  await expect(answer(page)).toContainText(prefix);
+  await expect(answer(page)).not.toContainText(LAST_WORD);
   expect((await messagesOf(page, app.origin, id))[1].content).toBe(kept);
   // A stopped answer was watched; it is not left unread.
   expect((await summaryOf(page, app.origin, id)).unread).toBe(false);
@@ -302,7 +324,9 @@ test("a reload mid-answer picks the answer up again, without writing it twice", 
   await expect(transcript(page)).toContainText("离线回答：w0");
   await page.reload();
   await expect(title(page)).toHaveText("重新载入");
-  await expect(transcript(page)).toContainText("离线回答：w0");
+  await expect(answer(page)).toContainText(prefix);
+  await expect(answer(page).locator("span[data-block]")).toHaveCount(0);
+  app.releaseProvider("long");
   await expect(answer(page)).toContainText(LAST_WORD, { timeout: 30_000 });
   await expect.poll(async () => (await messagesOf(page, app.origin, id)).map(message => message.role)).toEqual(["user", "assistant"]);
   await expect(transcript(page).getByText(/离线回答：w0/)).toHaveCount(1);
@@ -327,6 +351,7 @@ test("a task's run shows in its open conversation as it is written", async ({ pa
   expect(await answer(page).textContent()).not.toContain(LAST_WORD);
   await expect(transcript(page).locator('[data-message-role="user"]').last()).toContainText(LAST_WORD);
   await expect(transcript(page).locator('[data-message-role="assistant"]').first()).not.toContainText("w0");
+  app.releaseProvider("long");
   await expect(answer(page)).toContainText(LAST_WORD, { timeout: 30_000 });
   await expect.poll(async () => ((await browserData(page, `${app.origin}/api/tasks`)) as { lastStatus: string | null }[])[0].lastStatus, { timeout: 20_000 }).toBe("done");
   await expect(transcript(page).getByText(/离线回答：w0/)).toHaveCount(1);
@@ -379,6 +404,7 @@ test("a message written while the answer is coming waits in the queue and is sen
   await queue.getByRole("listitem").filter({ hasText: "不要了的问题" }).getByRole("button", { name: "移除这条排队的消息", exact: true }).click();
   await expect(queue.getByText("不要了的问题", { exact: true })).toHaveCount(0);
   // The answer ends; the queued message goes by itself, in order, and the queue empties.
+  app.releaseProvider("long");
   await expect(transcript(page)).toContainText("离线回答：接着问的问题", { timeout: 40_000 });
   await expect(queue).toHaveCount(0);
   await expect.poll(async () => (await messagesOf(page, app.origin, id)).map(message => message.role)).toEqual(["user", "assistant", "user", "assistant"]);
@@ -442,40 +468,152 @@ test("switching between conversations that are answering shows each where it has
   await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
   const first = await conversation(page, app.origin, "甲");
   const second = await conversation(page, app.origin, "乙");
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.goto(`${app.origin}/chat?conversationId=${first}`);
   await expect(title(page)).toHaveText("甲");
   const sidebar = await openRecentConversations(page);
   const followed: string[] = [];
   page.on("request", request => { if (request.method() === "GET" && /\/api\/chat\/[^/]+\/stream/.test(request.url())) followed.push(request.url()); });
-  // Words of the answer on screen: the last message's.
-  const words = () => transcript(page).locator("[data-message-id]").last().innerText().then(text => (text.match(/\bw\d+\b/g) ?? []).length);
+  // Both questions also contain all 300 tokens. Track the same assistant
+  // row through every switch, including the final return to a finished turn.
+  const user = transcript(page).locator('[data-message-role="user"]');
+  const assistant = transcript(page).locator('[data-message-role="assistant"]');
+  const body = assistant.locator("[data-chat-copy-body] .markdown-message");
+  const words = () => body.innerText().then(text => (text.match(/\bw\d+\b/g) ?? []).length);
+  async function begin(gate: string, start: string) {
+    const prompt = question(gate);
+    await send(page, prompt);
+    await expect(user).toContainText(prompt);
+    await expect(body).toHaveText(start);
+    const userId = await user.getAttribute("data-message-id");
+    const answerId = await assistant.getAttribute("data-message-id");
+    expect(userId).toBeTruthy();
+    expect(answerId).toBeTruthy();
+    return { userId: userId!, answerId: answerId!, prompt, expected: start + rest };
+  }
 
-  await send(page, LONG);
-  await expect(transcript(page)).toContainText("离线回答：w0");
+  const firstTurn = await begin("first", firstPrefix);
   await row(sidebar, "乙").click();
   await expect(title(page)).toHaveText("乙");
-  await send(page, LONG);
-  await expect(transcript(page)).toContainText("离线回答：w0");
+  const secondTurn = await begin("second", secondPrefix);
+  expect(firstTurn.answerId).not.toBe(secondTurn.answerId);
 
-  // Back to the first: there at once, further on than when it was left, and still going.
+  // Back to the first at the paused prefix, then live updates resume.
   await row(sidebar, "甲").click();
   await expect(title(page)).toHaveText("甲");
-  await expect(transcript(page)).toContainText("离线回答：w0", { timeout: 1_000 });
+  await expect(body).toHaveText(firstPrefix, { timeout: 1_000 });
+  await expect(user).toHaveAttribute("data-message-id", firstTurn.userId);
+  await expect(assistant).toHaveAttribute("data-message-id", firstTurn.answerId);
   const shown = await words();
+  expect(shown).toBe(50);
+  await expect(answer(page).locator("span[data-block]")).toHaveCount(0);
+  await page.evaluate(recordWordFades);
+  app.releaseProvider("first");
   await expect.poll(words).toBeGreaterThan(shown);
+  await expect(body).toHaveText(firstPrefix + " " + tokens.slice(50, 150).join(" "));
   await expect(page.getByRole("button", { name: "停止", exact: true })).toBeVisible();
-  // And again to the second, which went on meanwhile too.
+  expect((await fadedWords(page)).at(-1)).toBe("w149");
+  // The second is still waiting for its own release.
   await row(sidebar, "乙").click();
-  await expect(transcript(page)).toContainText("离线回答：w0", { timeout: 1_000 });
+  await expect(body).toHaveText(secondPrefix, { timeout: 1_000 });
+  await expect(title(page)).toHaveText("乙");
+  await expect(user).toHaveAttribute("data-message-id", secondTurn.userId);
+  await expect(assistant).toHaveAttribute("data-message-id", secondTurn.answerId);
+  await expect(answer(page).locator("span[data-block]")).toHaveCount(0);
+  expect(await page.evaluate(wordHighlights)).toEqual([]);
+  app.releaseProvider("second");
   await expect.poll(words, { timeout: 30_000 }).toBe(300);
+  await expect(body).toHaveText(secondTurn.expected);
+  app.releaseProvider("first");
   await row(sidebar, "甲").click();
+  await expect(title(page)).toHaveText("甲");
+  await expect(user).toHaveAttribute("data-message-id", firstTurn.userId);
+  await expect(assistant).toHaveAttribute("data-message-id", firstTurn.answerId);
   await expect.poll(words, { timeout: 30_000 }).toBe(300);
+  await expect(body).toHaveText(firstTurn.expected);
   expect(followed, "nothing was read again from the start").toEqual([]);
-  for (const id of [first, second]) {
+  for (const [id, turn] of [[first, firstTurn], [second, secondTurn]] as const) {
     await expect.poll(async () => (await messagesOf(page, app.origin, id)).map(message => message.role)).toEqual(["user", "assistant"]);
+    const [request, reply] = await messagesOf(page, app.origin, id);
+    expect(request.clientMessageId).toBe(turn.userId);
+    expect(reply.clientMessageId).toBe(turn.answerId);
+    expect(decodePersistedUserMessage(request.content)?.text ?? request.content).toBe(turn.prompt);
+    expect((reply.content.match(/\bw\d+\b/g) ?? []).length).toBe(300);
+    expect(decodePersistedAssistantToolMessage(reply.content)?.text).toBe(turn.expected);
   }
-  // Each answer whole and once, as saved.
-  for (const id of [first, second]) expect(((await messagesOf(page, app.origin, id))[1].content.match(/\bw\d+\b/g) ?? []).length).toBe(300);
+});
+
+test("a cached reader follows a new turn started elsewhere while another conversation was open", async ({ page, app, context }) => {
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  const id = await conversation(page, app.origin, "共享会话");
+  await conversation(page, app.origin, "另一会话");
+  await page.goto(`${app.origin}/chat?conversationId=${id}`);
+  const sidebar = await openRecentConversations(page);
+  const writer = await context.newPage();
+  const reads: string[] = [];
+  const body = (tab: Page) => answer(tab).locator("[data-chat-copy-body] .markdown-message");
+  page.on("request", request => {
+    if (request.method() === "GET" && new URL(request.url()).pathname === `/api/chat/${id}/stream`) reads.push(request.url());
+  });
+  try {
+    await writer.goto(`${app.origin}/chat?conversationId=${id}`);
+    await send(writer, LONG);
+    await expect(body(page)).toHaveText(prefix);
+    await row(sidebar, "另一会话").click();
+    await expect(title(page)).toHaveText("另一会话");
+    app.releaseProvider("long");
+    await expect(answer(writer)).toContainText(LAST_WORD);
+    const dot = row(sidebar, "共享会话").locator(".sidebar-chat-dot");
+    await expect(dot).not.toHaveAttribute("data-state", "working");
+    await send(writer, question("second"));
+    await expect(body(writer)).toHaveText(secondPrefix);
+    await expect(dot).toHaveAttribute("data-state", "working");
+    expect(reads).toHaveLength(1);
+
+    await row(sidebar, "共享会话").click();
+    await expect(body(page)).toHaveText(secondPrefix);
+    await expect(answer(page).locator("span[data-block], [data-streaming]")).toHaveCount(0);
+    expect(reads).toHaveLength(2);
+    app.releaseProvider("second");
+    await expect(body(page)).toHaveText(secondPrefix + rest);
+    await expect(transcript(page).locator('[data-message-role="assistant"]')).toHaveCount(2);
+    expect(reads).toHaveLength(2);
+  } finally {
+    await writer.close();
+  }
+});
+
+test("the first conversation created from a draft refreshes a completed turn read in another window", async ({ page, app, context }) => {
+  await openWorkspace(page, app.origin);
+  await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
+  await send(page, "第一问");
+  await expect(answer(page)).toContainText("离线回答：第一问");
+  const [{ id }] = await browserData(page, `${app.origin}/api/conversations`) as { id: string }[];
+  expect((await browserApi(page, `${app.origin}/api/conversations/${id}`, "PATCH", { title: "从空白开始" })).status).toBe(200);
+  await conversation(page, app.origin, "暂时离开");
+  const sidebar = await openRecentConversations(page);
+  await row(sidebar, "暂时离开").click();
+  await expect(title(page)).toHaveText("暂时离开");
+
+  const writer = await context.newPage();
+  try {
+    await writer.goto(`${app.origin}/chat?conversationId=${id}`);
+    await expect(answer(writer)).toContainText("离线回答：第一问");
+    await send(writer, "另一扇窗口");
+    await expect(answer(writer)).toContainText("离线回答：另一扇窗口");
+    await expect.poll(async () => {
+      const summary = await summaryOf(writer, app.origin, id);
+      return [summary.messageCount, summary.answering, summary.unread];
+    }).toEqual([4, false, false]);
+    const cached = row(sidebar, "从空白开始");
+    await expect(cached.locator(".sidebar-chat-dot")).not.toHaveAttribute("data-state", "working");
+    await cached.click();
+    await expect(answer(page)).toContainText("离线回答：另一扇窗口");
+    await expect(transcript(page).locator('[data-message-role="assistant"]')).toHaveCount(2);
+  } finally {
+    await writer.close();
+  }
 });
 
 test("a message sent before leaving its conversation does not come back into its message box", async ({ page, app }) => {
@@ -498,6 +636,8 @@ test("a message sent before leaving its conversation does not come back into its
   await expect(box).toHaveValue("");
   // Left again, and it ends while elsewhere: still nothing comes back.
   await row(sidebar, "别处").click();
+  await expect(title(page)).toHaveText("别处");
+  app.releaseProvider("long");
   await expect.poll(async () => (await summaryOf(page, app.origin, first)).answering, { timeout: 30_000 }).toBe(false);
   await row(sidebar, "送出后离开").click();
   await expect(title(page)).toHaveText("送出后离开");
@@ -535,11 +675,13 @@ test("a stop delayed in a second window leaves the next turn running", async ({ 
     expect(new URL((await requested).url()).searchParams.get("turnId")).toMatch(/^[a-f0-9-]{36}$/);
     await page.getByRole("button", { name: "停止", exact: true }).click();
     await expect(page.getByRole("button", { name: "发送", exact: true })).toBeVisible();
-    await send(page, `${LONG} again`);
+    await send(page, question("next") + " again");
+    await expect(answer(page)).toContainText(prefix);
     await expect.poll(async () => (await summaryOf(page, app.origin, id)).answering).toBe(true);
     const late = other.waitForResponse(response => response.request().method() === "DELETE" && new URL(response.url()).pathname === stopPath);
     release();
     expect((await (await late).json()).data.stopped).toBe(false);
+    app.releaseProvider("next");
   } finally {
     release();
     await other.close();

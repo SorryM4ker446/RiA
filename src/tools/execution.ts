@@ -12,9 +12,9 @@ import type { DeferredTool } from "./definitions/find-extension-tools";
 import { bindSearchRoute } from "./definitions/search-route";
 import { ToolRunError } from "@/lib/chat/tool-failure";
 import { ApiError } from "@/lib/server/api-error";
-import { beginToolStep, StepRefused } from "@/lib/agent/tool-runtime";
+import { beginToolStep, StepRefused, type ToolDispatch, type ToolOutcome } from "@/lib/agent/tool-runtime";
 import { notifyObserver } from "@/lib/observer";
-import { isBudgetRefusal } from "@/lib/agent/run-budget";
+import { isBudgetRefusal, UNKNOWN_STEP_OUTCOME } from "@/lib/agent/run-budget";
 import { createModelRuntime } from "@/lib/agent/model-runtime";
 import { logToolExecution } from "@/lib/server/tool-log";
 import { LOCAL_WORKSPACE_ID } from "@/lib/local/workspace";
@@ -44,7 +44,9 @@ import { currentTurn } from "@/lib/agent/turn-context";
 import { t } from "@/lib/locale";
 
 type TurnConstraints = {
+  onToolDispatch?: ToolDispatch;
   restartHistory?: import("@/lib/chat/restart-evidence").RestartHistory;
+  interruptedAction?: ReturnType<typeof import("@/lib/chat/restart-evidence").interruptedActionCheck>;
   steering?: import("@/lib/chat/steering").TurnSteering;
   resumedRecords?: readonly import("@/lib/chat/steering").SteeringRecord[];
 };
@@ -199,6 +201,7 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
   let grantId: string | undefined;
   const step = await beginToolStep(owner, { toolName: tool.id, toolCallId: options.toolCallId, input: inputRecord }, {
     signal, onReceiptFailure: options.onStepRecordFailure,
+    preparing: !options.parentToolCallId && options.toolCallId ? options.onToolDispatch?.preparing : undefined,
     scope: options.delegation?.scope,
     verifyAccess: folderTool || options.automaticApproval && tool.approval ? async client => {
       if (folderTool && !grantId) throw new ApiError({ code: "FORBIDDEN", message: t("server.workspace.notChosen") });
@@ -210,7 +213,16 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
     } : undefined,
   });
   if (!step.allowed) return { output: skippedResult(tool, input, step.reason), input };
-  const { settle: settleStep } = step;
+  let report: ReturnType<ToolDispatch> | undefined;
+  const closeUnknown = () => step.settle({ state: "cancelled", errorCode: UNKNOWN_STEP_OUTCOME });
+  // An abort can reject execute before the stream's cancellation handler
+  // runs. Both paths settle the same reservation, at most once.
+  const settleStep = (data: Parameters<typeof step.settle>[0], result?: ToolOutcome) => {
+    if (report && signal?.aborted) return closeUnknown();
+    const recorded = step.settle(data);
+    if (result) report?.({ ...result, recorded });
+    return recorded;
+  };
   const { search } = options;
   const beforeSubmit = search ? async () => {
     await step.requirePermission();
@@ -305,7 +317,11 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
           modelRef: options.modelRef,
           trigger,
           remainingResultBudget,
-          signal, scheduled: options.scheduled, beforeSubmit,
+          signal, scheduled: options.scheduled,
+          beforeSubmit: async () => {
+            await beforeSubmit();
+            step.beginSubmission("prepare");
+          },
         })
       : parsedInput.data;
     const preparedParsedInput = tool.inputSchema.safeParse(preparedInput);
@@ -383,6 +399,12 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
       if (options.steering?.pending) return { output: superseded, input };
       options.beforeAction?.();
       options.steering?.startedTool(tool.id);
+      step.beginSubmission("execute");
+      if (step.id && options.toolCallId && !options.parentToolCallId) {
+        // Keep the SDK's validated input. Preparation may have added private
+        // execution state that must never be copied into a chat message.
+        report = options.onToolDispatch?.({ toolName: tool.id, toolCallId: options.toolCallId, input, closeUnknown });
+      }
       output = await tool.execute({
         discoveryCatalog: options.discoveryCatalog,
         restartHistory: options.restartHistory,
@@ -446,7 +468,9 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
         // condition is an upstream failure.
         errorCode: reason === "temporarilyUnavailable" ? "UPSTREAM_FAILED" : "CONFIGURATION_ERROR",
       });
-      return { output: builder({ input: preparedParsedInput.data, reason, error }), input: preparedParsedInput.data };
+      const unavailable = builder({ input: preparedParsedInput.data, reason, error });
+      await settleStep({ state: "skipped" }, { output: unavailable });
+      return { output: unavailable, input: preparedParsedInput.data };
     }
     const requestId =
       output && typeof output === "object" && "requestId" in output && typeof output.requestId === "string"
@@ -462,14 +486,14 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
     });
     // The step carries the same facts as the log, plus the artifact when
     // the step produced one, so the record and the log cannot disagree.
-    await settleStep({ state: toolStepState(tool.id, output), output: summarizeToolResult(tool.id, output) });
+    await settleStep({ state: toolStepState(tool.id, output), output: summarizeToolResult(tool.id, output) }, { output });
 
     return { output, input: preparedParsedInput.data };
   } catch (error) {
     if (error instanceof StepRefused) {
       const changed = error.reason === ruleChanged.skipped;
       const output = changed ? ruleChanged : skippedResult(tool, input, error.reason);
-      await settleStep({ state: "skipped", ...(changed ? { output } : { errorCode: error.reason }) });
+      await settleStep({ state: "skipped", ...(changed ? { output } : { errorCode: error.reason }) }, { output });
       return { output, input };
     }
     const failure = folderTool ? workspaceRefusal(error) ?? error : error;
@@ -481,7 +505,8 @@ export async function executeRegisteredTool(tool: AnyToolDescriptor, input: unkn
       durationMs: Date.now() - startedAt,
       errorCode,
     });
-    await settleStep({ state: "failed", errorCode });
+    await settleStep({ state: "failed", errorCode }, report
+      ? { error: failure instanceof ApiError ? failure : new ToolRunError(failure) } : undefined);
     throw failure;
   } finally {
     // Reached by every early return above that has not already settled the
@@ -813,8 +838,10 @@ export async function createModelTools(options?: TurnConstraints & { budget?: Co
         preflightRefusals.set(input as object, refusal);
         return false;
       }
-      const repeat = actionIdentity(tool, input)?.repeat;
+      const identity = actionIdentity(tool, input);
+      const repeat = identity?.repeat;
       if (repeat === "confirm") return decision(true);
+      if (identity && await options?.interruptedAction?.(tool.id, input, saved => actionKey(tool.id, saved) === identity.key)) return decision(true);
       if (options?.restartHistory && await matchesUnconfirmedOperation(options.restartHistory, tool.id, input)) return decision(true);
       const asks = typeof tool.requiresApproval === "function" ? await tool.requiresApproval(input, { chatId: options?.chatId }) : true;
       if (!asks || !tool.reviewAction || !tool.approval || approvalFor(await conversationApprovalRule(options?.chatId), tool.approval) !== "review") return decision(asks || repeat === "denied");

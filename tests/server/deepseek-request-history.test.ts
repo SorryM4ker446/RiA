@@ -257,10 +257,19 @@ test("continuing a stopped verification gives a new command its own terminal ses
   const retry = command(verifyId, verify, {
     binding: { sessionId: previousSession, grantId: grant.id, cwd: currentGrant.realPath, revision: currentGrant.updatedAt.toISOString() },
   });
-  const continued = await answer(chat.id, FLASH, [...await loadHistory(chat.id), user("continue-registration", "Continue the verification without registering again.")], [
+  const requested = await answer(chat.id, FLASH, [...await loadHistory(chat.id), user("continue-registration", "Continue the verification without registering again.")], [
     { call: retry },
-    { text: "Verified REG-63." },
   ]);
+  // There was no exit receipt for the first verification. The new command
+  // needs a fresh decision even in a conversation with full access.
+  const history = await loadHistory(chat.id);
+  const pending = history.at(-1)?.parts.find(part => "toolCallId" in part && part.toolCallId === verifyId);
+  assert.ok(pending && "state" in pending && pending.state === "approval-requested");
+  assert.equal(pending.type, "tool-runTerminalCommand");
+  assert.equal(existsSync(receipt), false);
+  assert.equal(readFileSync(ledger, "utf8"), "REG-63\n");
+  Object.assign(pending, { state: "approval-responded", approval: { ...pending.approval, approved: true } });
+  const continued = [...requested, ...await answer(chat.id, FLASH, history, [{ text: "Verified REG-63." }])];
   assert.equal(existsSync(receipt), true, "the resumed verification created its receipt instead of being refused as already executed");
   assert.equal(readFileSync(receipt, "utf8"), "VERIFIED REG-63\n");
   assert.equal(readFileSync(ledger, "utf8"), "REG-63\n");

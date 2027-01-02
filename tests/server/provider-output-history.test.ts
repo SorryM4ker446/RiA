@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { NextRequest } from "next/server";
+import { readUIMessageStream, type UIMessage, type UIMessageChunk } from "ai";
+import { compactBacklog } from "@/lib/chat/stream-backlog";
 import { createTestDatabase } from "../helpers/database";
 import { localAccessCookie } from "../helpers/local-access";
 
@@ -36,10 +38,10 @@ function responses(hidden: boolean) {
       { type: "response.reasoning_summary_text.delta", ...item, delta: summary },
       { type: "response.reasoning_summary_part.done", ...item },
     ],
+    { type: "response.output_item.added", output_index: 1, item: { ...message, phase: hidden ? undefined : message.phase, status: "in_progress", content: [] } },
     { type: "response.output_item.done", output_index: 0, item: reasoning },
-    { type: "response.output_item.added", output_index: 1, item: { ...message, status: "in_progress", content: [] } },
-    { type: "response.output_text.delta", output_index: 1, item_id: message.id, delta: answer },
-    { type: "response.output_item.done", output_index: 1, item: message },
+    ...[answer.slice(0, 2), answer.slice(2)].map(delta => ({ type: "response.output_text.delta", output_index: 1, item_id: message.id, delta })),
+    { type: "response.output_item.done", output_index: 1, item: hidden ? { ...message, phase: undefined } : message },
     { type: "response.completed", response: { ...head, output: [reasoning, message], status: "completed",
       usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } },
   ];
@@ -98,15 +100,48 @@ for (const [protocol, events] of [["messages", messages], ["responses", response
     const wire = await response.text();
     await compactionsSettled();
     assert.equal(response.status, 200, wire);
-    assert.doesNotMatch(wire, /opaque-provider-only|encrypted_content|redactedData|signature|"type":"error"/);
+    assert.doesNotMatch(wire, /opaque-provider-only|encrypted_content|redactedData|signature|rs_1|msg_1|"type":"error"/);
     assert.equal(calls, 1);
-    const parts = wire.split("\n").flatMap(line => line.startsWith("data: {") ? [JSON.parse(line.slice(6))] : []);
+    const chunks = (value: string) => value.split("\n").flatMap(line => line.startsWith("data: {") ? [JSON.parse(line.slice(6))] : []);
+    const parts = chunks(wire);
+    const open = new Set<string>();
+    for (const part of parts) {
+      if (!/^(?:text|reasoning)-/.test(part.type)) continue;
+      if (part.type.endsWith("-start")) {
+        assert.equal(open.has(part.id), false);
+        open.add(part.id);
+      } else {
+        assert.ok(open.has(part.id));
+        if (part.type.endsWith("-end")) open.delete(part.id);
+      }
+    }
+    assert.equal(open.size, 0);
     const text = (type: string) => parts.filter(part => part.type === type).map(part => part.delta).join("");
     assert.equal(text("text-delta"), answer);
     assert.equal(text("reasoning-delta"), hidden ? "" : summary);
     const row = await db.message.findFirstOrThrow({ where: { chatId, role: "assistant" } });
     const ui = mapStoredMessagesToUI([row]).uiMessages[0];
     assert.doesNotMatch(JSON.stringify(ui), /opaque-provider-only|encrypted_content|redactedData|signature/);
+    if (protocol === "responses") {
+      const publicMetadata = { riaDisplay: { phase: "final_answer" } };
+      assert.deepEqual(parts.find(part => part.type === "text-start").providerMetadata, hidden ? undefined : publicMetadata);
+      assert.deepEqual(parts.find(part => part.type === "text-end").providerMetadata, publicMetadata);
+      const spans = [{ phase: "final_answer", start: 0, end: answer.length }];
+      assert.deepEqual((ui.metadata as { steps: { phases: unknown }[] }).steps[0].phases, spans);
+      assert.doesNotMatch(row.content, /textPhases|riaReasoning|openai-responses-v1|opaque-provider-only/);
+      const replay = compactBacklog([new TextEncoder().encode(wire)]);
+      assert.equal(replay.replay.textLength, answer.length);
+      const data = chunks(new TextDecoder().decode(replay.bytes));
+      assert.equal(data.filter(part => part.type === "text-delta").length, 1);
+      let restored: UIMessage | undefined;
+      for await (const message of readUIMessageStream({ stream: new ReadableStream<UIMessageChunk>({ start(controller) {
+        for (const chunk of data) controller.enqueue(chunk);
+        controller.close();
+      } }) })) restored = message;
+      assert.ok(restored);
+      assert.equal(getTextFromUIMessage(restored), answer);
+      assert.deepEqual(restored.parts.find(part => part.type === "text")?.providerMetadata, publicMetadata);
+    }
     assert.equal(getTextFromUIMessage(ui), answer);
     assert.equal(readThinking(ui)?.text, hidden ? "" : summary);
     assert.equal(readThinking(ui)?.kind, hidden ? "hidden" : "summary");

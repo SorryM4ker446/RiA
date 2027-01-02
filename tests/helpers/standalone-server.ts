@@ -13,7 +13,10 @@ import { createDesktopLogger, createDesktopLogSink } from "../../electron/logger
 
 type ProviderCall = { stream: boolean; messages: Array<{ role: string; content: unknown }>; toolCount?: number };
 
+export type GatedReplies = Record<string, [string, string, ...string[]]>;
+
 export async function startStandaloneServer(options: { modelFixture?: boolean; modelContextLength?: number; desktopScheduler?: boolean; serverEntry?: string; extensionFixtureOrigin?: string; externalDesktop?: string;
+  gatedReplies?: GatedReplies;
   metered?: { key: string; limit: number };
 } = {}) {
   if (options.metered && (!options.desktopScheduler || options.modelFixture || options.serverEntry ||
@@ -49,6 +52,7 @@ export async function startStandaloneServer(options: { modelFixture?: boolean; m
     OPENROUTER_API_KEY: options.modelFixture ? "offline-fixture-placeholder" : "",
     OUTBOUND_PROXY_URL: "", HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "", http_proxy: "", https_proxy: "", all_proxy: "",
     RIA_HTTP_FIXTURE: options.modelFixture ? "1" : "0",
+    RIA_FIXTURE_STREAMS: JSON.stringify(options.gatedReplies ?? {}),
     RIA_FIXTURE_CONTEXT_LENGTH: String(options.modelContextLength ?? 200_000),
     RIA_EXTENSION_FIXTURE_ORIGIN: options.extensionFixtureOrigin ?? "",
     RIA_CACHE_DIRECTORY: cacheDirectory, DESKTOP_SMOKE_TEST: "0",

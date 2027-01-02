@@ -18,7 +18,7 @@ const chat = await import("@/app/api/chat/route");
 const { decodePersistedAssistantToolMessage, encodePersistedAssistantToolMessage, encodePersistedUserMessage } = await import("@/lib/ai/ui-message");
 const { recordStep } = await import("@/lib/agent/runs");
 const { listRuns } = await import("@/lib/agent/run-history");
-const { readRestartEvidence, restartStepInput, readRestartPage, selectRestartPage, matchesUnconfirmedOperation } = await import("@/lib/chat/restart-evidence");
+const { readRestartEvidence, restartStepInput, readRestartPage, selectRestartPage, matchesUnconfirmedOperation, interruptedActionCheck } = await import("@/lib/chat/restart-evidence");
 const { bindTerminalApproval, getTerminalSession, runTerminalCommand, prepareBackgroundCommandContext } = await import("@/lib/terminal/runtime");
 const { applyProjectEdit, bindProjectEdit } = await import("@/lib/project-files/service");
 const { applyUndo, prepareUndoContext } = await import("@/lib/checkpoints/undo");
@@ -175,6 +175,114 @@ const pendingApproval = (runId: string, runIds?: string[], input = schedule) => 
 
 const completedReply = (runId: string, runIds: string[]) => encodePersistedAssistantToolMessage({
   type: "assistant-tool-message", runId, runIds, text: "The request was reviewed.", completion: { delivery: "reported" }, tools: [],
+});
+
+for (const retry of ["regenerating the original question", "regenerating a pending proposal", "a new follow-up"] as const) {
+  test(`an unresolved background command still needs approval after restart when retrying via ${retry}`, async t => {
+    const { chatId, grantId, runId, startedAt } = await workspace();
+    const id = randomUUID(), command = "echo restart-test";
+    const question = await db.message.findFirstOrThrow({ where: { chatId, role: "user" } });
+    await db.agentRun.update({ where: { id: runId }, data: { status: "succeeded", finishedAt: startedAt } });
+    await db.message.create({ data: { chatId, role: "assistant", content: completedReply(runId, [runId]), createdAt: new Date(+startedAt + 1000) } });
+    await db.agentStep.create({ data: { runId, position: 1, kind: "tool", toolName: "runTerminalCommand", state: "done",
+      startedAt, input: { grantId, command }, output: { id, grantId, status: "running" } } });
+    await db.backgroundTerminalCommand.create({ data: { id, runId, grantId, command, startedAt, grantRevision: startedAt.toISOString() } });
+    const { terminalTool } = await import("@/tools/terminal");
+    const execute = t.mock.method(terminalTool, "execute", async () => { throw new Error("unexpected resubmission"); });
+    const prompts: string[] = [];
+    t.mock.method(languageModel, "doStream", async options => {
+      prompts.push(JSON.stringify(options.prompt));
+      return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) {
+        controller.enqueue({ type: "stream-start", warnings: [] });
+        if (!execute.mock.callCount()) controller.enqueue({ type: "tool-call", toolCallId: randomUUID(), toolName: "runTerminalCommand",
+          input: JSON.stringify({ grantId, command, runInBackground: true }) });
+        controller.enqueue({ type: "finish", finishReason: { unified: execute.mock.callCount() ? "stop" : "tool-calls", raw: undefined },
+          usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } } });
+        controller.close();
+      } }) };
+    });
+    const original = retry === "regenerating the original question";
+    if (!original) {
+      assert.match(await wireText(await send(chatId, user("continue"))), /tool-approval-request/);
+      assert.equal(execute.mock.callCount(), 0);
+    }
+    const messageId = original ? question.id : "continue";
+    const response = retry === "a new follow-up" ? await send(chatId, user("again")) : await chat.POST(new NextRequest("http://localhost/api/chat", {
+      method: "POST", headers: { cookie: localAccessCookie(), "content-type": "application/json" },
+      body: JSON.stringify({ chatId, storedHistory: true, trigger: "regenerate-message", messageId,
+        messages: [original ? { id: question.id, role: "user", parts: [{ type: "text", text: question.content }] } : user("continue")] }),
+    }));
+    const wire = await wireText(response);
+    assert.equal(response.status, 200, wire);
+    assert.equal(execute.mock.callCount(), 0);
+    assert.match(wire, /tool-approval-request/);
+    assert.doesNotMatch(prompts.at(-1)!, /Execution evidence from an earlier service process/);
+  });
+}
+
+test("a background retry checks receipts, grant revisions and the original reply without loading unrelated work", async () => {
+  const { chatId, grantId, runId, startedAt } = await workspace();
+  const launch = { runId, grantId, startedAt, grantRevision: startedAt.toISOString() };
+  const command = "echo previous";
+  const checked = randomUUID();
+  await db.backgroundTerminalCommand.createMany({ data: [
+    { ...launch, id: randomUUID(), command },
+    { ...launch, id: checked, command: "echo checked" },
+    { ...launch, id: randomUUID(), command: "echo obsolete", grantRevision: new Date(+startedAt - 1).toISOString() },
+    { ...launch, id: randomUUID(), command: "echo complete", result: { status: "completed", exitCode: 0,
+      stdout: "", stderr: "", outputOmitted: false, finishedAt: startedAt.toISOString() } },
+  ] });
+  await db.agentStep.create({ data: { runId, kind: "tool", toolName: "checkTerminalCommand", state: "done", position: 1, startedAt,
+    output: { grantId, id: checked, status: "completed", exitCode: 0 } } });
+  const check = (replaced?: Parameters<typeof interruptedActionCheck>[1]["replaced"]) => {
+    const match = interruptedActionCheck(chatId, { signal: new AbortController().signal, workspaceId: grantId, replaced });
+    return (command: string) => match("runTerminalCommand", { grantId, command }, () => assert.fail("No interrupted foreground action"));
+  };
+  const orphan = check();
+  assert.equal(await orphan(command), true, "a launch record alone is enough");
+  for (const other of ["echo different", "echo complete", "echo obsolete", "echo checked"]) {
+    assert.equal(await orphan(other), false, other);
+  }
+  const evidence = await readRestartEvidence(chatId, undefined, grantId, []);
+  assert.equal(evidence?.history?.unknown, 1);
+  assert.match(evidence!.text, /checkTerminalCommand.*completed/);
+  assert.equal(await matchesUnconfirmedOperation(evidence?.history, "runTerminalCommand", { command: "echo checked" }), false);
+  const original = await db.message.create({ data: { chatId, role: "assistant", createdAt: new Date(+startedAt + 1000),
+    content: completedReply(runId, [runId]) } });
+  await db.message.create({ data: { chatId, role: "user", content: "New goal", createdAt: new Date(+startedAt + 2000) } });
+  await db.message.create({ data: { chatId, role: "assistant", content: "Done", createdAt: new Date(+startedAt + 3000) } });
+  assert.equal(await check()(command), false, "a later completed reply supersedes it");
+  assert.equal(await check(original)(command), true, "regenerating the original question still checks its own launch");
+  await db.directoryGrant.update({ where: { id: grantId }, data: { updatedAt: new Date() } });
+  assert.equal(await check(original)(command), false);
+  assert.equal(await orphan(command), false, "a cached guard must also respect the new revision");
+});
+
+test("a legacy background launch needs a fresh decision only until its matching stop receipt", async () => {
+  const { chatId, grantId, runId, startedAt } = await workspace();
+  const command = "echo legacy", id = randomUUID();
+  const check = () => interruptedActionCheck(chatId, { signal: new AbortController().signal, workspaceId: grantId })(
+    "runTerminalCommand", { grantId, command }, () => assert.fail("No interrupted foreground action"));
+  await db.agentStep.create({ data: { runId, kind: "tool", toolName: "runTerminalCommand", state: "done", position: 1, startedAt,
+    input: { grantId, command }, output: { grantId, id, status: "running" } } });
+  assert.equal(await check(), true);
+  await db.agentStep.create({ data: { runId, kind: "tool", toolName: "stopTerminalCommand", state: "done", position: 2, startedAt,
+    output: { grantId, id, status: "stopped", exitCode: null } } });
+  assert.equal(await check(), false);
+});
+
+test("a background command belongs to a legacy reply only with an unambiguous execution", async () => {
+  const { chatId, grantId, runId, startedAt } = await workspace();
+  const command = "echo old";
+  await db.agentRun.update({ where: { id: runId }, data: { status: "succeeded", finishedAt: startedAt } });
+  await db.backgroundTerminalCommand.create({ data: { id: randomUUID(), runId, grantId, command, startedAt, grantRevision: startedAt.toISOString() } });
+  await db.message.create({ data: { chatId, role: "assistant", createdAt: new Date(+startedAt + 1000),
+    content: encodePersistedAssistantToolMessage({ type: "assistant-tool-message", text: "Started.", tools: [] }) } });
+  const check = () => interruptedActionCheck(chatId, { signal: new AbortController().signal, workspaceId: grantId })(
+    "runTerminalCommand", { grantId, command }, () => assert.fail("No interrupted foreground action"));
+  assert.equal(await check(), true);
+  await db.agentRun.create({ data: { chatId, goal: "Other execution", status: "succeeded", startedAt, finishedAt: startedAt } });
+  assert.equal(await check(), false);
 });
 
 async function checkRepeatedWriteAfterApproval(t: TestContext, explicit: boolean) {

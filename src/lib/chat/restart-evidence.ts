@@ -15,6 +15,7 @@ import { isTerminalOutputTool, stripLegacyTerminalFields } from "@/lib/terminal/
 import { terminalLogReferenceSchema } from "@/lib/terminal/schema";
 import { ApiError } from "@/lib/server/api-error";
 import { t } from "@/lib/locale";
+import { createTaskInputSchema } from "@/tools/definitions/inputs";
 import { EXTERNAL_FILE_TOOLS, TERMINAL_COMPANION_TOOLS, TERMINAL_FOLDER_TOOLS, WORKSPACE_FILE_TOOLS } from "@/tools/terminal-companions";
 import { REQUEST_CONTEXT_HEADER } from "./context-report";
 import { historyTextExcerpt, previousToolOutput } from "./tool-history";
@@ -126,11 +127,23 @@ function linkedRuns(content: string, pending = false) {
   return [...new Set([...(reply.runIds ?? []), ...(reply.runId ? [reply.runId] : [])])];
 }
 
-function questionForReply(chatId: string, reply: { createdAt: Date; id: string }) {
+const beforeReply = ({ createdAt, id }: Question) => ({
+  OR: [{ createdAt: { lt: createdAt } }, { createdAt, id: { lt: id } }],
+});
+
+function questionForReply(chatId: string, reply: Question) {
   return db.message.findFirst({
-    where: { chatId, role: "user", OR: [{ createdAt: { lt: reply.createdAt } }, { createdAt: reply.createdAt, id: { lt: reply.id } }] },
+    where: { chatId, role: "user", ...beforeReply(reply) },
     orderBy: [{ createdAt: "desc" }, { id: "desc" }], select: { createdAt: true, id: true, content: true },
   });
+}
+
+async function replyEnd(chatId: string, question: Question, processStart: Date) {
+  const next = await db.message.findFirst({
+    where: { chatId, role: "user", ...afterQuestion(question), createdAt: { lt: processStart } },
+    orderBy: { createdAt: "asc" }, select: { createdAt: true },
+  });
+  return next?.createdAt ?? processStart;
 }
 
 async function approvalScope(chatId: string, replyId: string) {
@@ -213,11 +226,7 @@ export async function readRestartEvidence(chatId: string, messageId: string | un
   // guard duplicate effects. Use the latest unknown run if no page exists.
   const approvalRuns: RunIndex[] = [];
   for (const { question, linked, selectedAt } of scopes) {
-    const next = await db.message.findFirst({
-      where: { chatId, role: "user", ...afterQuestion(question), createdAt: { lt: new Date(processStart) } },
-      orderBy: { createdAt: "asc" }, select: { createdAt: true },
-    });
-    const end = next?.createdAt ?? new Date(processStart);
+    const end = await replyEnd(chatId, question, new Date(processStart));
     if (selectedAt && (selectedAt < question.createdAt || selectedAt >= end)) continue;
     const runs = await db.agentRun.findMany({
       where: { chatId, id: { in: linked, not: original?.id }, startedAt: { gte: question.createdAt, lt: end },
@@ -275,7 +284,7 @@ async function indexRun(runId: string, context: {
   // Page through the full run. Keep only record identifiers so a large
   // result (or a long sequence of reads) cannot crowd out earlier writes.
   const unknown: Reference[] = [], unfinished: Reference[] = [], recorded: Reference[] = [], completed: Reference[] = [];
-  const commands = new Set<string>();
+  const commands = new Map<string, "pending" | "recorded" | "unavailable">();
   let cursor: string | undefined;
   for (;;) {
     signal?.throwIfAborted();
@@ -285,9 +294,14 @@ async function indexRun(runId: string, context: {
       ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
     });
     for (const command of rows) {
-      commands.add(command.id);
-      if (!authorize(command.grantId === workspaceId && command.grantRevision === revision)) continue;
+      // Keep even out-of-scope IDs so their launch summaries cannot be
+      // mistaken for independent legacy records.
+      if (!authorize(command.grantId === workspaceId && command.grantRevision === revision)) {
+        commands.set(command.id, "unavailable");
+        continue;
+      }
       const result = backgroundTerminalResultSchema.safeParse(command.result);
+      commands.set(command.id, result.success ? "recorded" : "pending");
       if (!origin && result.success) continue;
       (result.success ? recorded : unfinished).push({ kind: "command", id: command.id });
     }
@@ -311,10 +325,11 @@ async function indexRun(runId: string, context: {
       const result = record(step.output);
       const terminal = isTerminalOutputTool(name);
       const id = terminal && typeof result?.id === "string" ? result.id : undefined;
-      if (id && commands.has(id)) continue;
       const launch = backgroundLaunchId(step);
       const check = id && (name === "checkTerminalCommand" || name === "stopTerminalCommand")
+        && (step.state === "done" || step.state === "failed") && step.errorCode !== UNKNOWN_STEP_OUTCOME
         && ["completed", "failed", "stopped", "timed-out"].includes(String(result?.status));
+      if (id && commands.has(id) && (!check || commands.get(id) !== "pending")) continue;
       // A settled reply can still be missing a tool receipt.
       const unresolved = step.errorCode === UNKNOWN_STEP_OUTCOME;
       if (!interrupted && !check && !launch && !unresolved) continue;
@@ -326,7 +341,11 @@ async function indexRun(runId: string, context: {
         if (!authorize(!!grant && grants.every(value => value === workspaceId) && grant.updatedAt <= step.startedAt
           && (!EXTERNAL_FILE_TOOLS.has(name) || record(step.input)?.workspaceRevision === revision))) continue;
       }
-      if (check && id) checked.add(id);
+      if (check && id) {
+        if (origin && commands.has(id) && !checked.has(id)) completed.push({ kind: "step", id: step.id });
+        checked.add(id);
+        if (commands.has(id)) continue;
+      }
       if (launch) {
         if (!checked.has(launch)) unfinished.push({ kind: "launch", id: step.id });
         continue;
@@ -341,8 +360,11 @@ async function indexRun(runId: string, context: {
     before = rows.at(-1)!.position;
   }
   const scope = scoped ? { workspaceId, grantRevision: revision } : {};
-  return { chatId, runId, ...scope, records: [...unknown, ...unfinished, ...recorded, ...completed],
-    unknown: unknown.length + unfinished.length };
+  // A saved check or stop can confirm a launch even if writing the separate
+  // background result failed. The check must pass the same grant checks.
+  const pending = unfinished.filter(item => item.kind !== "command" || !checked.has(item.id));
+  return { chatId, runId, ...scope, records: [...unknown, ...pending, ...recorded, ...completed],
+    unknown: unknown.length + pending.length };
 }
 
 function pageText(page: Awaited<ReturnType<typeof readRestartPage>>, canPage = true) {
@@ -371,10 +393,18 @@ export async function matchesUnconfirmedOperation(history: RestartHistory | unde
   return false;
 }
 
-async function matchesRun(history: RunIndex, toolName: string, input: unknown, signal?: AbortSignal) {
+function matchesSummary(toolName: string, input: unknown) {
   const request = record(input);
-  const matches = (saved: unknown) => {
+  const task = toolName === "createTask" ? createTaskInputSchema.safeParse(request).data : undefined;
+  return (saved: unknown) => {
     const prior = record(saved);
+    if (task) {
+      // The run summary holds the whole schedule, even if the prompt was
+      // clipped. Older, partial summaries still have only a title to compare.
+      const other = createTaskInputSchema.safeParse(prior).data;
+      if (other) return task.title === other.title && task.cron === other.cron && task.runAt === other.runAt
+        && task.timeZone === other.timeZone && task.prompt.slice(0, 200).trimEnd() === other.prompt.slice(0, 200).trimEnd();
+    }
     const field = toolName === "runTerminalCommand" ? "command"
       : toolName === "generateImage" ? "prompt" : toolName === "createTask" ? "title"
       : workspaceTool(toolName) ? "path" : undefined;
@@ -390,6 +420,148 @@ async function matchesRun(history: RunIndex, toolName: string, input: unknown, s
     };
     return key(priorValue) === key(request[field]);
   };
+}
+
+/** Neither a user message nor another unanswered proposal settles the
+ * previous action. A resumed approval continues its own saved reply. */
+async function previousActionReply(chatId: string, signal: AbortSignal, approvalReplyId?: string) {
+  let before: Question | undefined;
+  for (;;) {
+    signal.throwIfAborted();
+    const row = await db.message.findFirst({
+      where: { chatId, role: "assistant", ...(before && beforeReply(before)) },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      select: { id: true, clientMessageId: true, createdAt: true, status: true },
+    });
+    if (!row) return;
+    before = row;
+    if (approvalReplyId && (row.id === approvalReplyId || row.clientMessageId === approvalReplyId)) continue;
+    // Avoid loading a large successful answer on every tool turn. Only
+    // decoded tool states can establish a pending decision, including in
+    // older replies without a completion field or a run id.
+    const stored = await db.message.findFirst({
+      where: { chatId, id: row.id, role: "assistant", OR: [
+        { status: "error" }, { content: { contains: "approval-requested" } },
+      ] },
+      select: { content: true },
+    });
+    const reply = stored && decodePersistedAssistantToolMessage(stored.content);
+    if (row.status !== "error" && reply?.tools.some(tool => tool.state === "approval-requested")) continue;
+    return { id: row.id, createdAt: row.createdAt, stopped: row.status === "error" ? reply : null };
+  }
+}
+
+/** A stopped regeneration leaves the previous branch intact. A failed write
+ * can also leave no assistant row at all. Check the execution records even
+ * then, without attaching the old branch or its approvals to the prompt. */
+export function interruptedActionCheck(chatId: string, options: {
+  approvalReplyId?: string; workspaceId?: string; signal: AbortSignal;
+  replaced?: Question & { role: string; chatId: string; status: string; content: string };
+}) {
+  const { signal, workspaceId, replaced, approvalReplyId } = options;
+  async function read() {
+    const previous = await previousActionReply(chatId, signal, approvalReplyId);
+    const original = replaced?.chatId === chatId && replaced.role === "assistant" && replaced.status === "error"
+      ? decodePersistedAssistantToolMessage(replaced.content) : null;
+    const saved = new Map([previous?.stopped, original].flatMap(reply => reply?.runId ? [[reply.runId, reply.tools] as const] : []));
+    signal.throwIfAborted();
+    // Regeneration can arrive before restart recovery marks an old open
+    // step unknown, or after it paused the run. Never match a live owner.
+    const interrupted = { status: "paused", stopReason: RESTART_INTERRUPTION };
+    const steps = await db.agentStep.findMany({
+      where: { kind: "tool", parentToolCallId: null, toolName: { not: null },
+        run: { chatId, OR: [{ status: { in: ["cancelled", "failed"] } }, interrupted,
+          { startedAt: { lt: new Date(currentProcessStart()) } }],
+          ...(previous && { AND: { OR: [{ startedAt: { gte: previous.createdAt } }, { id: { in: [...saved.keys()] } }] } }) },
+        OR: [{ errorCode: UNKNOWN_STEP_OUTCOME, state: { not: "skipped" } }, { state: "running", finishedAt: null },
+          { state: "cancelled", errorCode: null, run: interrupted }] },
+      select: { runId: true, toolName: true, toolCallId: true, startedAt: true, input: true },
+    });
+    signal.throwIfAborted();
+    const grant = workspaceId && steps.some(step => workspaceTool(step.toolName!))
+      && (await conversationWorkspace(chatId))?.id === workspaceId
+      ? await db.directoryGrant.findFirst({ where: { id: workspaceId, revokedAt: null }, select: { updatedAt: true } }) : null;
+    const actions = steps.flatMap(step => {
+      const tool = step.toolName!;
+      if (workspaceTool(tool) && (!singleFile(step) || record(step.input)?.requiresWorkspace)) {
+        const grants = stepGrantIds({ ...step, output: null });
+        if (!grant || !grants.length || !grants.every(id => id === workspaceId) || grant.updatedAt > step.startedAt ||
+          EXTERNAL_FILE_TOOLS.has(tool) && record(step.input)?.workspaceRevision !== grant.updatedAt.toISOString()) return [];
+      }
+      const exact = saved.get(step.runId)?.find(item => !item.dynamic && item.toolName === tool && item.toolCallId === step.toolCallId);
+      return [{ tool, exact: exact?.input, summary: step.input }];
+    });
+    return { actions, previous };
+  }
+  // A successful launch can outlive its reply. A regeneration or another
+  // request after an unanswered proposal may have no restart prompt. Inspect
+  // only old launch records for this check, without exposing their contents.
+  async function background(previous?: Question) {
+    const start = new Date(currentProcessStart());
+    const original = replaced?.chatId === chatId && replaced.role === "assistant" && replaced.createdAt < start ? replaced : undefined;
+    if (!workspaceId || (previous && previous.createdAt >= start && !original)) return [];
+    const grant = (await conversationWorkspace(chatId))?.id === workspaceId ? await terminalGrant(workspaceId).catch(() => null) : null;
+    if (!grant || grant.updatedAt >= start) return [];
+    const ranges: import("@prisma/client").Prisma.AgentRunWhereInput[] = [];
+    if (previous && previous.createdAt < start) ranges.push({ startedAt: { gte: previous.createdAt } });
+    for (const reply of [previous, original]) {
+      if (!previous || !reply || reply.createdAt >= start || (reply === previous && reply.id === original?.id)) continue;
+      const row = reply === original ? original : await db.message.findFirst({
+        where: { chatId, id: reply.id, role: "assistant" }, select: { content: true },
+      });
+      if (!row) continue;
+      const question = await questionForReply(chatId, reply);
+      if (!question) continue;
+      const startedAt = { gte: question.createdAt, lt: await replyEnd(chatId, question, start) };
+      const linked = linkedRuns(row.content);
+      if (!linked.length) {
+        // Apply the same single-owner rule as execution history for old replies.
+        const run = await db.agentRun.findFirst({ where: { chatId, startedAt }, select: { id: true, startedAt: true } });
+        if (!run || (await resolveRunMessage(chatId, run))?.id !== reply.id) continue;
+        linked.push(run.id);
+      }
+      ranges.push({ id: { in: linked }, startedAt });
+    }
+    const indices: RunIndex[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      signal.throwIfAborted();
+      const runs: { id: string }[] = await db.agentRun.findMany({
+        where: { chatId, startedAt: { lt: start }, ...(previous && { OR: ranges }), AND: { OR: [
+          { backgroundCommands: { some: { grantId: workspaceId, grantRevision: grant.updatedAt.toISOString() } } },
+          { steps: { some: { kind: "tool", toolName: "runTerminalCommand", output: { path: "$.status", equals: "running" } } } },
+        ] } },
+        select: { id: true }, orderBy: { id: "asc" }, take: BATCH, ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      });
+      for (const { id } of runs) {
+        const index = await indexRun(id, { chatId, workspaceId, grant, signal });
+        const records = index.records.slice(0, index.unknown).filter(item => item.kind !== "step");
+        if (records.length) indices.push({ ...index, records, unknown: records.length });
+      }
+      if (runs.length < BATCH) return indices;
+      cursor = runs.at(-1)!.id;
+    }
+  }
+  let checks: ReturnType<typeof read> | undefined;
+  let launches: ReturnType<typeof background> | undefined;
+  return async (toolName: string, input: unknown, sameAction: (saved: unknown) => boolean) => {
+    const { actions, previous } = await (checks ??= read());
+    signal.throwIfAborted();
+    const matches = matchesSummary(toolName, input);
+    if (actions.some(step => step.tool === toolName && (step.exact === undefined ? matches(step.summary) : sameAction(step.exact)))) return true;
+    if (toolName === "runTerminalCommand" && workspaceId && record(input)?.grantId === workspaceId) {
+      const indices = await (launches ??= background(previous));
+      if (indices.length && await restartEvidenceWorkspace(chatId, indices[0]) !== workspaceId) return false;
+      for (const index of indices) {
+        if (await matchesRun(index, toolName, input, signal)) return true;
+      }
+    }
+    return false;
+  };
+}
+
+async function matchesRun(history: RunIndex, toolName: string, input: unknown, signal?: AbortSignal) {
+  const matches = matchesSummary(toolName, input);
   const where = { runId: history.runId, run: { chatId: history.chatId } };
   for (let start = 0; start < history.unknown; start += BATCH) {
     signal?.throwIfAborted();

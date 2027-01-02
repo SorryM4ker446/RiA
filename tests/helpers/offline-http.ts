@@ -62,6 +62,11 @@ globalThis.fetch = async (input, options) => {
       const chunk = (content: string, finish: boolean) => encoder.encode("data: " + JSON.stringify({
         model: body.model, id: gate, choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: finish ? "stop" : null }],
       }) + "\n\n" + (finish ? "data: [DONE]\n\n" : ""));
+      // One release per subsequent part. A test can observe a real
+      // intermediate state even when every received token renders at once.
+      const script = JSON.parse(process.env.RIA_FIXTURE_STREAMS ?? "{}")[gate];
+      const parts = Array.isArray(script) ? script : [gate + "Start ", gate + "End"];
+      let next = 0;
       let cleanup: () => void;
       const stream = new ReadableStream({
         start(controller) {
@@ -73,9 +78,12 @@ globalThis.fetch = async (input, options) => {
               controller.enqueue(encoder.encode('data: {"error":{"code":500,"message":"stream ended unexpectedly"}}\n\n'));
               return;
             }
-            cleanup();
-            controller.enqueue(chunk(gate + "End", true));
-            controller.close();
+            const final = next === parts.length - 1;
+            controller.enqueue(chunk(parts[next++], final));
+            if (final) {
+              cleanup();
+              controller.close();
+            }
           };
           cleanup = () => {
             process.off("message", release);
@@ -84,7 +92,7 @@ globalThis.fetch = async (input, options) => {
           process.on("message", release);
           request.signal.addEventListener("abort", abort, { once: true });
           if (request.signal.aborted) return abort();
-          controller.enqueue(chunk(gate + "Start ", false));
+          controller.enqueue(chunk(parts[next++], false));
         },
         cancel() { cleanup(); },
       });
@@ -734,14 +742,18 @@ if (process.env.RIA_HTTP_FIXTURE === "1") {
         }
         // OFFLINE_PLAN: a checklist written, worked through step by step, then an answer.
         const toolTurns = body.messages.filter(message => message.role === "tool").length;
+        const withProgress = prompt.includes("OFFLINE_PLAN_WITH_PROGRESS");
         if (prompt.includes("OFFLINE_PLAN") && toolTurns < 3) {
           if (!body.tools?.some(tool => tool.function?.name === "updatePlan")) throw new Error("updatePlan was not offered to the fixture model");
           const steps = ["读取现有配置", "修改主题颜色", "运行测试"];
           const items = steps.map((content, index) => ({ content, status: index < toolTurns ? "completed" : index === toolTurns ? "in_progress" : "pending" }));
           if (toolTurns === 2) items[2].status = "completed";
-          return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: `plan-call-${toolTurns}`, type: "function", function: { name: "updatePlan", arguments: JSON.stringify({ items }) } }] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
+          const note = withProgress ? ["先检查配置。", "再核对修改。"][toolTurns] : undefined;
+          const call = { index: 0, id: `plan-call-${toolTurns}`, type: "function", function: { name: "updatePlan", arguments: JSON.stringify({ items }) } };
+          const delta = { role: "assistant", content: note, tool_calls: [call] };
+          return `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`;
         }
-        if (prompt.includes("OFFLINE_PLAN")) content = "三个步骤都完成了。";
+        if (prompt.includes("OFFLINE_PLAN")) content = (withProgress ? "## 结论\n\n" : "") + "三个步骤都完成了。";
         // OFFLINE_ASK: one question with one choice; OFFLINE_ASK_TWO: two questions, the second with several. The answer is echoed.
         if (prompt.includes("OFFLINE_ASK") && toolTurns === 0) {
           if (!body.tools?.some(tool => tool.function?.name === "askUser")) throw new Error("askUser was not offered to the fixture model");

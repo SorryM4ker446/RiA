@@ -2339,6 +2339,8 @@ for (const [scenario, text, delivery, prefix] of [
   ["contradicts the result without a proposal", "3", "unverified"],
   ["includes units and an explanation", "2 plots qualified, based on the survey.", "reported"],
   ["adds whitespace to an exact result", "2 ", "unverified"],
+  ["adds whitespace before checking an exact result", "2", "unverified", " \n"],
+  ["reports an exact result with no other text", "2", "reported"],
   ["uses a count as supporting evidence", "Two qualified.", "reported"],
   ["continues with a different lookup", "Closed.", "reported"],
 ] as const) test("an answer that " + scenario + " retains its actual delivery status", async t => {
@@ -2351,7 +2353,7 @@ for (const [scenario, text, delivery, prefix] of [
   await db.subagentRun.create({ data: { id, chatId: chat.id, title: "Survey", toolCallId: "survey",
     task: "Read", background: true, report, status: "done", finishedAt: new Date() } });
   const input = { id, operation: "count", records: "Plot ", where: ["clear"],
-    exactReply: scenario === "adds whitespace to an exact result",
+    exactReply: scenario.includes("exact result"),
     verify: scenario === "uses a count as supporting evidence" || scenario === "contradicts the result without a proposal" ? undefined : "3" };
   const seen = script(t, [
     { text: prefix, tool: { name: "analyzeReport", input } },

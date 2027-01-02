@@ -5,7 +5,7 @@ import { currentTurn } from "@/lib/agent/turn-context";
 import { withModelCallSource, type CallSource } from "@/lib/models/call-context";
 import { getChatModel } from "@/lib/ai/client";
 import { providerNameOf } from "@/lib/models/provider-errors";
-import { answerModelMetadata, chatModelLabel, getLatestUserMessage, getTextFromUIMessage, interruptedApprovalError, partsInCallOrder } from "@/lib/ai/ui-message";
+import { answerModelMetadata, chatModelLabel, getLatestUserMessage, getTextFromUIMessage, interruptedApprovalError, partsInCallOrder, rawMessageText } from "@/lib/ai/ui-message";
 import { readMessageNotice } from "@/lib/chat/invocation-schema";
 import { selectedConversionSchema } from "./invocation";
 import { t } from "@/lib/locale";
@@ -13,7 +13,9 @@ import { ApiError, apiErrorPayload, normalizeApiError } from "@/lib/server/api-e
 import { createModelTools, fallbackToolBudget } from "@/tools/execution";
 import type { ModelMessage } from "ai";
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
-import { createUIMessageStream, createUIMessageStreamResponse, generateId, smoothStream, streamText, wrapLanguageModel, type TextStreamPart, type ToolSet, type UIMessage, type UIMessageChunk, type UIMessageStreamWriter } from "ai";
+import { createUIMessageStream, createUIMessageStreamResponse, generateId, streamText, wrapLanguageModel, type TextStreamPart, type ToolSet, type UIMessage, type UIMessageChunk, type UIMessageStreamWriter } from "ai";
+import { coalesceModelDeltas } from "./stream-deltas";
+import { streamReceipts } from "./stream-receipts";
 import { createStepTarget } from "@/lib/agent/model-step";
 import { stepPrompt, stepResources } from "@/lib/chat/step-resources";
 import { createStepHarness } from "@/lib/agent/step-harness";
@@ -29,9 +31,11 @@ import { readBackgroundTerminalOutcomes } from "@/lib/terminal/background-record
 import { getModelPreferences } from "@/lib/models/preferences";
 import { conversationCollections } from "@/lib/conversations/document-scope";
 import { createStepContext, withoutToolRecords, type PartialHistory } from "./step-context";
-import { restartStepInput, type RestartEvidence } from "./restart-evidence";
+import { interruptedActionCheck, restartStepInput, type RestartEvidence } from "./restart-evidence";
 import { localImageReferences } from "@/lib/project-files/image-reference";
 import { createThinkingClock, displayReasoningMetadata, thinkingRecordSchema } from "./thinking";
+import { displayTextMetadata } from "@/lib/ai/text-phase";
+import { finalStepText } from "@/lib/ai/answer-text";
 import { completedToolName } from "./tool-outcome";
 import { summarizeWithInternalAgent, type CompactionAllowance } from "./task-summary";
 import { commitTurnFold, keepRestoredContext } from "./summary";
@@ -60,11 +64,15 @@ import type { TurnResult, TurnExecution } from "./turn-result";
 const awaitsDecision = (message: UIMessage) => message.parts.some(part => part.type.startsWith("tool-") && "state" in part && part.state === "approval-requested");
 
 /** The SDK streams the parsed call before needsApproval binds its references and adds the verdict. */
-function showReviewedCalls(callOrder: string[]) {
+function showReviewedCalls(callOrder: string[], clock: ReturnType<typeof createThinkingClock>) {
   type Part = TextStreamPart<ToolSet>;
   const pending = new Map<string, Extract<Part, { type: "tool-call" }>>();
   return new TransformStream<Part, Part>({
     transform(part, controller) {
+      // A provider can omit input previews. Measure hidden reasoning at the
+      // call itself, before a review or tool can hold its publication back.
+      if (part.type === "reasoning-delta") clock.reasoning();
+      else if (part.type === "text-delta" || part.type === "tool-call" || part.type === "tool-input-start") clock.output();
       // Capture the validated sequence before a review or execution can
       // delay one of the calls. Previews remain independent and live.
       if (part.type === "tool-call") callOrder.push(part.toolCallId);
@@ -160,17 +168,31 @@ export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages
           }
           resolve(settled ?? failure);
           throw error;
-        } finally { release?.(); }
+        } finally {
+          release?.();
+        }
       },
       onError: streamError,
     });
     // The server keeps native items for later tool steps. UI history needs
     // the display parts only, including while a reply is still streaming.
+    const textIds = new Map<string, string>(), reasoningIds = new Map<string, string>();
+    let sequence = 0;
     const display = stream.pipeThrough(new TransformStream<UIMessageChunk, UIMessageChunk>({
       transform(part, controller) {
-        if (!("providerMetadata" in part)) return controller.enqueue(part);
-        const providerMetadata = part.type.startsWith("reasoning-") ? displayReasoningMetadata(part.providerMetadata) : undefined;
-        controller.enqueue({ ...part, providerMetadata });
+        if (part.type === "text-start" || part.type === "text-delta" || part.type === "text-end"
+          || part.type === "reasoning-start" || part.type === "reasoning-delta" || part.type === "reasoning-end") {
+          // Responses uses private item IDs as block IDs. Preserve duplicate
+          // starts and orphan events as such for the downstream SDK.
+          const reasoning = part.type.startsWith("reasoning-");
+          const ids = reasoning ? reasoningIds : textIds;
+          const id = ids.get(part.id) ?? String(++sequence);
+          if (part.type.endsWith("-start")) ids.set(part.id, id);
+          if (part.type.endsWith("-end")) ids.delete(part.id);
+          const providerMetadata = reasoning ? displayReasoningMetadata(part.providerMetadata) : displayTextMetadata(part.providerMetadata);
+          return controller.enqueue({ ...part, id, providerMetadata });
+        }
+        controller.enqueue("providerMetadata" in part ? { ...part, providerMetadata: undefined } : part);
       },
     }));
     return { result, response: createUIMessageStreamResponse({ stream: display,
@@ -202,22 +224,22 @@ export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages
       };
       let finish: Extract<UIMessageChunk, { type: "finish" }> | undefined;
       let failure: Extract<UIMessageChunk, { type: "error" }> | undefined;
+      let abort: Extract<UIMessageChunk, { type: "abort" }> | undefined;
       for (;;) {
         const item = await reader.read();
         if (item.done) break;
         if (item.value.type === "finish") finish = item.value;
         else if (item.value.type === "error") failure ??= item.value;
         else if (item.value.type === "tool-approval-request") approvals.push(item.value);
-        else {
-          if (item.value.type === "abort") publishApprovals(false);
-          writer.write(item.value);
-        }
+        else if (item.value.type === "abort") abort = item.value;
+        else writer.write(item.value);
       }
       if (saved?.order) writer.write({ type: "message-metadata", messageMetadata: { toolCallOrder: saved.order } });
       publishApprovals(!failure && settled?.outcome === "waiting_approval");
-      // Like finish, the SDK's error ends the client reader immediately.
-      // Only publish it after persistence has settled the partial answer.
-      if (failure) writer.write(failure);
+      // A terminal event ends the client reader. Publish just one, once
+      // persistence has settled the partial answer and its tool receipts.
+      if (settled?.outcome === "stopped") writer.write(abort ?? { type: "abort" });
+      else if (failure) writer.write(failure);
       else if (settled?.completion?.reason === "empty-report") {
         writer.write({ type: "error", errorText: streamError(new ApiError({ code: "UPSTREAM_FAILED", message: t("chat.delivery.empty") })) });
       } else if (finish && settled) {
@@ -251,12 +273,8 @@ export async function streamChatResponse(params: Omit<ChatAnswer, "modelMessages
 }
 
 /**
- * Ends the answer the moment the turn is stopped. The SDK notices a stop only
- * when it reads more from the provider, and the smoothing above writes out what
- * it already holds before it reads again: a provider that sent much of the
- * answer at once would keep the stopped answer going until all of that was
- * written. Here the stop ends it with the SDK's own abort, so the answer is
- * saved as stopped, where it was, as it would be had the provider been slower.
+ * The SDK checks for cancellation on its next read. A provider or tool
+ * may still be waiting, so close the stream directly on the turn's signal.
  */
 function endsWhenStopped(signal: AbortSignal) {
   return () => {
@@ -363,7 +381,12 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       textOnlySummary: !!foldState.textOnly && fitted.summary === stored?.summary,
     });
   }
+  const continued = input.isApprovalResume ? messages.at(-1) : undefined;
+  const receipts = toolsEnabled && runId ? streamReceipts(signal, continued) : undefined;
   const modelTools = toolsEnabled ? await createModelTools({ onStepRecordFailure: () => { unverified = true; },
+    onToolDispatch: receipts?.dispatched,
+    interruptedAction: interruptedActionCheck(chat.id, { approvalReplyId: continued?.id,
+      replaced: conversation.regenerationSnapshot?.messages[1], workspaceId: params.projectGrantId, signal }),
     fallbackBudget: fallbackToolBudget(modelRef, preferences),
     conversionSchema: selectedConversionSchema(turnMessage),
     captureParentContext: captureBatch, beforeReview: runtime.requirePermission,
@@ -498,16 +521,13 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       return toPrompt((await stepContext.prepare(projected)).messages);
     },
   }));
-  // A receipt may reach the renderer before a buffered text delta. Record
-  // the preceding model output here, in the same coordinates as readText.
-  const continued = input.isApprovalResume ? messages.at(-1) : undefined;
-  const prefix = continued?.parts.flatMap(part => part.type === "text" ? [part.text] : []).join("").trimStart() ?? "";
+  // Record the preceding model output in the same coordinates as readText.
+  const prefix = continued ? rawMessageText(continued).trimStart() : "";
   let written = prefix.length;
   let textOffset = prefix.trimEnd().length;
   let pictureCount = continued?.parts.filter(part => part.type === "tool-generateImage").length ?? 0;
   let reasoningOffset = continued?.parts.flatMap(part => part.type === "reasoning" ? [part.text] : []).join("").trimStart().length ?? 0;
   let toolCount = continued?.parts.filter(part => part.type.startsWith("tool-") || part.type === "dynamic-tool").length ?? 0;
-  let separateText = false;
   let recordedInstructions = 0;
   const model = wrapLanguageModel({ model: observed, middleware: { specificationVersion: "v3",
     async wrapStream({ doStream, params: call }) {
@@ -536,7 +556,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
           recordedInstructions = fittedInstructions;
           signal.throwIfAborted();
         }
-        return response;
+        return { ...response, stream: coalesceModelDeltas(response.stream) };
       } catch (error) {
         await response.stream.cancel(error).catch(() => console.error("chat.stream.cancel_failed"));
         throw error;
@@ -676,15 +696,13 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       thinkingClock.stepStarted();
       return { ...prepared, system: activeSystem + projectPrompt, ...progress.selection() };
     },
-    onStepFinish: ({ text, usage, toolCalls, stepNumber, reasoning, providerMetadata }) => {
+    onStepFinish: ({ text, content, usage, toolCalls, stepNumber, reasoning, providerMetadata }) => {
       // SDK observer failures cannot be allowed to grant another step.
       const first = runtime.completedSteps === 0;
       runtime.stepFinished();
-      finalText = text;
+      finalText = finalStepText(content);
       if (text) {
         const chunk = written ? text : text.trimStart();
-        if (separateText && written) written += 2;
-        separateText = false;
         const visible = chunk.trimEnd().length;
         if (visible) textOffset = written + visible;
         written += chunk.length;
@@ -699,17 +717,11 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       if (first && !fittedInstructions && stepNumber === 0 && params.chosenTool && !toolCalls.some(call => call.toolName === params.chosenTool)) skippedTool = params.chosenTool;
     },
     abortSignal: signal,
-    onChunk: ({ chunk }) => {
-      if (chunk.type === "reasoning-delta") thinkingClock.reasoning();
-      else if (chunk.type === "text-delta" || chunk.type === "tool-call" || chunk.type === "tool-input-start") thinkingClock.output();
-    },
-    // Providers send text in uneven bursts. Released a word at a time (a
-    // character or two in Chinese), a few milliseconds apart, the answer reads
-    // as steady typing rather than jumps; faster than a model writes, so it
-    // does not hold the answer back.
+    // The SDK accounts for each step after these transforms. Presentation
+    // pacing here would also delay tool receipts, reasoning time and the
+    // next model request, even when no window is watching.
     experimental_transform: [
-      () => showReviewedCalls(callOrder),
-      smoothStream({ delayInMs: 6, chunking: new Intl.Segmenter(undefined, { granularity: "word" }) }),
+      () => showReviewedCalls(callOrder, thinkingClock),
       endsWhenStopped(signal),
     ],
     ...modelTools?.sdk,
@@ -749,7 +761,6 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
     originalMessages: messages,
     async execute({ writer }) {
       let history = modelMessages;
-      let separateReply = false;
       for (;;) {
         interruptedText = false;
         // Only this SDK stream can lose its executable tools. An update
@@ -765,19 +776,27 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
             : part.type === "finish" ? { ...answeredAt(), ...usageLink, runId: params.runId ?? undefined, runIds, modelLabel: chatModelLabel(input.modelRef), contextBudget: contextReport(), ...(skippedTool ? { skippedTool } : {}), ...(thinkingClock.report() ? { thinking: thinkingClock.report() } : {}) } : undefined,
         });
         let finish: Extract<UIMessageChunk, { type: "finish" }> | undefined;
-        for await (const chunk of stream) {
-          if (chunk.type === "finish") finish = chunk;
-          else if (separateReply && chunk.type === "text-delta") {
-            writer.write({ ...chunk, delta: "\n\n" + chunk.delta });
-            separateReply = false;
-          } else writer.write(chunk);
+        let abort: Extract<UIMessageChunk, { type: "abort" }> | undefined;
+        try {
+          for await (const chunk of stream) {
+            if ("toolCallId" in chunk) receipts?.observe(chunk);
+            if (chunk.type === "finish") finish = chunk;
+            else if (chunk.type === "abort") abort = chunk;
+            // Text blocks are ordered by their starts. A later block can
+            // produce the first delta. Keep both verbatim and let the
+            // applied instruction's recorded offset separate the answers.
+            else writer.write(chunk);
+          }
+        } finally {
+          if (!finish || finish.finishReason === "error" || abort || signal.aborted || errorCode) {
+            await receipts?.interrupt(writer, tools, error => streamError(readFailure(error)));
+          }
+          if (abort) writer.write(abort);
         }
         if (steering?.pending && finish && !errorCode && !signal.aborted) {
           const last = (await result.steps).at(-1);
           if (last && answer.canRevise(finish.finishReason, interruptedText, last.toolCalls)
             && await runtime.canContinue() && !signal.aborted) {
-            separateReply ||= !!finalText.trim();
-            separateText = separateReply;
             history = [...history, ...last.response.messages];
             continue;
           }
@@ -797,7 +816,7 @@ async function openChatAnswer(params: ChatAnswer & { onSettled: (result: TurnRes
       const aborted = isAborted || signal.aborted;
       // The transcript also includes text emitted before the final tool call.
       const waiting = awaitsDecision(responseMessage);
-      const conflictingAnswer = !waiting && answer.conflictsWithAnswer(finalText, getTextFromUIMessage(responseMessage));
+      const conflictingAnswer = !waiting && answer.conflictsWithAnswer(finalText, rawMessageText(responseMessage));
       const toolItems = getToolItemsFromResponseMessage(responseMessage, stepContext.shownReportMatches);
       const taskRunId = turn?.taskRunId;
       if (taskRunId) blocked ||= toolItems.some(item => item.state === "output-available"

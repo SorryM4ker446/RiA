@@ -25,6 +25,8 @@ The [live turn registry](../src/lib/chat/live-turns.ts) holds one active turn pe
 2. [Response persistence](../src/lib/chat/persistence.ts) supplies the [message store](../src/lib/chat/store.ts) with the reply, any successful run settlement and any held report receipts for the same transaction. A stale run cannot claim success after it has closed. The [stream](../src/lib/chat/stream.ts) waits for persistence before publishing actionable approvals and the final result. A saved approval request can end a run successfully while the [turn still needs a decision](agent-architecture.md#following-a-reply-through-approval).
 3. A failed or stopped turn can save partial content and close its run separately. A start marker alone creates no reply. A failed regeneration preserves the original branch. If the reply write fails, check tool records and external effects before trying again.
 
+When you stop a reply, RiA [checks dispatched calls](../src/lib/chat/stream-receipts.ts) against their recorded results, even if the window had yet to receive them. An input preview alone does not show that an operation ran. A stop before dispatch closes the reserved step. If preparation itself may have submitted a paid request, the execution history can show an unknown outcome even when the main action never started. If an operation started and its outcome is unclear, check the target before trying again. A matching action in a follow-up or regeneration can require fresh approval, including when the earlier reply could not be saved. An unanswered approval leaves that protection in place across further requests, regeneration and service restarts.
+
 On reload, [run lookup](../src/lib/agent/run-messages.ts) follows explicit `runId` or `runIds` links, including several stages of one reply. A legacy match requires an unambiguous question, run and reply. Without a match, the step summary can still be available. [Execution details tests](../tests/server/execution-details.test.ts) cover this lookup and transaction failures. [Live turn tests](../tests/server/live-turns.test.ts) cover reader disconnects and a failed write after an apparent finish.
 
 ### Resuming after a restart
@@ -51,6 +53,12 @@ earlier execution records linked to that reply for unconfirmed actions. A
 matching action needs approval again. **Continue this execution** keeps
 the goal and readable pages of the selected execution. Other stages of the
 same saved reply contribute only to the check for repeated actions.
+
+A background command can start successfully and still have an unknown final
+outcome. RiA can confirm it from a saved status check or stop result for
+the same command, execution and folder grant revision. Regenerating the
+reply also checks for unresolved launches. Two long commands can share a
+truncated summary, so RiA may ask again even when their endings differ.
 
 Each page shows up to eight records within the available context
 budget, with uncertain outcomes first. When tools are available, the model

@@ -50,7 +50,8 @@ export async function startRun(params: { chatId: string | null; goal: string; up
 }
 
 /** Reserve budget and a unique position before any tool side effect. */
-export async function reserveRunStep(params: RunExecution & { toolName: string; toolCallId?: string; input?: unknown }) {
+export async function reserveRunStep(params: RunExecution & { toolName: string; toolCallId?: string; input?: unknown },
+  onReserved?: (id: string) => void) {
   if (params.subagentId && !params.parentToolCallId) return { step: null, reason: "run-mismatch" };
   return db.$transaction(async tx => {
     const allowance = await readRunAllowance(tx, params);
@@ -61,8 +62,27 @@ export async function reserveRunStep(params: RunExecution & { toolName: string; 
       kind: "tool", toolName: params.toolName, toolCallId: params.toolCallId, parentToolCallId: params.parentToolCallId ?? null, state: "running",
       ...(params.input === undefined ? {} : { input: params.input as Prisma.InputJsonValue }),
     } });
+    // Make the reservation visible to its live owner before another
+    // transaction can observe the committed row and cancel this run.
+    onReserved?.(step.id);
     return { step, reason: null };
   });
+}
+
+/** The live owner observed cancellation before handing this step to a tool.
+ * A simultaneous stop from the execution panel may have closed it first.
+ * Refine only that provisional outcome, never an actual tool receipt. */
+export async function cancelUndispatchedStep(id: string) {
+  try {
+    const result = await db.agentStep.updateMany({
+      where: { id, OR: [{ state: "running", finishedAt: null }, { state: "cancelled", errorCode: UNKNOWN_STEP_OUTCOME }] },
+      data: { state: "cancelled", errorCode: "INTERRUPTED", finishedAt: new Date() },
+    });
+    return result.count === 1;
+  } catch {
+    console.error("agent.step.close_failed");
+    return false;
+  }
 }
 
 export async function recordStep(params: {

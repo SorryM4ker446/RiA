@@ -1,8 +1,9 @@
+import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
-import { browserApi } from "../helpers/browser-api";
+import { browserApi, browserData } from "../helpers/browser-api";
 import { startDesktopWindow } from "../helpers/desktop-window";
 import { configureOfflineModels } from "../helpers/model-fixture";
 
@@ -12,6 +13,69 @@ declare global {
     allowReconnect: () => void;
   }
 }
+
+test("regenerating an unresolved action after restart still needs approval and executes once @desktop", async () => {
+  const session = await startDesktopWindow();
+  try {
+    const { server } = session;
+    await expect(session.page.locator(".desktop-startup")).toHaveCount(0);
+    await configureOfflineModels(session.page, { chat: "anthropic/claude-opus-4.6" }, ["chat"]);
+    const { id } = (await browserApi(session.page, "/api/conversations", "POST", { title: "任务恢复" })).body.data;
+    expect((await browserApi(session.page, "/api/conversations/" + id, "PATCH", { approvalRule: "full" })).status).toBe(200);
+
+    // Simulate a service that went away after dispatch and before the receipt.
+    await session.restart(() => {
+      const db = new DatabaseSync(join(server.root, "app.db"));
+      try {
+        const time = Date.now();
+        db.prepare("INSERT INTO messages (id, chatId, role, content, createdAt) VALUES ('first', ?, 'user', '请创建每日任务', ?)").run(id, time);
+        db.prepare("INSERT INTO agent_runs (id, chatId, goal, startedAt, updatedAt) VALUES ('old', ?, '请创建每日任务', ?, ?)").run(id, time, time);
+        db.prepare(`INSERT INTO agent_steps (id, runId, kind, position, toolName, toolCallId, state, input, startedAt)
+          VALUES ('old-step', 'old', 'tool', 1, 'createTask', 'first-task', 'running', ?, ?)`).run(JSON.stringify({
+          title: "浏览器真实任务", prompt: "向用户问好。", cron: "0 9 * * *", timeZone: "Asia/Shanghai",
+        }), time);
+      } finally { db.close(); }
+    });
+    const { page } = session;
+    await page.goto(server.origin + "/chat?conversationId=" + id);
+    const draft = page.locator("textarea[data-chat-draft]");
+    await draft.fill("OFFLINE_CREATE_TASK 请再试一次");
+    const request = page.waitForRequest(req => req.method() === "POST" && new URL(req.url()).pathname === "/api/chat");
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    const submission = (await request).postDataJSON();
+    const approve = page.getByRole("button", { name: "批准", exact: true });
+    await expect(approve).toBeEnabled();
+    expect(server.readRows("SELECT state,errorCode FROM agent_steps WHERE id='old-step'"))
+      .toEqual([{ state: "cancelled", errorCode: "OUTCOME_UNKNOWN" }]);
+    const tasks = () => browserData(page, "/api/tasks");
+    expect(await tasks()).toHaveLength(0);
+
+    // A stale reader can ask the service to regenerate before seeing the
+    // first proposal. It cannot make the decision on the user's behalf.
+    const retry = await page.evaluate(async body => {
+      const response = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...body, trigger: "regenerate-message", messageId: body.messages.at(-1).id }) });
+      return { status: response.status, wire: await response.text() };
+    }, submission);
+    expect(retry.status).toBe(200);
+    expect(retry.wire).toContain('"type":"tool-approval-request"');
+    expect(await tasks()).toHaveLength(0);
+    await page.reload();
+    await expect(approve).toBeEnabled();
+    await approve.click();
+    await expect.poll(tasks).toHaveLength(1);
+    await expect(approve).toHaveCount(0);
+    await expect.poll(() => server.readRows("SELECT state FROM agent_steps WHERE toolName='createTask' AND state='done'")).toHaveLength(1);
+    await expect.poll(() => {
+      const replies = server.readRows("SELECT content FROM messages WHERE chatId=? AND role='assistant'", id);
+      return replies.flatMap(row => decodePersistedAssistantToolMessage(String(row.content))?.tools.map(tool => tool.state) ?? []);
+    }).toEqual(["output-available"]);
+    await page.reload();
+    await expect(page.locator('[data-message-role="assistant"]')).toHaveCount(1);
+    expect(await tasks()).toHaveLength(1);
+    await expect(approve).toHaveCount(0);
+  } finally { await session.close(); }
+});
 
 for (const scenario of ["cancelled", "succeeded", "failed", "failed while reconnecting"] as const) {
   const outcome = scenario === "failed while reconnecting" ? "failed" : scenario;
@@ -74,6 +138,7 @@ for (const scenario of ["cancelled", "succeeded", "failed", "failed while reconn
       await page.reload();
       await expect(answer).toContainText("replyStart");
       await expect(stop).toBeVisible();
+      await expect(answer.locator("span[data-block], [data-streaming]")).toHaveCount(0);
       if (scenario !== "failed") {
         await page.evaluate(() => window.disconnectReader());
         const reconnecting = page.getByText(/正在重新接收本轮回复/);

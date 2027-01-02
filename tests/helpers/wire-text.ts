@@ -1,8 +1,6 @@
 /**
- * A chat response body, followed by the answer text it streams joined back
- * together. The server releases text a word at a time, so a phrase in the
- * answer is spread over several `text-delta` events on the wire; matching
- * against this finds it either way.
+ * A chat response body followed by its joined text and reasoning. Provider
+ * fragments and replay boundaries can split a phrase across several events.
  */
 export async function wireText(response: Response) {
   const wire = await response.text();
