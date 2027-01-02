@@ -1,8 +1,10 @@
 import { test as base, expect, type Page } from "@playwright/test";
+import { wordHighlights } from "../helpers/word-fades";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { openWorkspaceForSeeding } from "../helpers/workspace-entry";
 import { configureOfflineModels } from "../helpers/model-fixture";
-import { browserApi } from "../helpers/browser-api";
+import { decodePersistedAssistantToolMessage } from "../../src/lib/ai/ui-message";
+import { browserApi, browserData } from "../helpers/browser-api";
 import { openRecentConversations } from "../helpers/conversations";
 
 /**
@@ -11,8 +13,16 @@ import { openRecentConversations } from "../helpers/conversations";
  * `npm run test:perf`; the numbers are printed and attached to the report so
  * they can be compared before and after a change. Only gross failures fail.
  */
+const paragraph = (index: number) => `第 ${index + 1} 段：先把最要紧的放在前面，再按截止时间排好顺序。Keep the **main action** easy to find, and let details unfold on demand. 每一项都写了预计用时，方便安排日程。`;
+const answer = ["## 计划", ...Array.from({ length: 24 }, (_, index) => index % 6 === 5 ? `- 要点一：${paragraph(index)}\n- 要点二：保持层级清楚。` : paragraph(index))].join("\n\n");
+const [first, second, ...rest] = answer.match(/[\s\S]{1,4}/g)!;
+const pace = [first, second, ...rest] satisfies [string, string, ...string[]];
+
 const test = base.extend<{ app: Awaited<ReturnType<typeof startStandaloneServer>> }>({
-  app: async ({}, runTest) => { const app = await startStandaloneServer({ modelFixture: true }); try { await runTest(app); } finally { await app.close(); } },
+  app: async ({}, runTest) => {
+    const app = await startStandaloneServer({ modelFixture: true, gatedReplies: { pace } });
+    try { await runTest(app); } finally { await app.close(); }
+  },
 });
 test.use({ viewport: { width: 1280, height: 800 } });
 
@@ -103,38 +113,8 @@ test("everyday interactions on long conversations @perf", async ({ page, app }, 
   expect(results.openLongConversationMs as number).toBeLessThan(30_000);
 });
 
-/** Answers each chat request with `text`, `size` characters every `everyMs`, the way a model streams at a steady pace. */
-async function scriptedStream(page: Page, text: string, size: number, everyMs: number) {
-  await page.addInitScript(({ text, size, everyMs }) => {
-    const original = window.fetch.bind(window);
-    window.fetch = async (input, init) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      if (!new URL(url, location.href).pathname.endsWith("/api/chat")) return original(input, init);
-      const encoder = new TextEncoder();
-      const send = (chunk: object) => encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`);
-      return new Response(new ReadableStream({
-        async start(controller) {
-          controller.enqueue(send({ type: "start", messageId: `streamed-${Date.now()}` }));
-          controller.enqueue(send({ type: "text-start", id: "answer" }));
-          for (let offset = 0; offset < text.length; offset += size) {
-            controller.enqueue(send({ type: "text-delta", id: "answer", delta: text.slice(offset, offset + size) }));
-            await new Promise(resolve => setTimeout(resolve, everyMs));
-          }
-          controller.enqueue(send({ type: "text-end", id: "answer" }));
-          controller.enqueue(send({ type: "finish", finishReason: "stop" }));
-          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-          controller.close();
-        },
-      }), { headers: { "content-type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" } });
-    };
-  }, { text, size, everyMs });
-}
-
 test("a long answer streams with its words fading in, on a slowed processor @perf", async ({ page, app }, info) => {
   test.setTimeout(600_000);
-  const paragraph = (index: number) => `第 ${index + 1} 段：先把最要紧的放在前面，再按截止时间排好顺序。Keep the **main action** easy to find, and let details unfold on demand. 每一项都写了预计用时，方便安排日程。`;
-  const answer = ["## 计划", ...Array.from({ length: 24 }, (_, index) => index % 6 === 5 ? `- 要点一：${paragraph(index)}\n- 要点二：保持层级清楚。` : paragraph(index))].join("\n\n");
-  await scriptedStream(page, answer, 4, 16);
   await openWorkspaceForSeeding(page, app.origin);
   await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
   const cdp = await page.context().newCDPSession(page);
@@ -147,27 +127,72 @@ test("a long answer streams with its words fading in, on a slowed processor @per
     await page.goto(`${app.origin}/chat?conversationId=${encodeURIComponent(created.body.data.id)}`);
     await expect(page.locator(".sidebar-chat-row[data-active] .sidebar-chat-title")).toHaveText(title);
     const composer = page.getByPlaceholder(/输入你的问题/);
-    await composer.fill("给我一份计划");
+    await composer.fill("给我一份计划 OFFLINE_STREAM_GATE_pace");
     await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
     const longTasks = await watchLongTasks(page);
-    // Frames: the gaps between painted frames while the answer is written.
-    await page.evaluate(() => {
-      const state = { frames: 0, over50: 0, longest: 0, running: true };
-      (window as unknown as { frameGaps: typeof state }).frameGaps = state;
+    // Frame callbacks are an approximation. Also verify that the two runs
+    // actually exercise different motion paths before the final text settles.
+    const tracker = await page.evaluateHandle(() => {
+      const state = { frames: 0, over50: 0, longest: 0, peakWords: 0, running: true };
+      const messages = document.getElementsByClassName("markdown-message");
+      const intervals: number[] = [];
+      let writing = false;
       let last = performance.now();
-      const tick = (now: number) => { const gap = now - last; last = now; state.frames++; if (gap > 50) state.over50++; state.longest = Math.max(state.longest, gap); if (state.running) requestAnimationFrame(tick); };
+      const tick = (now: number) => {
+        if (!state.running) return;
+        const gap = now - last;
+        last = now;
+        const active = !!messages[messages.length - 1]?.hasAttribute("data-streaming");
+        if (writing && active) intervals.push(gap);
+        writing = active;
+        state.frames++;
+        if (gap > 50) state.over50++;
+        state.longest = Math.max(state.longest, gap);
+        let words = 0;
+        for (const [name, ranges] of CSS.highlights) if (name.startsWith("ria-word-")) words += ranges.size;
+        state.peakWords = Math.max(state.peakWords, words);
+        requestAnimationFrame(tick);
+      };
       requestAnimationFrame(tick);
+      return { state, intervals };
     });
     const started = Date.now();
     await composer.press("Enter");
+    // Only start the cadence once the service's first four characters
+    // are visible. A timer on the throttled page would slow the provider
+    // itself whenever rendering gets busy.
+    await expect(page.locator(".markdown-message h2")).toHaveText("计");
+    const startFeed = performance.now();
+    for (let index = 1; index < pace.length; index++) {
+      const wait = startFeed + index * 16 - performance.now();
+      if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+      app.releaseProvider("pace");
+    }
+    const feedMs = Math.round(performance.now() - startFeed);
     await expect(page.getByText(/第 24 段：/)).toBeVisible({ timeout: 120_000 });
     await expect(page.getByRole("button", { name: "发送", exact: true })).toBeVisible({ timeout: 120_000 });
     const elapsedMs = Date.now() - started;
-    const frames = await page.evaluate(() => { const state = (window as unknown as { frameGaps: { frames: number; over50: number; longest: number; running: boolean } }).frameGaps; state.running = false; return { frames: state.frames, over50: state.over50, longest: Math.round(state.longest) }; });
-    results[motion] = { elapsedMs, frames, longTasks: await longTasks() };
+    const frames = await tracker.evaluate(({ state, intervals }) => {
+      state.running = false;
+      intervals.sort((a, b) => a - b);
+      return {
+        frames: state.frames, over50: state.over50, longest: Math.round(state.longest), peakWords: state.peakWords,
+        streamingP95: intervals[Math.ceil(intervals.length * 0.95) - 1], streamingMax: intervals.at(-1),
+      };
+    });
+    await tracker.dispose();
+    results[motion] = { elapsedMs, feedMs, frames, longTasks: await longTasks() };
     await cdp.send("Emulation.setCPUThrottlingRate", { rate: 1 });
-    // The finished answer drops its word spans once the last word has faded in.
-    await expect(page.locator(".stream-word")).toHaveCount(0);
+    expect(frames.streamingP95).toBeGreaterThan(0);
+    if (motion === "fading") expect(frames.peakWords).toBeGreaterThan(0);
+    expect(frames.peakWords).toBeLessThanOrEqual(motion === "reduced" ? 0 : 20);
+    await expect(page.locator(".markdown-message span[data-block], .markdown-message[data-streaming]")).toHaveCount(0);
+    expect(await page.evaluate(wordHighlights)).toEqual([]);
+    const items = page.locator(".markdown-message li");
+    await expect(items).toHaveCount(8);
+    await expect(items.last()).toHaveText("要点二：保持层级清楚。");
+    const messages = await browserData(page, `/api/conversations/${created.body.data.id}/messages`);
+    expect(decodePersistedAssistantToolMessage(messages.at(-1)?.content)?.text).toBe(answer);
   }
   console.log(`Streaming baseline: ${JSON.stringify(results, null, 2)}`);
   await info.attach("streaming.json", { body: JSON.stringify(results, null, 2), contentType: "application/json" });

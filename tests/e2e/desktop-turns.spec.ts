@@ -165,6 +165,9 @@ test("desktop reload and tray keep one live answer, and stopping a later answer 
     await send("first");
     await page.reload();
     await expect(stop).toBeVisible();
+    const resumed = page.locator('[data-message-role="assistant"]').last();
+    await expect(resumed).toContainText("firstStart");
+    await expect(resumed.locator("span[data-block], [data-streaming]")).toHaveCount(0);
     expect(runs()).toEqual(["running"]);
     await page.locator('button.desktop-titlebar-interactive[aria-label="关闭"]').click();
     await expect.poll(() => desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible())).toBe(false);
@@ -329,6 +332,7 @@ test("desktop reconnects to pending instructions and applies them to the same an
     await expect(page.getByRole("button", { name: "停止", exact: true })).toBeVisible();
     await page.reload();
     await verifyOrder();
+    await expect(answer.locator("span[data-block], [data-streaming]")).toHaveCount(0);
     await expect(draft).toHaveValue("下一条草稿");
     server.releaseProvider("revised");
     await expect(answer).toContainText("revisedEnd");

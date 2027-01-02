@@ -4,12 +4,14 @@ import { _electron, type ElectronApplication, type Page } from "playwright";
 import { once } from "node:events";
 import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { startStandaloneServer } from "./standalone-server";
+import { startStandaloneServer, type GatedReplies } from "./standalone-server";
 import { TEST_ACCESS_TOKEN } from "./workspace-entry";
 
-export async function startDesktopWindow(mode: "full" | "performance" = "full", provider?: string | { key: string; limit: number }) {
-  const server = await startStandaloneServer({ desktopScheduler: true, ...(typeof provider === "object"
-    ? { metered: provider } : { modelFixture: true, serverEntry: provider }) });
+export async function startDesktopWindow(mode: "full" | "performance" = "full",
+  provider?: string | { key: string; limit: number } | { gatedReplies: GatedReplies }) {
+  const service = typeof provider !== "object" ? { modelFixture: true, serverEntry: provider }
+    : "gatedReplies" in provider ? { modelFixture: true, gatedReplies: provider.gatedReplies } : { metered: provider };
+  const server = await startStandaloneServer({ desktopScheduler: true, ...service });
   const profile = join(server.root, "profile");
   const config = join(server.root, "config");
   let desktop: ElectronApplication;
