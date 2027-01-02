@@ -45,7 +45,11 @@ export function useDialogFocus(onCloseAutoFocus?: (event: Event) => void) {
     // The old focus scope can finish tearing down after a quick reopen.
     if (saved?.scrim.isConnected && saved.scrim.dataset.state === "open") { event.preventDefault(); return; }
     origin.current = null;
-    if (focusHasMovedOn() && !document.activeElement?.closest(closingLayer)) { event.preventDefault(); return; }
+    // While a child exits, Radix can focus the parent container if a
+    // descendant disappears. Still return to the opener in that case.
+    // A different control, even inside the same parent, keeps its focus.
+    const active = document.activeElement;
+    if (active !== saved?.parent && focusHasMovedOn() && !active?.closest(closingLayer)) { event.preventDefault(); return; }
     if (!saved?.target && !alternative) return;
     event.preventDefault();
     // Discarding an edit can close both layers together. Only the outer

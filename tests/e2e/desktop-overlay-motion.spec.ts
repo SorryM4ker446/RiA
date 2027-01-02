@@ -118,11 +118,16 @@ test("reopening during exit retains the settings window but starts a clean form 
     await expect(days).toBeFocused();
     await expect(days).toHaveValue("49");
     await dialog.getByRole("tab", { name: "自动化与通知" }).click();
+    // Unsaved tabs stay mounted. A hidden field still has its value but
+    // cannot receive focus until the tab has actually switched back.
+    await expect(days).toBeHidden();
     await dialog.getByRole("tab", { name: "备份与恢复" }).click();
+    await expect(days).toBeVisible();
     await expect(days).toHaveValue("49");
     // Back removes the query before the user decides. Keeping the draft in
     // that case must not look like an actual close followed by a new opening.
     await days.focus();
+    await expect(days).toBeFocused();
     await page.evaluate(() => history.back());
     await question.getByRole("button", { name: "取消" }).click();
     await expect(page).toHaveURL(/settings=backups/);
@@ -148,6 +153,44 @@ test("reopening during exit retains the settings window but starts a clean form 
     await expect(question).toHaveCount(0);
     await expect(trigger).toBeFocused();
     await expect(page.locator(".settings-scrim")).toHaveCount(0);
+  } finally { await session.close(); }
+});
+
+test("canceling Back restores the edited field after a parent update and respects a new field @desktop", async () => {
+  const session = await startDesktopWindow();
+  try {
+    const { page, server } = session;
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.goto(server.origin + "/tasks");
+    await page.getByRole("button", { name: "设置", exact: true }).press("Enter");
+    const dialog = settingsDialog(page);
+    await dialog.getByRole("tab", { name: "备份与恢复" }).click();
+    const days = dialog.getByLabel("保留天数", { exact: true });
+    const count = dialog.getByLabel("最多份数", { exact: true });
+    await days.fill("49");
+    const question = page.getByRole("alertdialog", { name: "放弃未保存的更改？" });
+    const cancel = question.getByRole("button", { name: "取消" });
+    for (const move of [false, true]) {
+      await days.focus();
+      await expect(days).toBeFocused();
+      await page.evaluate(() => history.back());
+      await expect(cancel).toBeFocused();
+      // Model a transient item leaving the parent as the confirmation
+      // becomes inert. Its focus scope may then focus the dialog itself.
+      await question.evaluate((node, move) => {
+        const parent = document.querySelector(".settings-window")!;
+        const item = parent.appendChild(document.createElement("span"));
+        node.addEventListener("focusout", () => {
+          item.remove();
+          if (move) parent.querySelector<HTMLInputElement>('input[aria-label="最多份数"]')!.focus();
+        }, { once: true });
+      }, move);
+      await cancel.click();
+      await expect(page.locator(".alert-dialog-content")).toHaveCount(0);
+      await expect(page).toHaveURL(/settings=backups/);
+      await expect(move ? count : days).toBeFocused();
+      await expect(days).toHaveValue("49");
+    }
   } finally { await session.close(); }
 });
 

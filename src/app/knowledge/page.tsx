@@ -124,10 +124,17 @@ export default function KnowledgePage() {
     if (isSaving) return false;
     if (editor && editor.value !== editor.original) {
       const field = editorField.current;
+      const workspace = field?.closest<HTMLElement>(".workspace-content");
+      const top = workspace?.scrollTop;
       if (!(await mayDiscard(true))) {
-        // Let the alert release its focus trap. The same textarea keeps its selection.
+        // The same textarea keeps its selection. A search or menu can scroll
+        // the list before the prompt opens, or keep scrolling under the alert.
         requestAnimationFrame(() => {
-          if (field && field === editorField.current && !document.querySelector('[role="alertdialog"][data-state="open"]')) field.focus({ preventScroll: true });
+          if (!field || field !== editorField.current || document.querySelector('[role="alertdialog"][data-state="open"]')) return;
+          field.focus({ preventScroll: true });
+          if (document.activeElement !== field) return;
+          workspace?.scrollTo({ top, behavior: "instant" });
+          field.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
         });
         return false;
       }

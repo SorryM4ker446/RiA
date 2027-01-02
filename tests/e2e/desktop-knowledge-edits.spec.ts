@@ -82,12 +82,19 @@ test("desktop keeps an unsaved entry and its selection when a switch, filter or 
     async function decline() {
       await dialog.getByRole("button", { name: "取消" }).click();
       await expect(editor).toBeFocused();
+      await expect(editor).toBeInViewport({ ratio: 1 });
       await expect(editor).toHaveValue("尚未保存的内容");
       expect(await editor.evaluate((field: HTMLTextAreaElement) => [field.selectionStart, field.selectionEnd])).toEqual([1, 4]);
     }
     await chooseMenuAction(page, "条目10", "编辑 条目10");
     await decline();
     expect(await scroll()).toBe(top);
+    // Switching to a distant row moves the editor off screen before the
+    // prompt opens. Restoring focus alone would leave the selection hidden.
+    await chooseMenuAction(page, "条目0", "编辑 条目0");
+    await expect(dialog).toBeVisible();
+    await expect(editor).not.toBeInViewport();
+    await decline();
     const next = page.getByRole("button", { name: "下一页", exact: true });
     await next.click();
     await decline();
