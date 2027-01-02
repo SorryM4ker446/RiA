@@ -1,4 +1,8 @@
 @layer utilities {
+  .reply-sections > .markdown-message:not(:last-child, [hidden]) {
+    @apply mb-3;
+  }
+
   .markdown-message {
     @apply space-y-3 leading-7;
   }
@@ -29,24 +33,18 @@
 
   /* Running text stops at a comfortable line length (about 40 Chinese
      characters, 68 Latin ones); code, tables and media keep the full column. */
-  .markdown-message > :is(p, ul, ol, blockquote, h1, h2, h3, h4) {
+  .markdown-message > :is(p, ul, ol, blockquote, h1, h2, h3, h4, h5, h6) {
     max-width: 68ch;
+    overflow-wrap: anywhere;
   }
 
-  /* While an answer streams, RiA's four-pointed star, small and faint, twinkles
-     where the next words arrive: after the last word of the last paragraph, list
-     item, heading or quote; on a line of its own below a code block or table
-     that ends the answer so far. It takes the text's colour, softened, so it
-     marks the place without drawing the eye. */
-  .markdown-message[data-streaming] > :is(p, h1, h2, h3, h4):last-child::after,
-  .markdown-message[data-streaming] > blockquote:last-child > p:last-child::after,
-  .markdown-message[data-streaming] > :is(ul, ol):last-child > li:last-child:not(:has(> p))::after,
-  .markdown-message[data-streaming] > :is(ul, ol):last-child > li:last-child > p:last-child::after,
-  .markdown-message[data-streaming]:not(:has(> :is(p, h1, h2, h3, h4, blockquote, ul, ol):last-child))::after {
+  /* The marker changes brightness in place. Code, tables and diagrams
+     never get a separate line just to hold the marker. */
+  .markdown-message[data-streaming] > :is(p, h1, h2, h3, h4, h5, h6):nth-last-child(1 of :not(.footnotes))::after,
+  .markdown-message[data-streaming] > blockquote:nth-last-child(1 of :not(.footnotes)) > p:last-child::after,
+  .markdown-message[data-streaming] > :is(ul, ol):nth-last-child(1 of :not(.footnotes)) > li:last-child:not(:has(> p, pre, div, ul, ol))::after,
+  .markdown-message[data-streaming] > :is(ul, ol):nth-last-child(1 of :not(.footnotes)) > li:last-child > p:last-child::after {
     content: "";
-    /* Its margins take back its width, so it never wraps a line, and it is
-       shorter than a line, so the answer does not change height when it goes.
-       Centred on the middle of the lowercase letters. */
     display: inline-block;
     width: 0.6em;
     height: 0.84em;
@@ -55,28 +53,28 @@
     vertical-align: middle;
     background: hsl(var(--foreground) / .6);
     mask: var(--ria-star) center / contain no-repeat;
-    animation: stream-star-twinkle var(--dur-loop) var(--ease-in-out) infinite alternate;
+    opacity: .55;
+    animation: stream-star-breathe var(--dur-loop) var(--ease-in-out) infinite alternate;
   }
 
-  /* While an answer is written, each new word fades in on its own, a little slower than the words arrive, so
-     the text gathers behind the star like ink settling rather than appearing in bursts. What is not running
-     text (a code block, a table, a rule) rises in as a whole. Nothing stays applied once a word or block has
-     arrived, and an answer that is loaded, not written, appears at once. */
-  @media (prefers-reduced-motion: no-preference) {
-    .stream-word {
-      animation: stream-word-in var(--dur-word) var(--ease-out) backwards;
-    }
-
-    .markdown-message[data-streaming] > :is(div, table, hr) {
-      animation: stream-block-in var(--dur-slow) var(--ease-out) backwards;
-    }
-  }
-
-  /* Below a block that cannot take it inline, it starts the next line. */
-  .markdown-message[data-streaming]:not(:has(> :is(p, h1, h2, h3, h4, blockquote, ul, ol):last-child))::after {
-    display: block;
-    margin: 0.7em 0 0.3em 0.1em;
-  }
+  /* Only the ink changes. Each range keeps its normal line breaks and
+     selection. The last step returns to the original foreground color. */
+  [data-block]::highlight(ria-word-0) { color: hsl(var(--stream-ink, var(--foreground)) / .68); }
+  [data-block]::highlight(ria-word-1) { color: hsl(var(--stream-ink, var(--foreground)) / .70); }
+  [data-block]::highlight(ria-word-2) { color: hsl(var(--stream-ink, var(--foreground)) / .72); }
+  [data-block]::highlight(ria-word-3) { color: hsl(var(--stream-ink, var(--foreground)) / .74); }
+  [data-block]::highlight(ria-word-4) { color: hsl(var(--stream-ink, var(--foreground)) / .76); }
+  [data-block]::highlight(ria-word-5) { color: hsl(var(--stream-ink, var(--foreground)) / .78); }
+  [data-block]::highlight(ria-word-6) { color: hsl(var(--stream-ink, var(--foreground)) / .80); }
+  [data-block]::highlight(ria-word-7) { color: hsl(var(--stream-ink, var(--foreground)) / .82); }
+  [data-block]::highlight(ria-word-8) { color: hsl(var(--stream-ink, var(--foreground)) / .84); }
+  [data-block]::highlight(ria-word-9) { color: hsl(var(--stream-ink, var(--foreground)) / .86); }
+  [data-block]::highlight(ria-word-10) { color: hsl(var(--stream-ink, var(--foreground)) / .88); }
+  [data-block]::highlight(ria-word-11) { color: hsl(var(--stream-ink, var(--foreground)) / .90); }
+  [data-block]::highlight(ria-word-12) { color: hsl(var(--stream-ink, var(--foreground)) / .92); }
+  [data-block]::highlight(ria-word-13) { color: hsl(var(--stream-ink, var(--foreground)) / .94); }
+  [data-block]::highlight(ria-word-14) { color: hsl(var(--stream-ink, var(--foreground)) / .96); }
+  [data-block]::highlight(ria-word-15) { color: hsl(var(--stream-ink, var(--foreground)) / .98); }
 
   .markdown-message strong {
     @apply font-semibold;
@@ -87,6 +85,7 @@
   }
 
   .markdown-message a {
+    --stream-ink: var(--ring);
     @apply font-medium text-ring underline decoration-ring/40 underline-offset-4 hover:decoration-ring;
   }
 
@@ -144,6 +143,7 @@
   }
 
   .markdown-message blockquote {
+    --stream-ink: var(--muted-foreground);
     @apply border-l-2 pl-3 text-muted-foreground;
 
     border-left-color: hsl(var(--border));
@@ -385,48 +385,7 @@
   font-weight: 600;
 }
 
-@keyframes stream-word-in {
-  from {
-    opacity: 0;
-  }
-
-  to {
-    opacity: 1;
-  }
-}
-
-@keyframes stream-block-in {
-  from {
-    opacity: 0;
-    transform: translateY(4px);
-  }
-
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-@keyframes stream-star-twinkle {
-  from {
-    opacity: .3;
-    transform: scale(.62) rotate(-8deg);
-  }
-
-  to {
-    opacity: .85;
-    transform: scale(1) rotate(8deg);
-  }
-}
-
-/* Without motion the star stays still, half seen. */
-@media (prefers-reduced-motion: reduce) {
-  .markdown-message[data-streaming] > :is(p, h1, h2, h3, h4):last-child::after,
-  .markdown-message[data-streaming] > blockquote:last-child > p:last-child::after,
-  .markdown-message[data-streaming] > :is(ul, ol):last-child > li:last-child:not(:has(> p))::after,
-  .markdown-message[data-streaming] > :is(ul, ol):last-child > li:last-child > p:last-child::after,
-  .markdown-message[data-streaming]:not(:has(> :is(p, h1, h2, h3, h4, blockquote, ul, ol):last-child))::after {
-    opacity: .5;
-    transform: none;
-  }
+@keyframes stream-star-breathe {
+  from { opacity: .5; }
+  to { opacity: .85; }
 }

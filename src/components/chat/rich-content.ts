@@ -22,9 +22,12 @@ function lazy<T>(importer: () => Promise<T>): Lazy<T> {
 export const highlighter = lazy(() => import("highlight.js/lib/common").then(module => module.default));
 export const mathPlugins = lazy(() => import("./math-runtime").then(module => module.mathRuntime));
 
-/** The loaded library, or null until it is; asks for it only while wanted. */
+const empty = () => null;
+const inactive = () => () => {};
+
+/** Only blocks that need this library subscribe to its arrival. */
 export function useLazy<T>(source: Lazy<T>, wanted: boolean): T | null {
-  const value = useSyncExternalStore(source.subscribe, source.get, () => null);
+  const value = useSyncExternalStore(wanted ? source.subscribe : inactive, wanted ? source.get : empty, empty);
   useEffect(() => { if (wanted && !value) void source.load().catch(() => {}); }, [source, wanted, value]);
   return wanted ? value : null;
 }

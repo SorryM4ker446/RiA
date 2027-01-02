@@ -1,7 +1,7 @@
 "use client";
 import { useLocale } from "@/lib/locale/client";
 import { t } from "@/lib/locale";
-import { useEffect, useId, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Code2, Network } from "lucide-react";
 
 /* The page's theme, followed as it changes, so a diagram is drawn in matching colours. */
@@ -12,7 +12,7 @@ function watchTheme(onChange: () => void) {
 }
 const isDark = () => document.documentElement.classList.contains("dark");
 
-type Drawn = { svg: string; error: null } | { svg: null; error: string } | null;
+type Drawn = ({ code: string } & ({ svg: string; error: null } | { svg: null; error: string })) | null;
 
 /**
  * A Mermaid diagram in an answer. Mermaid loads on first use and draws in its
@@ -37,39 +37,62 @@ function diagramColours() {
   };
 }
 
-export function MermaidBlock({ code }: { code: string }) {
+/** The source stays in the same DOM while the diagram draws. An active
+ * reader switches to the diagram explicitly, without losing a selection. */
+function readingSource(figure: HTMLElement | null) {
+  const pre = figure?.querySelector("pre");
+  if (!figure || !pre) return false;
+  const selection = window.getSelection();
+  return pre.scrollLeft !== 0 || figure.contains(document.activeElement)
+    || !!(selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(pre));
+}
+
+export function MermaidBlock({ code, writing, copyButton, children }: {
+  code: string; writing: boolean; copyButton: ReactNode; children: ReactNode;
+}) {
   useLocale();
   const dark = useSyncExternalStore(watchTheme, isDark, () => false);
   const id = `mermaid-${useId().replace(/[^a-zA-Z0-9]/g, "")}`;
-  const [drawn, setDrawn] = useState<Drawn>(null);
+  const figure = useRef<HTMLElement>(null);
+  const [beganAsSource] = useState(writing);
+  const [result, setResult] = useState<Drawn>(null);
   const [source, setSource] = useState(false);
+  const drawn = !writing && result?.code === code ? result : null;
 
   useEffect(() => {
+    if (writing) return;
     let current = true;
     void (async () => {
       try {
         const { default: mermaid } = await import("mermaid");
+        if (!current) return;
         mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: "base", themeVariables: diagramColours(), fontFamily: "inherit" });
         await mermaid.parse(code);
+        if (!current) return;
         const { svg } = await mermaid.render(`${id}-${dark ? "d" : "l"}`, code);
-        if (current) setDrawn({ svg, error: null });
+        if (!current) return;
+        if (readingSource(figure.current)) setSource(true);
+        setResult({ code, svg, error: null });
       } catch (error) {
-        if (current) setDrawn({ svg: null, error: error instanceof Error ? error.message : String(error) });
+        if (current) setResult({ code, svg: null, error: error instanceof Error ? error.message : String(error) });
       }
     })();
     return () => { current = false; };
-  }, [code, dark, id]);
+  }, [code, dark, id, writing]);
 
-  const showSource = source || drawn?.error;
-  return <figure className="mermaid-block" data-state={drawn === null ? "drawing" : drawn.error ? "failed" : "drawn"}>
+  const showSource = writing || source || drawn?.svg === null || (!drawn && beganAsSource);
+  return <figure ref={figure} className="mermaid-block" data-state={writing ? "writing" : !drawn ? "drawing" : drawn.svg === null ? "failed" : "drawn"}>
     <figcaption className="code-block-head">
       <span className="code-block-lang">mermaid</span>
-      {drawn?.svg ? <button type="button" className="code-block-action" onClick={() => setSource(!source)} aria-pressed={source}>
-        {source ? <Network aria-hidden="true" /> : <Code2 aria-hidden="true" />}{source ? t("chat.mermaid.showDiagram") : t("chat.mermaid.showSource")}
-      </button> : null}
+      <span className="flex items-center gap-1">
+        {drawn?.svg ? <button type="button" className="code-block-action" onClick={() => setSource(!source)} aria-pressed={source}>
+          {source ? <Network aria-hidden="true" /> : <Code2 aria-hidden="true" />}{source ? t("chat.mermaid.showDiagram") : t("chat.mermaid.showSource")}
+        </button> : null}
+        {showSource && copyButton}
+      </span>
     </figcaption>
-    {drawn?.error ? <p role="status" className="mermaid-error">{t("chat.mermaid.failed")}<span>{drawn.error.split("\n")[0]}</span></p> : null}
-    {showSource ? <pre><code>{code}</code></pre>
+    {drawn?.svg === null ? <p role="status" className="mermaid-error">{t("chat.mermaid.failed")}<span>{drawn.error.split("\n")[0]}</span></p> : null}
+    {showSource ? children
       : drawn?.svg ? <div className="mermaid-diagram" role="img" aria-label={t("chat.mermaid.diagram")} dangerouslySetInnerHTML={{ __html: drawn.svg }} />
       : <p className="mermaid-loading">{t("chat.mermaid.drawing")}</p>}
   </figure>;

@@ -290,6 +290,7 @@ test("copying a formula with an image keeps the picture and one TeX source", asy
   const html = page.locator("html");
   await expect(html).toHaveAttribute("data-plain-copy", "结果 $x$。");
   await expect(html).toHaveAttribute("data-rich-copy", /结果 \$x\$。.*data:image\/png;base64,/s);
+  await expect(html).not.toHaveAttribute("data-rich-copy", /data-chat-math|katex/);
 });
 
 test("the chat context menu preserves table columns and reports excess pasted images", async ({ page }) => {
@@ -1579,7 +1580,7 @@ for (const { reduced, interrupted } of [
     [{ state: "retrying", attempt: 1, seconds: 30 }, "服务繁忙"],
   ] as const) {
     await emit([{ type: "data-turn-status", transient: true, data }]);
-    await expect(row.locator(".markdown-message ~ .reply-pending")).toContainText(label);
+    await expect(row.locator(".reply-sections ~ .reply-pending")).toContainText(label);
     await expect(activity).toHaveCount(0);
   }
   await emit([{ type: "data-turn-status", transient: true, data: { state: "running" } }]);
@@ -1600,7 +1601,9 @@ for (const { reduced, interrupted } of [
   expect(await retained.evaluate(node => node.isConnected)).toBe(true);
   await emit([{ type: "finish-step" }, { type: "start-step" },
     { type: "text-start", id: "final" }, { type: "text-delta", id: "final", delta: "More detail.\n\n".repeat(70) }]);
-  await expect(row.locator(".markdown-message")).toContainText("More detail.");
+  await expect(row.locator(".markdown-message")).toHaveCount(2);
+  await expect(row.locator(".markdown-message").first()).toContainText("First paragraph.");
+  await expect(row.locator(".markdown-message").last()).toContainText("More detail.");
   await expect(activity).toHaveCount(0);
   await emit([{ type: "text-end", id: "final" }, ...batch(26)]);
   await expect(activity).toBeVisible();
@@ -1618,7 +1621,8 @@ for (const { reduced, interrupted } of [
   expect(await activity.evaluate(node => node.getBoundingClientRect().bottom)).toBeLessThan(await panel.evaluate(node => node.getBoundingClientRect().top));
   await emit([{ type: "finish-step" }, { type: "start-step" }, { type: "text-start", id: "tail" },
     { type: "text-delta", id: "tail", delta: "Final paragraph." }, { type: "text-end", id: "tail" }]);
-  await expect(row.locator(".markdown-message")).toContainText("Final paragraph.");
+  await expect(row.locator(".markdown-message")).toHaveCount(3);
+  await expect(row.locator(".markdown-message").last()).toContainText("Final paragraph.");
   await expect(page.getByRole("button", { name: "回到最新", exact: true })).toBeVisible();
   await emit([{ type: "finish-step" }, interrupted ? { type: "abort" } : { type: "finish", finishReason: "stop" }], true);
   await expect(activity).toHaveCount(0);

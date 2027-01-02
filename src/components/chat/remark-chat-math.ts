@@ -3,7 +3,7 @@ import { markdownLineEnding, markdownSpace } from "micromark-util-character";
 import type { Construct, State } from "micromark-util-types";
 import type {} from "remark-parse";
 import type { Processor } from "unified";
-import type { Formula } from "./math-delimiters";
+import type { Formula } from "@/lib/markdown/math-delimiters";
 
 declare module "micromark-util-types" {
   interface TokenTypeMap {

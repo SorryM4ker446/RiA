@@ -1,4 +1,5 @@
 import type { Page } from "@playwright/test";
+import { savedAnswerText } from "../../src/lib/ai/answer-text";
 import { decodePersistedAssistantToolMessage, decodePersistedUserMessage } from "../../src/lib/ai/ui-message";
 import type { StoredMessage } from "../../src/features/chat/page-utils";
 import { chatTitle } from "../helpers/chat-header";
@@ -21,7 +22,8 @@ const box = (page: Page) => page.getByPlaceholder(/输入你的问题/);
 const rows = (page: Page, role: "user" | "assistant") => page.getByTestId("message-list").locator(`[data-message-role="${role}"]`);
 // The answer's own text, not its reasoning, which folds away once the text begins.
 const body = (page: Page, index: number) => rows(page, "assistant").nth(index).locator("[data-chat-copy-body] .markdown-message");
-const answerLength = (page: Page, index = 0) => body(page, index).innerText({ timeout: 500 }).then(text => text.length).catch(() => 0);
+const replyText = async (page: Page, index: number) => (await body(page, index).allInnerTexts()).join("\n\n");
+const answerLength = async (page: Page, index = 0) => (await replyText(page, index)).length;
 const stopButton = (page: Page) => page.getByRole("button", { name: "停止", exact: true });
 async function send(page: Page, text: string, index = 0) {
   await box(page).fill(text);
@@ -65,9 +67,9 @@ async function verifyTurns(page: Page, real: RealModel, id: string, turns: (Sent
     expect(text.length).toBeGreaterThan(index ? 0 : 40);
     await expect(rows(page, "user").nth(index)).toHaveAttribute("data-message-id", sent.userId);
     await expect(rows(page, "assistant").nth(index)).toHaveAttribute("data-message-id", sent.answerId!);
-    await expect(body(page, index)).toHaveCount(1);
-    await expect.poll(async () => prose(await body(page, index).innerText())).toBe(prose(text));
-    answers.push((await body(page, index).innerText()).replace(/\s+/g, " ").trim());
+    await expect(body(page, index)).toHaveCount(savedAnswerText(reply!).sections.length);
+    await expect.poll(async () => prose(await replyText(page, index))).toBe(prose(text));
+    answers.push((await replyText(page, index)).replace(/\s+/g, " ").trim());
   }
   return answers;
 }
@@ -168,5 +170,5 @@ test("an answer read again after a reload, then stopped, is kept once and the ne
   await answered(page, real, id);
   const [previous] = await verifyTurns(page, real, id, [first, next]);
   expect(previous).toBe(stopped);
-  await expect(body(page, 1)).toContainText(/lighthouse|灯塔/i);
+  await expect.poll(() => replyText(page, 1)).toMatch(/lighthouse|灯塔/i);
 });

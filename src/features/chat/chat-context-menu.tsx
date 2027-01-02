@@ -1,21 +1,22 @@
 import { useRef, useState, type ClipboardEvent as ReactClipboardEvent, type KeyboardEvent, type MouseEvent, type UIEvent } from "react";
 import { createPortal } from "react-dom";
-import { ClipboardPaste, Copy, Image, ImagePlus, Redo2, Scissors, SquareDashed, Trash2, Undo2 } from "lucide-react";
+import { ClipboardCopy, ClipboardPaste, Copy, Image, ImagePlus, Redo2, Scissors, SquareDashed, Trash2, Undo2 } from "lucide-react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { focusHasMovedOn } from "@/components/ui/focus-return";
 import { useToast } from "@/components/ui/toast";
+import { writeToClipboard } from "@/lib/clipboard";
 import { t } from "@/lib/locale";
 import { assetIdFromUrl } from "@/lib/media/message-codec";
 import { capturedSelection, copyChatImage, copyChatSelection } from "./clipboard-content";
 import { keyboardMenuPoint } from "./context-menu-position";
 
 const editCommands = ["undo", "redo", "cut", "copy", "paste", "delete", "selectAll"] as const;
-type Command = typeof editCommands[number] | "copyImage" | "attachImage";
+type Command = typeof editCommands[number] | "copyImage" | "attachImage" | "copyFullReply";
 type Action = { command: Command; enabled: boolean; run: () => boolean | Promise<boolean> };
 type Target = { anchor: HTMLElement; groups: Action[][]; editable?: boolean; restore: () => boolean };
 type Opening = Target & { x: number; y: number; conversationId: string | null; open: boolean };
 
-const commandIcons = { undo: Undo2, redo: Redo2, cut: Scissors, copy: Copy, paste: ClipboardPaste, delete: Trash2, selectAll: SquareDashed, copyImage: Image, attachImage: ImagePlus };
+const commandIcons = { undo: Undo2, redo: Redo2, cut: Scissors, copy: Copy, paste: ClipboardPaste, delete: Trash2, selectAll: SquareDashed, copyImage: Image, attachImage: ImagePlus, copyFullReply: ClipboardCopy };
 const editShortcuts: Partial<Record<Command, string>> = {
   undo: "Ctrl+Z", redo: "Ctrl+Y", cut: "Ctrl+X", copy: "Ctrl+C", paste: "Ctrl+V", delete: "Del", selectAll: "Ctrl+A",
 };
@@ -71,6 +72,17 @@ async function pasteInto(input: HTMLTextAreaElement) {
   return !insert || !text || document.execCommand("insertText", false, text);
 }
 
+// The menu is delegated to the workspace. Keep the original Markdown with
+// its mounted body without duplicating it in a DOM attribute.
+const fullReplies = new WeakMap<HTMLElement, string>();
+export function fullReplyRef(text: string) {
+  return (body: HTMLElement | null) => {
+    if (!body) return;
+    fullReplies.set(body, text);
+    return () => { fullReplies.delete(body); };
+  };
+}
+
 function messageBodyFor(target: Element) {
   if (target.closest("[data-chat-copy-ignore], .answer-fold-toggle, .code-block-head, .chat-picture-actions")) return null;
   return target.closest<HTMLElement>("[data-chat-copy-body]");
@@ -118,6 +130,11 @@ function bodyTarget(target: Element, attachImage?: (url: string) => Promise<void
     command: "copy", enabled: Boolean(captured && (captured.plain || captured.hasImages)),
     run: () => captured ? copyChatSelection(captured) : false,
   });
+  const full = fullReplies.get(body);
+  if (full && !image) actions.push({
+    command: "copyFullReply", enabled: true,
+    run: async () => (await writeToClipboard(full)) === "copied",
+  });
   actions.push({ command: "selectAll", enabled: true, run: () => {
     const all = document.createRange();
     all.selectNodeContents(scope);
@@ -153,7 +170,8 @@ export function useChatContextMenu(conversationId: string | null, attachImage?: 
     acted.current = current.restore;
     let success = false;
     try { success = await action.run(); } catch { /* Report the failed clipboard action below. */ }
-    if (!success && ["copy", "copyImage", "cut", "paste"].includes(action.command)) {
+    if (success && action.command === "copyFullReply") toast(t("chat.code.copied"));
+    if (!success && ["copy", "copyFullReply", "copyImage", "cut", "paste"].includes(action.command)) {
       toast({ title: t(action.command === "paste" ? "chat.contextMenu.pasteFailed" : "chat.messages.copyAnswerRefused"), tone: "error" });
     }
   }

@@ -44,11 +44,21 @@ locations while history loads, and editing/deleting messages updates the existin
 locator. Navigation does not change messages, the composer draft or model context,
 and makes no model calls. It adds no persistent state, API or database migration.
 
+## Reading a reply in progress
+
+RiA displays new text immediately. While the model writes, a few recent words fade in and a small star marks the end of the text. Returning to a conversation shows its backlog without replaying the animation. Word fades turn off when you enable reduced motion or forced colors in system settings.
+
+An answer can contain updates before a tool runs and a conclusion afterwards. When RiA can identify a separate answer in a normally completed turn, **Earlier output** opens the preceding text above it. Selecting text or focusing a control there keeps it open when the answer finishes. If the boundary is unclear, the text remains together. Interrupted replies and turns awaiting a decision keep the text received so far visible.
+
+Footnote links move to a note in the same reply. The return link moves focus back to its reference, including when several references point to the same note.
+
 ## Text exports
 
 Each conversation offers **Export Markdown** and **Export JSON**. Downloads include all messages in chronological order, status, organization fields, retained document citation excerpts, and private-media references. They do not include raw tool inputs/outputs, approval tokens, local media paths, provider settings or media bytes. Markdown renders message bodies as literal fenced text to keep untrusted message markup inactive. JSON uses `formatVersion: 1`.
 
 Exports are text snapshots, not restorable backups. Private references such as `/api/media/:id` still require the original application and authorized user; they are not portable public download links. Unavailable or legacy embedded media is omitted and marked. Export does not migrate legacy media or modify messages. Message text and citation excerpts may themselves contain information supplied by the user or model; exports are **not** a secret-redaction service. Treat downloaded files as private, even though configuration credentials are not collected.
+
+Exports include the full reply, even when earlier output is collapsed. JSON keeps the original text and lists applied user instructions in `updates` with their UTF-16 `textOffset` when available. Markdown interleaves those instructions with the reply. When older messages lack reliable positions, the instructions follow the complete reply.
 
 One export allows at most 5,000 messages, 32 MiB of stored source content and 16 MiB of serialized output. Larger exports return `413 PAYLOAD_TOO_LARGE` without a partial file. There is no streaming/archive backup mode. Downloaded files are outside the application's managed-media cleanup.
 
@@ -226,6 +236,7 @@ it is truncated and in its keyboard-accessible menu.
 Choose **Stop** or press **Esc** in the composer with its menus closed. The request targets the answer you were viewing, even if a later turn starts before it arrives. If stopping fails, RiA stays connected to the answer so you can check its state.
 
 - A stop before submission can prevent the message from being saved. A question already saved stays in history. Any saved partial reply is marked interrupted. Stopping a regeneration leaves the original answer in place.
+- The service keeps confirmed tool results in a saved partial reply even if the window had yet to receive them. A dispatched operation with no confirmed result can have an unknown outcome. Check [execution history](execution-history.md) before trying again. A retry or regeneration that repeats a matching controlled operation can require a new approval.
 - Pending steering instructions expire. **Queued follow-ups stay in the queue** and can start when the conversation is ready. Remove any you no longer want.
 - Stopping before an approval continuation starts can leave the decision open. Check the approval and any operations already started before proceeding. Stopping cannot reverse completed changes or charges.
 
@@ -241,11 +252,11 @@ Quitting RiA ends the local service. After a restart, check the last saved reply
 - **Escape** closes the context menu or a delete confirmation. In the composer with those closed, it stops a running turn.
 - Right-click, press the menu key, or press **Shift+F10** in the composer to open its editing menu. It opens by the pointer or caret and adjusts near the window edges. Switching conversations starts a fresh undo history for the draft editor. Paste replaces selected text or inserts at the caret. When the clipboard carries both files and plain text, the files attach and the text goes into the draft.
 - In a message body or code block, the context menu copies the selection or selects that body or code block. Scrolling the chat dismisses the menu. Pressing **Escape** after opening it on an image restores the selection you had before opening it. **Copy image** puts the picture on the system clipboard. Copying a selection with text and pictures supplies rich HTML and plain text, with tabs between table cells. Pasting that selection into RiA inserts the text in the draft and adds the embedded images as attachments. If the images exceed paste limits, the text is kept and RiA reports why the images could not be attached.
-- Every answer has a **copy** control. A code block has a header with its language and its own **Copy** control — selecting text across a scrollable code box is a poor substitute. When the clipboard is unavailable the answer is not interrupted and the text stays selectable.
-- **Code.** RiA highlights code as it streams when highlight.js recognises the language on the opening fence. Code without a language stays plain. Formula examples inside code keep their original delimiters.
+- The **Copy this answer** icon copies the answer as Markdown. To include earlier output, right-click the answer or focus the message body and press **Shift+F10**, then choose **Copy full reply**. Earlier output can stay collapsed. Neither action includes reasoning or tool records. If RiA cannot separate the answer reliably, the icon copies all the reply text and the extra menu item is omitted. Each code block has its own **Copy** control. Text stays selectable when the clipboard is unavailable.
+- **Code.** RiA highlights supported languages as they stream. Long code blocks stay readable and copyable as plain text while they grow, then receive highlighting when they settle. Code without a language stays plain. Formula examples inside code keep their original delimiters.
 - **Formulas.** RiA uses KaTeX to typeset `$…$` and `\(…\)` inline. Both `$$…$$` and `\[…\]` give a formula its own line. Wide formulas scroll horizontally within the answer. Paired delimiters work for numbers too, so `$0$` and `$00101$` retain their digits. Amounts like `$5 and $10` stay plain text. When prices and formulas are hard to distinguish, write `\$` for a literal dollar sign and `\(…\)` for inline math.
 - **Copying formulas.** Selecting a complete formula copies its TeX source once, with `$…$` for inline math or `$$…$$` for a display. Selecting part of a formula copies the selected characters. The answer’s **Copy** control keeps the original Markdown, including the original delimiters.
-- **Diagrams.** RiA draws a ```` ```mermaid ```` block in Mermaid’s strict mode using the current theme. Choose **Source** to read the diagram definition. If parsing fails, RiA shows the source and Mermaid’s error message.
+- **Diagrams.** RiA draws a ```` ```mermaid ```` block in Mermaid’s strict mode using the current theme. Choose **Source** to read or copy the diagram definition. Selecting, focusing or scrolling the source horizontally while it streams keeps the source open when drawing finishes. Choose **Diagram** when you are ready. If parsing fails, RiA shows the source and Mermaid’s error message.
 
 These libraries load on demand. Formulas and diagrams wait until the block is complete. The Markdown sanitiser runs before KaTeX, which leaves HTML-producing commands disabled.
 

@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
+import { fadedWords, recordWordFades, wordHighlights } from "../helpers/word-fades";
 import { useLightTheme } from "../helpers/theme";
-import { splitMarkdownBlocks } from "../../src/components/chat/markdown-blocks";
+import { splitMarkdownBlocks } from "../../src/lib/markdown/markdown-blocks";
 import { fixtureLibraryItem, modelsRouteFixture } from "../helpers/model-fixture";
 
 const now = "2026-08-30T00:00:00Z";
@@ -51,6 +52,7 @@ async function prepare(page: Page, text = document, pause = pausedAt) {
   await page.route("**/api/conversations/*/runs?*", route => route.fulfill({ json: { data: [] } }));
   await page.route("**/api/tasks**", route => route.fulfill({ json: { data: [] } }));
   await page.route("**/api/tools?*", route => route.fulfill({ json: { data: [] } }));
+  await page.addInitScript(recordWordFades);
   await page.addInitScript(({ text, pausedAt }) => {
     const state = window as unknown as { releaseStream?: () => void; streamPaused?: boolean; streamClosed?: boolean };
     const original = window.fetch.bind(window);
@@ -107,9 +109,15 @@ test("a streaming display waits for its closing delimiter while prior formulas s
 
 // Screenshots with animations disabled leave an empty, inert style attribute on
 // animated elements anywhere on the page, including ones not being captured.
-// While an answer is written its words sit in spans that only fade them in; they
-// are presentation, not structure, so they are unwrapped before comparing.
-const markup = (locator: Locator) => locator.evaluate(node => node.innerHTML.replace(/ style=""/g, "").replace(/<span class="stream-word" data-block="\d+">([^<]*)<\/span>/g, "$1").replace(/>\s+</g, "><").trim());
+// Unwrap the text runs used to paint the last few words before comparing.
+const markup = (locator: Locator) => locator.evaluate(node => {
+  const copy = node.cloneNode(true) as HTMLElement;
+  for (const word of copy.querySelectorAll("span[data-block]")) {
+    if (word.childElementCount || word.className) throw new Error("Unexpected content in a text run");
+    word.replaceWith(...word.childNodes);
+  }
+  return copy.innerHTML.replace(/ style=""/g, "").replace(/>\s+</g, "><").trim();
+});
 // Overlays that sit above the transcript depend on scroll position, not on the message.
 // The streaming caret is a marker on top of the text, not part of how blocks render.
 const hideOverlays = ".chat-transcript-content > .sticky, .message-navigator, .markdown-message[data-streaming] *::after { visibility: hidden !important; } .answer-fold-body { max-height: none !important; mask-image: none !important; } .answer-fold-toggle { display: none !important; }";
@@ -146,7 +154,7 @@ async function expectSameRendering(page: Page, streamed: Locator, reference: Loc
   await page.mouse.move(0, 0);
   // The block still being written has its words in spans, which place glyphs a fraction of a pixel differently
   // until it settles. Its markup is compared above; its pixels are left out here, in both captures alike.
-  const writing = await streamed.evaluate(node => [...node.children].flatMap((child, index) => child.querySelector(".stream-word") ? [index + 1] : []));
+  const writing = await streamed.evaluate(node => [...node.children].flatMap((child, index) => child.querySelector("span[data-block]") ? [index + 1] : []));
   const leftOut = writing.map(index => `.markdown-message > :nth-child(${index}) { visibility: hidden !important; }`).join(" ");
   const options = { animations: "disabled", caret: "hide", style: `${hideOverlays} ${leftOut}` } as const;
   const [split, joined] = [await streamed.screenshot(options), await reference.screenshot(options)];
@@ -172,20 +180,24 @@ for (const { width, theme } of [{ width: 1440, theme: "dark" }, { width: 390, th
     await page.getByPlaceholder(/输入你的问题/).fill("go");
     await page.getByRole("button", { name: "发送", exact: true }).click();
     await page.waitForFunction(() => (window as unknown as { streamPaused?: boolean }).streamPaused === true);
-    // Words being written fade in one by one; code is not split. Finished blocks drop their spans once their
-    // words have faded in, and render as plain text again.
     const streamed = markdown(page, "streamed");
-    await expect(streamed.locator(":scope > :last-child .stream-word").first()).toBeAttached();
-    await expect(streamed.locator("pre .stream-word, code .stream-word")).toHaveCount(0);
+    await expect.poll(async () => (await fadedWords(page)).length).toBeGreaterThan(0);
+    expect(await streamed.locator("span[data-block]").count()).toBeLessThanOrEqual(20);
+    await expect(streamed.locator("pre span[data-block], code span[data-block]")).toHaveCount(0);
     // Only the block being written still carries spans (a block may render several elements, such as lists).
-    await expect.poll(() => streamed.locator(".stream-word").evaluateAll(words => [...new Set(words.map(word => (word as HTMLElement).dataset.block))])).toHaveLength(1);
+    const active = splitMarkdownBlocks(document.slice(0, pausedAt).trim()).length - 1;
+    await expect(streamed.locator(":scope > :last-child span[data-block]").last()).toBeVisible();
+    await expect.poll(() => streamed.locator("span[data-block]").evaluateAll(words =>
+      [...new Set(words.map(word => Number((word as HTMLElement).dataset.block)))])).toEqual([active]);
+    await expect.poll(() => page.evaluate(wordHighlights)).toEqual([]);
     await expectSameRendering(page, markdown(page, "streamed"), markdown(page, "whole-part"), `${width}-${theme}-mid-stream`);
     await page.evaluate(() => (window as unknown as { releaseStream: () => void }).releaseStream());
     await page.waitForFunction(() => (window as unknown as { streamClosed?: boolean }).streamClosed === true);
     await expect(page.getByRole("button", { name: "发送", exact: true })).toBeVisible();
     // Once the last word has faded in, the finished answer carries no spans: it is what a reload would render,
     // and it is compared whole, every pixel.
-    await expect(markdown(page, "streamed").locator(".stream-word")).toHaveCount(0);
+    await expect(markdown(page, "streamed").locator("span[data-block]")).toHaveCount(0);
+    expect(await page.evaluate(wordHighlights)).toEqual([]);
     await expectSameRendering(page, markdown(page, "streamed"), markdown(page, "whole-full"), `${width}-${theme}-complete`);
   });
 }

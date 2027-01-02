@@ -2,7 +2,7 @@ import { writeToClipboard } from "@/lib/clipboard";
 import type { MessageKey } from "@/lib/locale/zh-CN";
 import { IMAGE_MEDIA_TYPES, MEDIA_LIMITS } from "@/lib/media/limits";
 
-const ignoredContent = "[data-chat-copy-ignore], .answer-fold-toggle, .code-block-head, .chat-picture-actions";
+const ignoredContent = "[data-chat-copy-ignore], .markdown-message[hidden], .answer-fold-toggle, .code-block-head, .chat-picture-actions";
 const imageType = (type: string) => (IMAGE_MEDIA_TYPES as readonly string[]).includes(type);
 
 function formulaAt(node: Node) {
@@ -73,7 +73,11 @@ export function capturedSelection(selection: Selection, range: Range, body: HTML
   }
   const hasControls = content.content.querySelector(ignoredContent) !== null;
   content.content.querySelectorAll(ignoredContent).forEach(node => node.remove());
-  for (const button of content.content.querySelectorAll("button")) button.replaceWith(...button.childNodes);
+  // The animated text and KaTeX hosts are presentation only. Keep the
+  // substituted TeX adjacent to its prose in the rich clipboard as well.
+  for (const wrapper of content.content.querySelectorAll("button, span[data-block], span[data-chat-math]")) {
+    wrapper.replaceWith(...wrapper.childNodes);
+  }
 
   // Preserve rendered line breaks. When a selection spans controls, omit their
   // text and derive the breaks from the remaining prose and code structure.

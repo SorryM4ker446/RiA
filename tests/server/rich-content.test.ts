@@ -4,12 +4,13 @@ import { parseHTML } from "linkedom";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ReactMarkdown from "react-markdown";
-import rehypeKatex from "rehype-katex";
+import { MathCode } from "@/components/chat/math-code";
 import remarkCjkFriendly from "remark-cjk-friendly";
 import remarkGfm from "remark-gfm";
-import { splitMarkdownBlocks } from "@/components/chat/markdown-blocks";
+import { splitMarkdownBlocks } from "@/lib/markdown/markdown-blocks";
+import { MarkdownMessage } from "@/components/chat/markdown-message";
 import { sanitize } from "@/components/chat/markdown-sanitize";
-import { prepareMarkdownMath } from "@/components/chat/math-delimiters";
+import { prepareMarkdownMath } from "@/lib/markdown/math-delimiters";
 import { remarkChatMath } from "@/components/chat/remark-chat-math";
 
 function render(source: string) {
@@ -17,7 +18,8 @@ function render(source: string) {
     const { text, ranges } = prepareMarkdownMath(sourceBlock);
     return renderToStaticMarkup(createElement(ReactMarkdown, {
       remarkPlugins: ranges.size ? [remarkGfm, remarkCjkFriendly, [remarkChatMath, { text, ranges }]] : [remarkGfm, remarkCjkFriendly],
-      rehypePlugins: ranges.size ? [sanitize, rehypeKatex] : [sanitize],
+      rehypePlugins: [sanitize],
+      components: ranges.size ? { code: MathCode } : undefined,
     }, text));
   }).join("");
   return parseHTML("<html><body>" + html + "</body></html>").document.body;
@@ -32,9 +34,39 @@ function check(source: string, expected: string[], displays = 0) {
   return body;
 }
 
+test("footnote links are unique across replies, repeated references and URI-equivalent labels", () => {
+  const text = 'A[^a] again[^A] and [^a-2].\n\n> Quoted[^"] and [^%22].\n\n' +
+    '[^a]: One\n[^a-2]: Two\n[^"]: Three\n[^%22]: Four';
+  const html = renderToStaticMarkup(createElement("main", null,
+    createElement(MarkdownMessage, { text, streaming: { arrival: () => ({ first: 0 }), replayed: 0 } }),
+    createElement(MarkdownMessage, { text })));
+  const { document } = parseHTML(html);
+  const ids = Array.from(document.querySelectorAll("[id]"), node => node.id);
+  assert.equal(new Set(ids).size, ids.length);
+  for (const message of document.querySelectorAll(".markdown-message")) {
+    const notes = message.querySelectorAll("section.footnotes > ol > li");
+    const refs = Array.from(message.querySelectorAll("[data-footnote-ref]"));
+    const label = message.querySelector("section.footnotes h2")!.id;
+    assert.equal(notes.length, 4);
+    assert.deepEqual(refs.map(ref => ref.textContent), ["1", "1", "2", "3", "4"]);
+    assert.deepEqual(refs.map(ref => ref.getAttribute("href")), [0, 0, 1, 2, 3].map(i => "#" + notes[i].id));
+    assert.ok(refs.every(ref => ref.getAttribute("aria-describedby") === label));
+    assert.deepEqual(Array.from(message.querySelectorAll("[data-footnote-backref]"), link => link.getAttribute("href")),
+      refs.map(ref => "#" + ref.id));
+  }
+});
+
+test("formula markup stays untrusted and code examples stay literal", () => {
+  const body = render(String.raw`$\href{https://example.org}{link}$ $\includegraphics{https://example.org/image}$ $\text{<img src=x>}$`);
+  assert.equal(body.querySelectorAll(".katex").length, 3);
+  assert.equal(body.querySelector("a, img, script"), null);
+  assert.ok(body.querySelector(".katex")?.querySelector("math"));
+  assert.match(body.textContent, /<img src=x>/);
+});
+
 test("paired numeric formulas keep their exact digits and surrounding words", () => {
   const answer = check("第 3 位由 $0$ 翻转为 $1$。反向由 $1$ 翻转为 $0$。", ["0", "1", "1", "0"]);
-  assert.match(answer.innerHTML, /<\/span> 翻转为 <span class="katex">/);
+  assert.equal(answer.querySelectorAll(".katex")[1].parentNode.previousSibling.textContent, " 翻转为 ");
   check("仍为 $11000$、$00101$。概率 $0.06$，$0.32 > 0.06$。", ["11000", "00101", "0.06", "0.32 > 0.06"]);
   check("保留 $0$，并且 $x+1$。", ["0", "x+1"]);
   check("若 $0<x>2$，则 \\(a<b>c\\)。", ["0<x>2", "a<b>c"]);
@@ -67,7 +99,7 @@ test("currency, literal dollars and formulas can share a paragraph", () => {
 
 test("soft breaks stay inside inline math and do not pair the words between formulas", () => {
   const sentence = check("$x +\ny$ and $z$", ["x +\ny", "z"]);
-  assert.match(sentence.innerHTML, /<\/span> and <span class="katex">/);
+  assert.equal(sentence.querySelectorAll(".katex")[1].parentNode.previousSibling.textContent, " and ");
   check("题目 $\\frac{a + b}{\n2}$ 与 $c$。", ["\\frac{a + b}{\n2}", "c"]);
   check("当 $x > 0 $时，$f(x)$ 为正。", ["x > 0", "f(x)"]);
   check("值 $1+\\textbf{中文}$ 和 $2+\\mbox{物体，速度}$", ["1+\\textbf{中文}", "2+\\mbox{物体，速度}"]);
@@ -91,6 +123,17 @@ test("math cannot join separate cells or rewrite literal code and automatic link
   for (const url of ["https://example.org/a$$", "<https://example.org/a$$>"]) {
     const answer = check(url + "\n公式 $$x^2$$。", ["x^2"], 1);
     assert.equal(answer.querySelector("a")?.getAttribute("href"), "https://example.org/a$$");
+  }
+});
+
+test("a table header cannot close an unfinished display from earlier prose", () => {
+  for (const [before, cell, expected] of [
+    ["说明 $$", "$$x$$", "x"],
+    ["说明 \\[", "\\] 和 $$y$$", "y"],
+  ]) {
+    const body = check(before + "\n\n| " + cell + " | 说明 |\n|---|---|\n| $z$ | 值 |", [expected, "z"], 1);
+    assert.equal(body.querySelector("table th .katex annotation")?.textContent, expected);
+    assert.ok(body.querySelector("p")?.textContent?.includes("说明"));
   }
 });
 
@@ -159,6 +202,39 @@ test("a multiline display preserves its Markdown container and the paragraph aft
   check("解得：$$\n x\n> y\n$$因此 $$z$$。", ["x\n> y", "z"], 2);
   check("设 $$\n\\text{for $x$}\n\n+ y\n$$ 结束。", ["\\text{for $x$}\n\n+ y"], 1);
   check("说明\n$$\nx\n$$。文字\n".repeat(60), Array(60).fill("x"), 60);
+});
+
+test("continuation lines preserve the positions of later formulas, links and headings", () => {
+  for (const newline of ["\n", "\r\n", "\r"]) {
+    const list = check([
+      "- 设 $$", "  x", "  - y", "  $$ 和 $k$",
+      "- 设 \\[", "  z", "  + t", "  \\] 复验 $0$$1$",
+    ].join(newline), ["x\n- y", "k", "z\n+ t", "0", "1"], 2);
+    assert.equal(list.querySelectorAll("li .katex-display").length, 2);
+  }
+  const after = check("前置 $0$。公式 $$\na+b\n$$。标题\n---\n检查 $a$$b$，还有 \\(k\\)。",
+    ["0", "a+b", "a", "b", "k"], 1);
+  assert.equal(after.querySelector("h2")?.textContent, "。标题");
+  const repeated = check("解得 $$\na\n\n+ b\n$$。参考 [链接](https://example.org/$ignored$) 与 $1$。\n再有 $$\nx\n\n+ y\n$$。结论 $x$。",
+    ["a\n\n+ b", "1", "x\n\n+ y", "x"], 2);
+  assert.equal(repeated.querySelector("a")?.getAttribute("href"), "https://example.org/$ignored$");
+});
+
+test("every display candidate keeps both delimiters after inserting continuation lines", () => {
+  const source = "- 设 $$\n  x\n  + y\n  $$ 后 $$\n  f\n  + g\n  $$。";
+  const { text, ranges } = prepareMarkdownMath(source);
+  assert.notEqual(text, source);
+  for (const [start, { end }] of ranges) {
+    assert.equal(text.slice(start, start + 2), "$$");
+    assert.equal(text.slice(end - 2, end), "$$");
+  }
+  check(source, ["x\n+ y", "f\n+ g"], 2);
+});
+
+test("dollars inside nested reference definitions stay in the URL", () => {
+  const source = "[详见][费用]\n\n> [费用]: /price/$v$";
+  assert.equal(prepareMarkdownMath(source).ranges.size, 0);
+  assert.equal(check(source, []).querySelector("a")?.getAttribute("href"), "/price/$v$");
 });
 
 test("an incomplete display cannot consume later headings, complete displays or code", () => {

@@ -1,7 +1,8 @@
 import { isToolUIPart, type UIMessage } from "ai";
+import { splitsSurrogatePair } from "@/lib/ai/message-steps";
 import { readThinking, thinkingRecordSchema } from "@/lib/chat/thinking";
 import type { SteeringRecord } from "@/lib/chat/steering";
-import type { AnswerPiece } from "./generated-pictures";
+import { visibleStageContent, type AnswerPiece } from "./generated-pictures";
 
 export function storedUpdates(metadata: unknown) {
   return (metadata as { steering?: SteeringRecord[] } | undefined)?.steering;
@@ -27,13 +28,14 @@ export function replyUpdates(metadata: unknown, live?: SteeringRecord[]) {
 export function replyStages(message: UIMessage, text: string, pictures: AnswerPiece[] | null, records?: SteeringRecord[]) {
   const elapsed = (message.metadata as { reasoningElapsedMs?: number } | undefined)?.reasoningElapsedMs;
   const cuts: SteeringRecord[] = [];
-  const content: AnswerPiece[][] = [[]];
+  const groups: AnswerPiece[][] = [[]];
   for (const piece of interleaveUpdates(text, pictures, records)) {
     if (piece.kind === "update") {
       cuts.push(piece.record);
-      content.push([]);
-    } else if (piece.kind !== "text" || piece.text.trim()) content[cuts.length].push(piece);
+      groups.push([]);
+    } else groups[cuts.length].push(piece);
   }
+  const content = groups.map(visibleStageContent);
   if (!cuts.length) {
     const thinking = message.role === "assistant" ? readThinking(message) : null;
     if (thinking && elapsed !== undefined) thinking.durationMs = Math.max(thinking.durationMs ?? 0, elapsed);
@@ -128,9 +130,14 @@ export function interleaveUpdates(text: string, pictures: AnswerPiece[] | null, 
     const value = piece.kind === "text" ? piece.text : "";
     let start = 0;
     while (next < applied.length) {
-      const record = applied[next];
-      const at = Math.max(start, (record.textOffset ?? 0) - offset);
+      let record = applied[next];
+      let at = Math.max(start, (record.textOffset ?? 0) - offset);
       if (at > value.length || (record.pictureCount ?? 0) > images) break;
+      // An invalid position is no better than an old record with none.
+      if (splitsSurrogatePair(value, at)) {
+        record = { ...record, textOffset: undefined };
+        at = start;
+      }
       const before = value.slice(start, at).replace(/^[\r\n]+/, "").trimEnd();
       if (before) output.push({ kind: "text", text: before });
       output.push({ kind: "update", record });

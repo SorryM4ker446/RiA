@@ -3,7 +3,7 @@ import { replyStages, storedUpdates, type ReplyStage } from "./steering-display"
 import { AppliedUpdate, SteeringStatus } from "./steering-status";
 import { useLocale } from "@/lib/locale/client";
 import { t, tf } from "@/lib/locale";
-import { MarkdownMessage } from "@/components/chat/markdown-message";
+import { visibleAnswerText } from "@/lib/ai/answer-text";
 import { AnswerSources } from "@/features/chat/answer-sources";
 import { DocumentAttachment } from "@/components/chat/document-attachment";
 import { DocumentDownload } from "@/features/document-processor/document-download";
@@ -13,7 +13,7 @@ import { toolActivity } from "./tool-activity";
 import { deliveryWarning, hasSubagentResult, questionRecords } from "./turn-outcomes";
 import { ReplyPending } from "./message-thinking";
 import { ReplyProcess } from "./reply-process";
-import { replyResults, type ReplyPresentation, type ReplyResults } from "./reply-presentation";
+import { replayedInTail, replyResults, type ReplyPresentation, type ReplyResults } from "./reply-presentation";
 import { CompactionMarker } from "./compaction-marker";
 import { formatMessageTime, fullMessageTime, readMessageTime } from "./message-time";
 import { readMessageNotice } from "@/lib/chat/invocation-schema";
@@ -23,7 +23,7 @@ import { MessageChoices } from "./composer-choices";
 import { readMessageInvocation } from "@/lib/chat/invocation-schema";
 import { isDocumentAttachment } from "@/lib/media/limits";
 import { assetIdFromUrl } from "@/lib/media/message-codec";
-import { answerPieces, generatedPictures } from "./generated-pictures";
+import { answerPieces, generatedPictures, replyBlocks, withTextSections } from "./generated-pictures";
 import { ChatPicture } from "./answer-picture";
 import { LocalImageSource } from "./local-image-source";
 import { localImageReceiptSchema } from "@/lib/project-files/image-receipt";
@@ -33,7 +33,9 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { getFileParts, getMessageRoleLabel, isToolPart, readText, unconfirmedResultFor } from "@/features/chat/page-utils";
 import { cn } from "@/lib/utils/cn";
-import { AlertCircle, Check, Copy, ImagePlus, PencilLine, RefreshCw, Trash2 } from "lucide-react";
+import { ImagePlus, PencilLine, RefreshCw, Trash2 } from "lucide-react";
+import { CopyMessage, ReplyText } from "./reply-text";
+import { fullReplyRef } from "./chat-context-menu";
 import { Spinner } from "@/components/ui/spinner";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
 import type { ChatState } from "@/features/chat/use-chat-state";
@@ -218,7 +220,6 @@ export type RowActions = Pick<ChatState,
   | "startEditingMessage" | "regenerateMessage" | "requestDeleteMessage" | "setEditingMessageText"
   | "saveEditedMessage" | "cancelEditingMessage" | "onReuseImageForEditing"
 > & {
-  copyAnswer: (message: { id: string; text: string }) => Promise<void>;
   onShowSources?: (messageId: string) => void;
 };
 
@@ -240,7 +241,6 @@ type MessageRowProps = {
   editingText: string;
   resendsEdited: boolean;
   retainsUpdates?: boolean;
-  copyState: "copied" | "refused" | null;
   imageUrl: string | undefined;
   videoUrl: string | undefined;
   attachingImageKey: ChatState["attachingImageKey"];
@@ -327,7 +327,7 @@ function MessageEditor({ message, editingText, actions, resendsEdited, retainsUp
  * so a long, tool-heavy conversation streams at the cost of an empty one.
  */
 export const MessageRow = memo(function MessageRow({
-  message, previousMetadata, isLast, canRegenerate, arriving = false, reply, updates, latestResults, actionsLocked, isPending, isEditing, editingText, resendsEdited, retainsUpdates, copyState, imageUrl, videoUrl,
+  message, previousMetadata, isLast, canRegenerate, arriving = false, reply, updates, latestResults, actionsLocked, isPending, isEditing, editingText, resendsEdited, retainsUpdates, imageUrl, videoUrl,
   attachingImageKey, reuseImageActionLabel, canAttachImage, tools, alwaysReasons, notice = null, canShowSources, compactionSummary, actions, memoryNote, chatId,
 }: MessageRowProps) {
   const locale = useLocale();
@@ -356,15 +356,21 @@ export const MessageRow = memo(function MessageRow({
   const pieces = isUser ? null : answerPieces(message);
   const records = isUser ? undefined : updates ?? storedUpdates(message.metadata);
   const expired = records?.filter(record => record.state === "expired");
+  const output = useMemo(() => !isUser && text ? visibleAnswerText(message, text, records) : undefined,
+    [isUser, message, text, records]);
   const savedPictures = !isUser && !pieces ? generatedPictures(toolParts) : [];
   const artifacts = toolArtifacts(toolParts, chatId);
-  const stages = replyStages(message, text, pieces, records);
+  // Split the original strings before inserting visual paragraph breaks.
+  // This keeps applied instructions at exactly their saved UTF-16 offsets.
+  const stages = replyStages(message, text, withTextSections(pieces, output?.sections), records);
   const { runId, runIds } = readRuns(message.metadata);
-  const activityOptions = { imagePreview: Boolean(pieces), locale };
+  const imagePreview = stages.some(stage => stage.content.some(piece => piece.kind === "picture"));
+  const activityOptions = { imagePreview, locale };
   const activity = !isUser && (toolParts.length || message.parts.some(part => part.type === "dynamic-tool"))
     ? toolActivity(message.parts, toolName, activityOptions) : null;
   const completion = !isLive && !isUser ? (message.metadata as { completion?: import("@/lib/chat/finish-reason").Completion } | undefined)?.completion : undefined;
   const interrupted = !isLive && !!(message.metadata as { interrupted?: boolean } | undefined)?.interrupted;
+  const separateAnswer = !imagePreview && !savedPictures.length && !interrupted && completion?.delivery === "reported" && !!output?.earlier && !!output.body;
   const warning = !isLive && activity && !waitingFor
     ? [interrupted ? t("chat.messages.interruptedTools") : null, activity.warning].filter(Boolean).join(" ") : null;
   const delivery = !waitingFor && deliveryWarning(completion, Boolean(warning || skippedTool));
@@ -372,8 +378,8 @@ export const MessageRow = memo(function MessageRow({
   // below explains the outcome when no operation ran.
   const declined = completion?.delivery === "blocked" && toolParts.length > 0 && toolParts.every(part => part.state === "output-denied");
   const fallback = !isLive && !declined && !warning && !text && !skippedTool && !imageUrl && !videoUrl && !fileParts.length
-    && !artifacts.length && !savedPictures.length && !pieces?.some(piece => piece.kind === "picture" && piece.picture) && activity?.fallback;
-  const hasCopyBody = !isEditing && Boolean(text || imageUrl || pieces || savedPictures.length || fileParts.some(file => file.mediaType.startsWith("image/")));
+    && !artifacts.length && !savedPictures.length && !imagePreview && activity?.fallback;
+  const hasCopyBody = !isEditing && Boolean(text || imageUrl || imagePreview || savedPictures.length || fileParts.some(file => file.mediaType.startsWith("image/")));
   const [viewing, setViewing] = useState<{ image: ViewedImage; returnTo: () => HTMLElement | null } | null>(null);
   const openPicture = (image: ViewedImage, returnTo: () => HTMLElement | null) => setViewing({ image, returnTo });
   const foldBodyRef = useRef<HTMLDivElement>(null);
@@ -400,19 +406,25 @@ export const MessageRow = memo(function MessageRow({
 
   const processFor = (stage: ReplyStage) => <ReplyProcess stage={stage} reply={reply}
     messageId={message.id} runId={runId} toolName={toolName} notice={notice} alwaysReasons={alwaysReasons}
-    interrupted={interrupted || Boolean(warning)} imagePreview={Boolean(pieces)}
+    interrupted={interrupted || Boolean(warning)} imagePreview={imagePreview}
     activity={stages.length === 1 ? activity : undefined} />;
   const body = isEditing || (!stages[0].content.length && stages.length === 1) ? null : stages.map(stage => {
     const { update, content } = stage;
+    const blocks = replyBlocks(content);
+    const writing = reply?.writing && stage.current;
     return <Fragment key={update?.id ?? "start"}>
       {update ? <>
         <AppliedUpdate record={update} arriving={isLastAssistantStreaming} toolName={toolName} />
         <div className="reply-stage" data-chat-copy-ignore>{processFor(stage)}</div>
       </> : null}
-      {content.map((piece, index) => {
-        if (piece.kind === "text") return <MarkdownMessage key={"text-" + index} text={piece.text}
-          streaming={isLastAssistantStreaming && stage.current && index === content.length - 1} />;
-        if (!piece.picture && piece.state !== "input-streaming" && piece.state !== "input-available") return null;
+      {blocks.map((piece, index) => {
+        if (piece.kind === "text") {
+          const active = writing && index === blocks.length - 1;
+          return <ReplyText key={"text-" + index} sections={piece.sections} writing={active}
+            parts={reply && stage.current && index === blocks.length - 1 ? message.parts : undefined}
+            replayed={active ? replayedInTail(message, piece.sections.at(-1)!, reply.replayedTextLength) : 0}
+            collapsible={stage.current && separateAnswer && piece.sections.length > 1} />;
+        }
         const picture = piece.picture;
         return <ChatPicture key={"picture-" + piece.callId} url={picture?.url ?? null} alt={t("chat.messages.generatedImage")} testId="generated-picture" open={openPicture}>
           {picture ? reuseButton(picture.url, message.id + "-" + piece.callId, "generated-" + picture.mediaId) : null}
@@ -449,24 +461,7 @@ export const MessageRow = memo(function MessageRow({
                   {formatMessageTime(savedAt)}
                 </time>
               ) : null}
-              {text ? (
-                <Button
-                  aria-label={copyState === "refused" ? t("chat.messages.copyAnswerRefused") : t("chat.messages.copyMessage")}
-                  onClick={() => void actions.current?.copyAnswer({ id: message.id, text })}
-                  size="icon"
-                  title={copyState === "refused" ? t("chat.messages.copyAnswerRefused") : copyState === "copied" ? t("chat.code.copied") : t("chat.messages.copyMessage")}
-                  type="button"
-                  variant="ghost"
-                >
-                  {copyState === "copied" ? (
-                    <Check aria-hidden="true" className="copy-confirm-icon h-3.5 w-3.5 text-success" />
-                  ) : copyState === "refused" ? (
-                    <AlertCircle aria-hidden="true" className="h-3.5 w-3.5 text-destructive" />
-                  ) : (
-                    <Copy aria-hidden="true" className="h-3.5 w-3.5" />
-                  )}
-                </Button>
-              ) : null}
+              {text ? <CopyMessage kind="question" text={text} /> : null}
               {isEditable ? (
                 <Button
                   aria-label={t("chat.messages.edit")}
@@ -513,6 +508,7 @@ export const MessageRow = memo(function MessageRow({
         {!isUser ? processFor(stages[0]) : null}
         {isUser && !isEditing && invocation ? <MessageChoices invocation={invocation} /> : null}
         <div className={hasCopyBody ? undefined : "contents"} data-chat-copy-body={hasCopyBody || undefined} tabIndex={hasCopyBody ? 0 : undefined}
+          ref={separateAnswer ? fullReplyRef(output.full) : undefined}
           role={hasCopyBody ? "group" : undefined} aria-label={hasCopyBody ? t("chat.contextMenu.messageBody") : undefined}>
         {body && fold.foldable ? (
           <div className="answer-fold" data-folded={!fold.expanded || undefined} data-overflows={fold.overflows || undefined}>
@@ -593,24 +589,7 @@ export const MessageRow = memo(function MessageRow({
               className="message-actions flex items-center gap-0.5"
               data-persistent={isLast && !isLive ? "true" : undefined}
             >
-              {text ? (
-                <Button
-                  aria-label={copyState === "refused" ? t("chat.messages.copyAnswerRefused") : t("chat.messages.copyAnswer")}
-                  onClick={() => void actions.current?.copyAnswer({ id: message.id, text })}
-                  size="icon"
-                  title={copyState === "refused" ? t("chat.messages.copyAnswerRefused") : copyState === "copied" ? t("chat.code.copied") : t("chat.messages.copyAnswer")}
-                  type="button"
-                  variant="ghost"
-                >
-                  {copyState === "copied" ? (
-                    <Check aria-hidden="true" className="copy-confirm-icon h-3.5 w-3.5 text-success" />
-                  ) : copyState === "refused" ? (
-                    <AlertCircle aria-hidden="true" className="h-3.5 w-3.5 text-destructive" />
-                  ) : (
-                    <Copy aria-hidden="true" className="h-3.5 w-3.5" />
-                  )}
-                </Button>
-              ) : null}
+              {text ? <CopyMessage kind="answer" text={separateAnswer ? output.body : output?.full ?? text} /> : null}
               {canRegenerate && !actionsLocked && !unconfirmed ? (
                 <Button
                   disabled={isPending}

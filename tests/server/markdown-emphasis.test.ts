@@ -6,7 +6,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 const { MarkdownMessage } = await import("@/components/chat/markdown-message");
 
 /** What the transcript draws for an answer, without the wrapper around it. */
-const drawn = (text: string, streaming = false) => renderToStaticMarkup(createElement(MarkdownMessage, { text, streaming }))
+const drawn = (text: string, streaming = false) => renderToStaticMarkup(createElement(MarkdownMessage, {
+  text, streaming: streaming ? { arrival: () => ({ first: 0 }), replayed: 0 } : undefined,
+}))
   .replace(/<div[^>]*>|<\/div>/g, "").replace(/>\s+</g, "><").trim();
 const strong = (text: string) => [...drawn(text).matchAll(/<strong>(.*?)<\/strong>/g)].map(match => match[1]);
 

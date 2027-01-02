@@ -2,19 +2,21 @@
 import { useLocale } from "@/lib/locale/client";
 
 import { AlertCircle, Check, Copy } from "lucide-react";
-import { memo, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { createContext, memo, useCallback, useContext, useDeferredValue, useId, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import ReactMarkdown, { type Components, type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import remarkCjkFriendly from "remark-cjk-friendly";
+import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 type PluggableList = NonNullable<Options["rehypePlugins"]>;
 import { cn } from "@/lib/utils/cn";
-import { t } from "@/lib/locale";
-import { writeToClipboard } from "@/lib/clipboard";
-import { splitMarkdownBlocks } from "./markdown-blocks";
-import { rehypeStreamWords } from "./stream-words";
+import { t, tf } from "@/lib/locale";
+import { useTextCopy } from "./use-text-copy";
+import { mayUseGfm, splitMarkdownBlocks, splitTableRows } from "@/lib/markdown/markdown-blocks";
+import { rehypeStreamWords, type StreamTail } from "./stream-words";
+import { wordBatch, wordFades, type WordArrival } from "./word-fades";
 import { highlighter, mathPlugins, useLazy } from "./rich-content";
-import { prepareMarkdownMath } from "./math-delimiters";
-import { sanitize } from "./markdown-sanitize";
+import { prepareMarkdownMath } from "@/lib/markdown/math-delimiters";
+import { markdownSanitizer, remarkFootnoteIds } from "./markdown-sanitize";
+import { TextSelection } from "./text-selection";
 import { MermaidBlock } from "./mermaid-block";
 
 type MarkdownMessageProps = {
@@ -22,14 +24,70 @@ type MarkdownMessageProps = {
   allowImages?: boolean;
 };
 
-type Highlighter = NonNullable<ReturnType<typeof highlighter.get>>;
+const Writing = createContext(false);
+const NotePrefix = createContext("");
+const WordBatch = createContext<(() => ReturnType<typeof wordBatch>) | null>(null);
 
-const baseComponents: Components = {
-  a: ({ children, href, ...props }) => (
-    <a href={href} rel="noreferrer" target="_blank" {...props}>
-      {children}
-    </a>
-  ),
+const MarkdownLink: NonNullable<Components["a"]> = ({ children, href, node, ...props }) => {
+  const prefix = useContext(NotePrefix);
+  const note = node?.properties.dataFootnoteRef !== undefined || node?.properties.dataFootnoteBackref !== undefined;
+  if (note && href?.startsWith("#")) {
+    const id = prefix + href.slice(1);
+    return <a {...props} href={"#" + id} onClick={event => {
+      event.preventDefault();
+      const target = document.getElementById(id);
+      if (!target || !event.currentTarget.closest(".markdown-message")?.contains(target)) return;
+      if (target.tagName === "LI") target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "nearest" });
+    }}>{children}</a>;
+  }
+  return <a href={href} rel="noreferrer" target="_blank" {...props}>{children}</a>;
+};
+
+const MarkdownSpan: NonNullable<Components["span"]> = ({ node, children, ...props }) => {
+  const tail = node?.data?.streamTail;
+  if (!tail || typeof children !== "string") return <span {...props}>{children}</span>;
+  return <StreamWords tail={tail}>{children}</StreamWords>;
+};
+
+function StreamWords({ children, tail }: { children: string; tail: StreamTail }) {
+  const batch = useContext(WordBatch);
+  const run = useRef<HTMLSpanElement>(null);
+  const fades = useRef<ReturnType<typeof wordFades> | null>(null);
+  useLayoutEffect(() => {
+    const node = run.current?.firstChild;
+    if (!batch || node?.nodeType !== Node.TEXT_NODE) return;
+    fades.current ??= wordFades();
+    fades.current.update(node as Text, tail, batch());
+  }, [batch, tail]);
+  useLayoutEffect(() => {
+    const words = fades.current;
+    return () => words?.clear();
+  }, []);
+  return <span ref={run} data-block={tail.block}>{children}</span>;
+}
+
+const TableRows = createContext<React.ReactNode>(null);
+
+function TableBody({ children }: { children?: React.ReactNode }) {
+  const extra = useContext(TableRows);
+  const body = useRef<HTMLTableSectionElement>(null);
+  // A non-table continuation can put the rows back into one Markdown
+  // document. Keep the scroll container, header and selection in place.
+  return <tbody ref={body}>
+    <TextSelection container={body}>
+      <>{children}</>
+      {extra}
+    </TextSelection>
+  </tbody>;
+}
+
+const components: Components = {
+  tbody: TableBody,
+  a: MarkdownLink,
+  span: MarkdownSpan,
+  pre: CodeBlock,
   table: ({ children }) => (
     <div className="markdown-table-wrap">
       <table>{children}</table>
@@ -37,23 +95,12 @@ const baseComponents: Components = {
   ),
 };
 
-/**
- * A block's components: code blocks get the highlighter once it has loaded,
- * and know whether the block is still being written, in which case a diagram
- * is not drawn yet (a half-written one would fail). Code is highlighted as it
- * is written, so the streamed answer looks as it will when finished.
- */
-function blockComponents(writing: boolean, hljs: Highlighter | null): Components {
-  return {
-    ...baseComponents,
-    /*
-     * A code block is the part of an answer that gets reused verbatim, so it
-     * carries its own copy control rather than making the reader select text
-     * inside a scrollable box.
-     */
-    pre: ({ children }) => <CodeBlock writing={writing} hljs={hljs}>{children}</CodeBlock>,
-  };
-}
+const rowComponents: Components = {
+  ...components,
+  table: ({ children }) => children,
+  thead: () => null,
+  tbody: ({ children }) => children,
+};
 
 function readCodeText(children: React.ReactNode): string {
   const collect = (node: React.ReactNode): string => {
@@ -77,102 +124,155 @@ function readLanguage(children: React.ReactNode): string | null {
   return language && language !== "math" ? language.toLowerCase() : null;
 }
 
-function CodeBlock({ children, writing, hljs }: { children: React.ReactNode; writing: boolean; hljs: Highlighter | null }) {
+function CodeBlock({ children }: { children?: React.ReactNode }) {
+  const writing = useContext(Writing);
+  const pre = useRef<HTMLPreElement>(null);
   useLocale();
-  const [state, setState] = useState<"idle" | "copied" | "refused">("idle");
+  const { state, copy } = useTextCopy();
   const code = readCodeText(children).replace(/\n$/, "");
   const language = readLanguage(children);
-  // Highlighted in a language the highlighter knows, partial code included; its output escapes the code.
+  // Long snippets can take a frame just to tokenize. Keep the source
+  // available for reading and copying, then highlight once the block settles.
+  const hljs = useLazy(highlighter, !!language && language !== "mermaid" && (!writing || code.length <= 4096));
   const highlighted = useMemo(() => {
     if (!hljs || !language || !hljs.getLanguage(language)) return null;
     try { return hljs.highlight(code, { language, ignoreIllegals: true }).value; } catch { return null; }
   }, [hljs, language, code]);
-  if (language === "mermaid" && !writing) return <MermaidBlock code={code} />;
-  async function copy() {
-    const outcome = await writeToClipboard(code);
-    // A refusal is shown rather than swallowed: the reader pressed a control
-    // and nothing happened, and telling them so is the only thing that makes
-    // the difference between a broken control and a missed click.
-    setState(outcome === "copied" ? "copied" : outcome === "refused" ? "refused" : "idle");
-    // The label has to fall back on its own: the button can be unmounted by
-    // the next thing the reader does.
-    if (outcome === "copied") setTimeout(() => setState((current) => (current === "copied" ? "idle" : current)), 2000);
-  }
+  const copyButton = (
+    <button
+      aria-label={state === "refused" ? t("chat.copyCodeRefused") : t("chat.copyCode")}
+      aria-live="polite"
+      className={cn("code-block-action", state === "refused" && "text-destructive")}
+      onClick={() => void copy(code)}
+      title={state === "refused" ? t("chat.copyCodeRefused") : undefined}
+      type="button"
+    >
+      {state === "copied" ? <Check aria-hidden="true" className="copy-confirm-icon text-success" /> : state === "refused" ? <AlertCircle aria-hidden="true" /> : <Copy aria-hidden="true" />}
+      <span>{state === "copied" ? t("chat.code.copied") : t("chat.code.copy")}</span>
+    </button>
+  );
+  const source = (
+    <TextSelection container={pre}>
+      <pre ref={pre} tabIndex={0}>{highlighted !== null
+        ? <code className={`hljs language-${language}`} dangerouslySetInnerHTML={{ __html: highlighted }} />
+        : <code className={language ? `language-${language}` : undefined}>{code.replace(/\r\n?/g, "\n")}</code>}</pre>
+    </TextSelection>
+  );
+  if (language === "mermaid") return <MermaidBlock code={code} writing={writing} copyButton={copyButton}>{source}</MermaidBlock>;
   return (
     <div className="code-block">
       <div className="code-block-head">
         <span className="code-block-lang">{language ?? t("chat.code.plain")}</span>
-        <button
-          aria-label={state === "refused" ? t("chat.copyCodeRefused") : t("chat.copyCode")}
-          aria-live="polite"
-          className={cn("code-block-action", state === "refused" && "text-destructive")}
-          onClick={copy}
-          title={state === "refused" ? t("chat.copyCodeRefused") : undefined}
-          type="button"
-        >
-          {state === "copied" ? <Check aria-hidden="true" className="copy-confirm-icon text-success" /> : state === "refused" ? <AlertCircle aria-hidden="true" /> : <Copy aria-hidden="true" />}
-          <span>{state === "copied" ? t("chat.code.copied") : t("chat.code.copy")}</span>
-        </button>
+        {copyButton}
       </div>
-      {highlighted !== null
-        ? <pre tabIndex={0}><code className={`hljs language-${language}`} dangerouslySetInnerHTML={{ __html: highlighted }} /></pre>
-        : <pre tabIndex={0}>{children}</pre>}
+      {source}
     </div>
   );
 }
 
 const imageElements = ["img"];
 
-/**
- * One top-level block. While it is the one being written, its words fade in one by one (see stream-words); it keeps
- * their spans until its own last fade has finished, then renders as plain text again, exactly as when loaded. So
- * only text written in the last moment carries spans, and nothing snaps when a block or the answer is finished.
- */
-const MarkdownBlock = memo(function MarkdownBlock({ text, allowImages, index, writing, container }: Required<MarkdownMessageProps> & { index: number; writing: boolean; container: RefObject<HTMLDivElement | null> }) {
-  const [words, setWords] = useState(writing);
-  if (writing && !words) setWords(true);
-  useEffect(() => {
-    if (writing || !words) return;
-    const fading = (container.current?.getAnimations({ subtree: true }) ?? []).filter(animation =>
-      (animation as CSSAnimation).animationName === "stream-word-in" && ((animation.effect as KeyframeEffect | null)?.target as HTMLElement | null)?.dataset.block === String(index));
-    let current = true;
-    void Promise.allSettled(fading.map(animation => animation.finished)).then(() => { if (current) setWords(false); });
-    return () => { current = false; };
-  }, [writing, words, index, container]);
-  // Formulas wait until the block is written; until then they read as plain text.
+type BlockProps = Required<MarkdownMessageProps> & {
+  index: number; writing: boolean; animate: boolean; offset: number; replayed: number;
+};
+
+// Show the header and first group immediately. A burst of new groups
+// can then yield to input between GFM parses. Already mounted rows stay
+// in place, including a selected cell in the group being appended to.
+function TableGroup({ defer, ...props }: BlockProps & { defer: boolean }) {
+  const ready = useDeferredValue(true, !defer);
+  return ready ? <MarkdownContent {...props} rowsOnly /> : null;
+}
+
+const MarkdownBlock = memo(function MarkdownBlock(props: BlockProps) {
+  const rows = splitTableRows(props.text);
+  // Tables never have animated words. A new block, a replay boundary
+  // or a motion change must not invalidate an otherwise stable group.
+  const group = (text: string) => ({
+    ...props, text, animate: false, offset: 0, replayed: 0, writing: props.writing && /[$\\]/.test(text),
+  });
+  const extra = rows?.rest.map((text, index) => <TableGroup {...group(text)} key={index} defer={props.writing} />);
+  return <TableRows.Provider value={extra}>
+    <MarkdownContent {...(rows ? group(rows.first) : props)} />
+  </TableRows.Provider>;
+});
+
+const MarkdownContent = memo(function MarkdownContent({
+  text, allowImages, index, writing, animate, offset, replayed, rowsOnly,
+}: BlockProps & { rowsOnly?: boolean }) {
+  const prefix = useContext(NotePrefix);
+  const locale = useLocale();
   const prepared = useMemo(() => writing ? null : prepareMarkdownMath(text), [writing, text]);
-  const loaded = useLazy(mathPlugins, Boolean(prepared?.ranges.size));
-  const math = words ? null : loaded;
-  // Code is highlighted as it comes. A fence may be indented, as in a list item.
-  const hljs = useLazy(highlighter, /^[ \t]*(```|~~~)/m.test(text));
-  // CJK-friendly emphasis: "**总体判断：**项目" is bold, as a reader expects, though CommonMark alone will not
-  // close "**" after a full-width colon or stop when a letter follows. Only that case changes.
-  const remarkPlugins = useMemo<PluggableList>(() => math && prepared
-    ? [remarkGfm, remarkCjkFriendly, [math.remarkChatMath, prepared]]
-    : [remarkGfm, remarkCjkFriendly], [math, prepared]);
-  // The formula renderer runs after the sanitiser, so what it draws is not stripped; it escapes what it is given.
-  const rehypePlugins = useMemo<PluggableList>(() => words ? [sanitize, [rehypeStreamWords, { block: index }]] : math ? [sanitize, math.rehypeKatex] : [sanitize], [words, index, math]);
-  const components = useMemo(() => blockComponents(writing, hljs), [writing, hljs]);
+  const math = useDeferredValue(useLazy(mathPlugins, Boolean(prepared?.ranges.size)));
+  const remarkPlugins: PluggableList = mayUseGfm(text) ? [remarkGfm, remarkCjkFriendly] : [remarkCjkFriendly];
+  if (math && prepared) remarkPlugins.push([math.remarkChatMath, prepared]);
+  if (text.includes("[^") && text.includes("]:")) remarkPlugins.push(remarkFootnoteIds);
+  // The sanitizer scopes generated IDs and ARIA references together. Let
+  // it add the prefix once and use the same scope for the two directions.
+  const rehypePlugins: PluggableList = [markdownSanitizer(prefix)];
+  if (animate) rehypePlugins.push([rehypeStreamWords, { block: index, source: text, offset, replayed }]);
+  const tags = rowsOnly ? rowComponents : components;
   return (
-    <ReactMarkdown components={components} rehypePlugins={rehypePlugins} remarkPlugins={remarkPlugins} disallowedElements={allowImages ? undefined : imageElements}>
-      {math && prepared ? prepared.text : text}
-    </ReactMarkdown>
+    <Writing.Provider value={writing}>
+      <ReactMarkdown components={math ? { ...tags, code: math.MathCode } : tags} remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins}
+        remarkRehypeOptions={{
+          clobberPrefix: "",
+          footnoteLabel: t("chat.footnotes", locale),
+          footnoteBackLabel: (index, count) => tf("chat.backToReference", { number: (index + 1) + (count > 1 ? "-" + count : "") }, locale),
+        }}
+        disallowedElements={allowImages ? undefined : imageElements}>
+        {math && prepared ? prepared.text : text}
+      </ReactMarkdown>
+    </Writing.Provider>
   );
 });
 
-/*
- * Parsing is the expensive part of a message, and a streamed reply re-renders
- * the whole transcript on every update. Unchanged text keeps its parsed tree:
- * other messages are skipped entirely, and within the growing reply only the
- * block still being written is parsed again.
- */
-export const MarkdownMessage = memo(function MarkdownMessage({ text, allowImages = true, streaming = false }: MarkdownMessageProps & { streaming?: boolean }) {
-  useLocale();
+const motionQuery = "(prefers-reduced-motion: reduce), (forced-colors: active)";
+function subscribeMotion(update: () => void) {
+  const media = window.matchMedia(motionQuery);
+  media.addEventListener("change", update);
+  return () => media.removeEventListener("change", update);
+}
+const motionEnabled = () => !window.matchMedia(motionQuery).matches
+  && typeof CSS !== "undefined" && !!CSS.highlights && typeof Highlight === "function" && typeof StaticRange === "function";
+const noMotion = () => false;
+const inactive = () => () => {};
+
+export const MarkdownMessage = memo(function MarkdownMessage({
+  text, allowImages = true, streaming,
+}: MarkdownMessageProps & { streaming?: { arrival: () => WordArrival; replayed: number } }) {
   const container = useRef<HTMLDivElement>(null);
+  const prefix = "ria-note-" + useId() + "-";
+  const replayed = streaming?.replayed ?? 0;
+  const arriving = !!streaming && text.length > replayed;
+  const motion = useSyncExternalStore(arriving ? subscribeMotion : inactive, arriving ? motionEnabled : noMotion, noMotion);
+  const batch = useRef<ReturnType<typeof wordBatch> | null>(null);
+  const currentBatch = useCallback(() => {
+    return batch.current ??= wordBatch(streaming?.arrival() ?? { first: Infinity });
+  }, [streaming]);
+  // All child layout effects run before this one. Read the old source
+  // only once per commit, even if a paragraph has many styled words.
+  useLayoutEffect(() => { batch.current = null; });
   const blocks = splitMarkdownBlocks(text);
+  // Show a short prefix immediately when many blocks arrive together.
+  // React can yield between the remaining blocks without delaying ordinary
+  // single-block updates. A finished or replayed reply always renders in full.
+  const previousCount = useDeferredValue(blocks.length, arriving ? 0 : blocks.length);
+  const visible = arriving && blocks.length > previousCount + 8 ? blocks.slice(0, previousCount + 8) : blocks;
   return (
-    <div ref={container} className="markdown-message" data-streaming={streaming || undefined}>
-      {blocks.map((block, index) => <MarkdownBlock key={index} text={block} allowImages={allowImages} index={index} writing={streaming && index === blocks.length - 1} container={container} />)}
+    <div className="markdown-message" data-streaming={arriving || undefined} ref={container}>
+      <TextSelection container={container}>
+        <NotePrefix.Provider value={prefix}>
+          <WordBatch.Provider value={currentBatch}>
+            {visible.map((block, index) => {
+              const writing = !!streaming && index === blocks.length - 1;
+              const animate = writing && motion;
+              return <MarkdownBlock key={index} text={block} allowImages={allowImages} index={index}
+                writing={writing} animate={animate} offset={animate ? text.length - block.length : 0} replayed={animate ? replayed : 0} />;
+            })}
+          </WordBatch.Provider>
+        </NotePrefix.Provider>
+      </TextSelection>
     </div>
   );
 });

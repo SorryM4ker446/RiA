@@ -11,7 +11,6 @@ import { replyResults } from "./reply-presentation";
 import { Button } from "@/components/ui/button";
 import { useAwaitingFirstLoad } from "@/lib/use-awaiting-first-load";
 import { canRegenerateInChat, editRequiresResend, getFileParts, readText } from "@/features/chat/page-utils";
-import { writeToClipboard } from "@/lib/clipboard";
 import { motionDurationMs } from "@/lib/ui/motion";
 import { ArrowDown } from "lucide-react";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
@@ -150,7 +149,7 @@ export function shouldOpenOnLayout({
 
 
 type Props = Pick<ChatState,
-  | "updates" | "compaction" | "turnNotice" | "isWorking" | "compactionFeedback" | "tools" | "selectedModelInfo" | "modelMode" | "activeChatId"
+  | "updates" | "compaction" | "turnNotice" | "attaching" | "isWorking" | "compactionFeedback" | "tools" | "selectedModelInfo" | "modelMode" | "activeChatId"
   | "isLoadingHistory" | "isOpeningConversation" | "arrivingQuestion" | "messages" | "imageByMessageId" | "videoByMessageId" | "status" | "editingMessageId"
   | "isPending" | "startEditingMessage" | "regenerateMessage" | "requestDeleteMessage" | "setEditingMessageText" | "editingMessageText"
   | "saveEditedMessage" | "cancelEditingMessage" | "attachingImageKey" | "onReuseImageForEditing" | "reuseImageActionLabel"
@@ -158,7 +157,7 @@ type Props = Pick<ChatState,
   | "memoryNoteByMessageId" | "sentMessage" | "submitting" | "regenerating" | "reply" | "pendingMessageIds"
 > & { onShowSources?: (messageId: string) => void };
 export function MessageRenderer({
-  updates, compaction, turnNotice, isWorking, compactionFeedback, tools, selectedModelInfo, onShowSources, modelMode, activeChatId,
+  updates, compaction, turnNotice, attaching, isWorking, compactionFeedback, tools, selectedModelInfo, onShowSources, modelMode, activeChatId,
   isLoadingHistory, isOpeningConversation, arrivingQuestion, messages, imageByMessageId, videoByMessageId, status, editingMessageId,
   isPending, startEditingMessage, regenerateMessage, requestDeleteMessage, setEditingMessageText, editingMessageText,
   saveEditedMessage, cancelEditingMessage, attachingImageKey, onReuseImageForEditing, reuseImageActionLabel, olderMessagesCursor,
@@ -256,30 +255,11 @@ export function MessageRenderer({
   // only the first conversation of a session opened at its newest message, and the
   // rest kept the position the reader left the previous one in.
   const openedChatIdRef = useRef<string | null | undefined>(undefined);
-  const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
-  const [refusedMessageId, setRefusedMessageId] = useState<string | null>(null);
-
-  /**
-   * Copying an answer is a first-class action, not something to be done by
-   * selecting across a code block. The confirmation falls back on its own so it
-   * cannot be left saying "copied" after the reader has moved on.
-   */
-  async function copyAnswer(message: { id: string; text: string }) {
-    const outcome = await writeToClipboard(message.text);
-    if (outcome === "unavailable") return;
-    if (outcome === "refused") {
-      setRefusedMessageId(message.id);
-      setTimeout(() => setRefusedMessageId((current) => (current === message.id ? null : current)), 2000);
-      return;
-    }
-    setCopiedMessageId(message.id);
-    setTimeout(() => setCopiedMessageId((current) => (current === message.id ? null : current)), 2000);
-  }
   const rowActions = useRef<RowActions | null>(null);
   useLayoutEffect(() => {
     rowActions.current = {
       startEditingMessage, regenerateMessage, requestDeleteMessage, setEditingMessageText, saveEditedMessage, cancelEditingMessage,
-      onReuseImageForEditing, copyAnswer, onShowSources,
+      onReuseImageForEditing, onShowSources,
     };
   });
   const cancelScrollMotion = useCallback((event?: Event) => {
@@ -616,7 +596,8 @@ export function MessageRenderer({
   const arrivingMessage = useMemo<UIMessage | null>(() => arrivingQuestion === null ? null
     : { id: ARRIVING_ROW, role: "user", parts: [{ type: "text", text: arrivingQuestion }] }, [arrivingQuestion]);
   const shown = showsArriving && arrivingMessage ? [arrivingMessage] : messages;
-  const shownStatus: typeof status = showsArriving ? "submitted" : status;
+  const attachingNotice = attaching && turnNotice;
+  const shownStatus: typeof status = showsArriving || attachingNotice ? "submitted" : status;
   const media = { images: imageByMessageId, videos: videoByMessageId };
 
   const showNavigation = !awaitingFirstHistoryLoad && messages.length > 1 && messages.some(message => message.role === "user");
@@ -649,7 +630,7 @@ export function MessageRenderer({
       a flicker even though nothing moved on its own. The bars below use the
       bubble's own metrics, so the swap changes content and not geometry.
     */}
-    {!showsArriving && awaitingFirstHistoryLoad ? <TranscriptSkeleton /> : shown.length === 0 ? (
+    {!showsArriving && awaitingFirstHistoryLoad ? <TranscriptSkeleton /> : shown.length === 0 && !attachingNotice ? (
       <div className="chat-welcome flex min-h-40 flex-1 flex-col items-center justify-center gap-2 text-center">
         <h1 className="chat-welcome-title">
           {modelMode === "image" ? t("ui.chat.message-renderer.bringYourImaginationIntoView")
@@ -676,16 +657,18 @@ export function MessageRenderer({
           isPending={pending || ((isLast || message.role === "user") && (isPending || reply.live || showsArriving))}
           retainsUpdates={isEditing && !resendsEdited && storedUpdates(shown[index + 1]?.metadata)?.some(record => record.state === "applied")}
           isEditing={isEditing} editingText={isEditing ? editingMessageText : ""} resendsEdited={resendsEdited}
-          copyState={copiedMessageId === message.id ? "copied" : refusedMessageId === message.id ? "refused" : null}
           imageUrl={imageByMessageId[message.id]} videoUrl={videoByMessageId[message.id]}
           attachingImageKey={attachingImageKey} reuseImageActionLabel={reuseImageActionLabel} canAttachImage={modelMode === "chat" && Boolean(selectedModelInfo?.supportsImageInput)}
-          tools={tools} alwaysReasons={alwaysReasons} notice={isLast ? turnNotice : null} canShowSources={!!onShowSources} memoryNote={note?.chatId === activeChatId ? note : undefined}
+          tools={tools} alwaysReasons={alwaysReasons} notice={isLast && !attaching ? turnNotice : null} canShowSources={!!onShowSources} memoryNote={note?.chatId === activeChatId ? note : undefined}
           compactionSummary={compaction?.coveredIds.includes(message.id) ? compaction.summary : null}
           chatId={activeChatId} day={day} actions={rowActions} />
           {message.role === "user" && (isLast || (index === shown.length - 2 && lastReply?.role === "assistant")) && modelMode === "chat" ?
             <ReplyPending visible={isLast && shownStatus === "submitted"} reasoning={alwaysReasons} notice={turnNotice} /> : null}
         </Fragment>;
       })}
+      {/* The next question may still be committing. Keep its progress
+          separate from the last saved answer until the SDK can attach. */}
+      {attachingNotice && shown.at(-1)?.role !== "user" ? <ReplyPending reasoning={alwaysReasons} notice={attachingNotice} /> : null}
     </>)}
     {!isWorking && <CompactionFeedback key={activeChatId} status={compactionFeedback} />}
   </div>

@@ -505,6 +505,8 @@ test("a streaming answer does not drag the view away from history, and offers a 
 test("an answer and its code block can both be copied", async ({ page, context, browserName }) => {
   test.skip(browserName !== "chromium", "clipboard permissions are chromium-specific here");
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const snippet = "const answer = 42;\r\n\r\nconsole.log(answer);";
+  const source = "结论如下：\r\n\r\n```ts\r\n" + snippet + "\r\n```\r\n\r\n补充说明。";
   const chat = { id: "copy-conversation", title: "Copying", lastMessageAt: "2026-09-28T00:00:00Z", messageCount: 1 };
   await page.route("**/api/models", (route) => route.fulfill({ json: modelSettings }));
   await page.route("**/api/conversations", (route) =>
@@ -517,7 +519,7 @@ test("an answer and its code block can both be copied", async ({ page, context, 
       clientMessageId: null,
       role: "assistant",
       status: "success",
-      content: "结论如下：\n\n```ts\nconst answer = 42;\n```\n\n补充说明。",
+      content: source,
     }] } }));
   await page.route("**/api/tasks**", (route) => route.fulfill({ json: { data: [] } }));
   await page.route("**/api/tools?*", (route) => route.fulfill({ json: { data: [] } }));
@@ -528,13 +530,12 @@ test("an answer and its code block can both be copied", async ({ page, context, 
   // The whole answer.
   await page.getByRole("button", { name: "复制这条回答" }).click();
   const answer = await page.evaluate(() => navigator.clipboard.readText());
-  expect(answer).toContain("结论如下");
-  expect(answer).toContain("const answer = 42;");
+  expect(answer.replace(/\r\n/g, "\n")).toBe(source.replace(/\r\n/g, "\n"));
 
   // And the code block on its own, which is what gets pasted elsewhere.
   await page.getByRole("button", { name: "复制代码" }).click();
   const code = await page.evaluate(() => navigator.clipboard.readText());
-  expect(code.trim()).toBe("const answer = 42;");
+  expect(code.replace(/\r\n/g, "\n")).toBe(snippet.replace(/\r\n/g, "\n"));
 });
 
 test("Escape stops a running turn", async ({ page }) => {

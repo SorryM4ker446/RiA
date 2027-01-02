@@ -13,9 +13,6 @@
   /* The recovery preview resizes in place when the selected changes arrive. */
   --dur-recovery: 220ms;
   --ease-recovery: cubic-bezier(.2, 0, 0, 1);
-  /* A word written into a streaming answer fades in over this long: slower than words arrive, so several are
-     settling at once and the text flows in rather than flickering. */
-  --dur-word: 500ms;
   /* Rows of a list arrive one step after another, not all at once. */
   --stagger-step: 30ms;
   /* A placeholder for something still loading appears only after this long. */
