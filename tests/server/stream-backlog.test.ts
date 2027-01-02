@@ -20,7 +20,9 @@ test("a late reader gets each part's deltas in one, and everything else as it wa
   // Bytes cut anywhere, even inside a character.
   const bytes = encoder.encode(said);
   const chunks = [bytes.subarray(0, 37), bytes.subarray(37, 120), bytes.subarray(120, 121), bytes.subarray(121)];
-  assert.deepEqual(events(new TextDecoder().decode(compactBacklog(chunks))), [
+  const { bytes: merged, replay } = compactBacklog(chunks);
+  assert.deepEqual(replay, { length: 5 + "Thinking it over".length + "你好，world!".length, textLength: "你好，world!".length });
+  assert.deepEqual(events(new TextDecoder().decode(merged)), [
     { type: "start", messageId: "m" },
     { type: "reasoning-start", id: "r" },
     { type: "reasoning-delta", id: "r", delta: "Thinking it over" },
@@ -40,7 +42,9 @@ test("a delta with more than its text, or of another part, is not merged into it
     event({ type: "text-delta", id: "b", delta: "four" }),
     "data: [DONE]\n\n",
   ].join(""));
-  assert.deepEqual(events(new TextDecoder().decode(compactBacklog([said]))), [
+  const { bytes, replay } = compactBacklog([said]);
+  assert.deepEqual(replay, { length: 15, textLength: 15 });
+  assert.deepEqual(events(new TextDecoder().decode(bytes)), [
     { type: "text-delta", id: "a", delta: "one" },
     { type: "text-delta", id: "a", delta: "two", providerMetadata: { x: { y: 1 } } },
     { type: "text-delta", id: "b", delta: "threefour" },
@@ -48,12 +52,25 @@ test("a delta with more than its text, or of another part, is not merged into it
   ]);
 });
 
+test("empty deltas retain their cursor positions without adding to visible text", () => {
+  const text = (delta: string) => ({ type: "text-delta", id: "same", delta });
+  const thought = (delta: string) => ({ type: "reasoning-delta", id: "same", delta });
+  const marked = { ...thought(""), providerMetadata: { riaDisplay: { reasoning: "summary" } } };
+  const parts = [text("A"), text(""), text("😀"), text("B"), thought("思"), marked, thought(""), thought("考"), text("")];
+  const { bytes, replay } = compactBacklog(parts.map(part => encoder.encode(event(part))));
+  assert.deepEqual(replay, { length: "A😀B思考".length + 4, textLength: "A😀B".length });
+  assert.deepEqual(events(new TextDecoder().decode(bytes)), [
+    text("A"), text(""), text("😀B"), thought("思"), marked, thought(""), thought("考"), text(""),
+  ]);
+});
+
 test("an event still being written at the end is passed on untouched, for what follows to complete", () => {
   const whole = event({ type: "text-delta", id: "t", delta: "a" }) + event({ type: "text-delta", id: "t", delta: "b" });
   const partial = encoder.encode(`data: {"type":"text-delta","id":"t","delta":"中`).subarray(0, -1);
-  const compacted = compactBacklog([encoder.encode(whole), partial]);
+  const { bytes: compacted, replay } = compactBacklog([encoder.encode(whole), partial]);
+  assert.deepEqual(replay, { length: 2, textLength: 2 });
   const tail = compacted.subarray(compacted.length - partial.length);
   assert.deepEqual([...tail], [...partial], "the unfinished bytes are kept as they were");
   assert.deepEqual(events(new TextDecoder().decode(compacted.subarray(0, compacted.length - partial.length))), [{ type: "text-delta", id: "t", delta: "ab" }]);
-  assert.deepEqual([...compactBacklog([partial])], [...partial], "with no whole event there is nothing to merge");
+  assert.deepEqual(compactBacklog([partial]), { bytes: partial, replay: { length: 0, textLength: 0 } }, "with no whole event there is nothing to merge");
 });

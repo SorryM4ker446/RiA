@@ -2,7 +2,7 @@ import { isToolUIPart, lastAssistantMessageIsCompleteWithApprovalResponses, type
 import { latestPlan } from "@/tools/definitions/update-plan";
 import { collectEditedFiles } from "@/lib/terminal/file-change-summary";
 import { getDocumentSources, getWebSearchSources } from "./message-presentation";
-import { isToolPart } from "./page-utils";
+import { isToolPart, streamTextLength } from "./page-utils";
 
 /** The newest turn owns its progress, including a pause for approval or a question.
  * Uploads, pagination, compaction and other work on the page do not restart it. */
@@ -23,27 +23,35 @@ export function replyPresentation(last: UIMessage | undefined, status: ChatStatu
   // It belongs to the prior turn unless resuming a decision on that answer.
   const live = Boolean((status === "submitted" && !answer) || status === "streaming" || waitingFor || continuing || generating);
 
-  let answering = false, reasoning = false, textSinceTool = false;
+  let answering = false, reasoning = false, textSinceTool = false, writing = false;
   if (live && answer) {
     for (const part of answer.parts) {
       if (part.type === "text" && part.text.trim()) {
         textSinceTool = answering = true;
+        writing = part.state === "streaming";
         reasoning = false;
       } else if (part.type === "reasoning" && part.text.trim()) {
         // An empty reasoning span can carry provider replay metadata after
         // the final paragraph. Only visible thought starts a new disclosure.
-        answering = false;
+        writing = answering = false;
         reasoning = status === "streaming" && part.state === "streaming";
       } else if (isToolUIPart(part)) {
-        textSinceTool = reasoning = false;
+        writing = textSinceTool = reasoning = false;
       }
     }
   }
   const plan = live && answer && !textSinceTool ? latestPlan(answer.parts) : null;
-  return { live, streaming: status === "streaming", waitingFor, reasoning, answering, plan };
+  return { live, streaming: status === "streaming", writing: writing && status === "streaming" && !waitingFor, waitingFor, reasoning, answering, plan };
 }
 
-export type ReplyPresentation = ReturnType<typeof replyPresentation>;
+export type ReplyPresentation = ReturnType<typeof replyPresentation> & { replayedTextLength?: number };
+
+/** A picture or an applied update can put the tail in a view of its own.
+ * Subtract the live suffix in the full assistant's coordinate system. */
+export function replayedInTail(message: UIMessage, tail: string, replayed = 0) {
+  const live = Math.max(0, streamTextLength(message, "visible") - replayed);
+  return Math.max(0, tail.length - live);
+}
 
 /** The results used by both the completed row and its unread indicator. */
 export function replyResults(message: UIMessage) {

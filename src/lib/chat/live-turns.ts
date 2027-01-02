@@ -34,11 +34,12 @@ import { t } from "@/lib/locale";
 
 export type TurnSource = "chat" | "task";
 export type TurnOutcome = TurnResult["outcome"];
+export type TurnFinish = { outcome: TurnOutcome; errorCode?: string; questionId?: string; usageId?: string };
 export type TurnEvent =
   | { type: "turn-started"; chatId: string; turnId: string; source: TurnSource; queued: boolean }
   | { type: "turn-queued"; chatId: string; source: TurnSource }
   | { type: "turn-running"; chatId: string; source: TurnSource }
-  | { type: "turn-finished"; chatId: string; turnId: string; source: TurnSource; outcome: TurnOutcome; errorCode?: string };
+  | ({ type: "turn-finished"; chatId: string; turnId: string; source: TurnSource } & TurnFinish);
 
 type LiveTurn = {
   id: string;
@@ -89,10 +90,14 @@ export function onTurnEvent(listener: (event: TurnEvent) => void): () => void {
   return () => { registry.listeners.delete(listener); };
 }
 
+function usageIdOf(turn: LiveTurn) {
+  return turn.headers?.get("x-chat-usage-id") ?? turn.headers?.get("x-chat-run-id");
+}
+
 /** Includes the interval before a plain answer has acquired a model slot. */
 export function liveUsageId(chatId: string) {
   const turn = registry.turns.get(chatId);
-  return turn && !turn.done ? turn.headers?.get("x-chat-usage-id") ?? turn.headers?.get("x-chat-run-id") : null;
+  return turn && !turn.done ? usageIdOf(turn) : null;
 }
 
 /** Whether a turn is running in this conversation now, or waiting for a place to run. */
@@ -231,13 +236,16 @@ function follow(turn: LiveTurn, identify = false): ReadableStream<Uint8Array> {
     // A reader that joins late gets what was said so far in one piece, merged,
     // and then each piece as it comes.
     start(controller) {
-      if (identify && turn.headers?.has("x-vercel-ai-ui-message-stream")) {
+      const joining = identify && turn.headers?.has("x-vercel-ai-ui-message-stream");
+      if (joining) {
         if (turn.replaceAfter) controller.enqueue(sse({ type: "data-turn-replacement", data: turn.replaceAfter, transient: true }));
         controller.enqueue(sse({ type: "data-turn-identity", data: turn.id, transient: true }));
       }
-      if (turn.chunks.length > 1) {
+      if (turn.chunks.length > 1 || (joining && turn.chunks.length)) {
         index = turn.chunks.length;
-        controller.enqueue(compactBacklog(turn.chunks.slice(0, index)));
+        const { bytes, replay } = compactBacklog(turn.chunks);
+        if (joining && replay.length) controller.enqueue(sse({ type: "data-turn-replay", data: replay, transient: true }));
+        controller.enqueue(bytes);
       }
     },
     async pull(controller) {
@@ -395,7 +403,13 @@ export async function holdTurn(chatId: string, start: StartTurn, options: HoldOp
       const { settle } = options;
       if (settle) await notifyObserver("chat.turn.settle_failed", () => settle(turn.chatId, settled.outcome));
     } finally { release(); }
+    // A late reader can miss the entire stream, including the receipt. Only
+    // identify a question that this turn actually saved. A partial answer
+    // also has its own usage link, distinct from a later regeneration.
+    const questionId = settled.outcome === "failed" && turn.submissionSaved && turn.requestMessageId;
+    const usageId = questionId && usageIdOf(turn);
     emit({ type: "turn-finished", chatId: turn.chatId, turnId: turn.id, source: options.source, outcome: settled.outcome,
+      ...(questionId ? { questionId } : {}), ...(usageId ? { usageId } : {}),
       ...(settled.errorCode ? { errorCode: settled.errorCode } : {}) });
     return settled;
   };

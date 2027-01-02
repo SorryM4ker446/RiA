@@ -1,4 +1,4 @@
-import { sameMessagePosition, unconfirmedResultFor, type TurnNotice } from "@/features/chat/page-utils";
+import { sameMessagePosition, streamTextLength, unconfirmedResultFor, type TurnNotice } from "@/features/chat/page-utils";
 import { t, tf } from "@/lib/locale";
 import { useChatCommands, waitingChatCommand } from "@/features/commands/chat-commands";
 import { workspaceFetch } from "@/lib/workspace-client";
@@ -32,13 +32,13 @@ import { useMessageActions } from "@/features/chat/use-message-actions";
 
 export type { QueuedMessage } from "@/features/chat/conversation-session";
 
-/** Whether the page is in view, kept current as it is hidden and shown. */
+function watchVisibility(update: () => void) {
+  document.addEventListener("visibilitychange", update);
+  return () => document.removeEventListener("visibilitychange", update);
+}
+
 function usePageVisible() {
-  return useSyncExternalStore(
-    onChange => { document.addEventListener("visibilitychange", onChange); return () => document.removeEventListener("visibilitychange", onChange); },
-    () => document.visibilityState === "visible",
-    () => true,
-  );
+  return useSyncExternalStore(watchVisibility, () => document.visibilityState === "visible", () => true);
 }
 
 /**
@@ -130,7 +130,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
   const isHistoryReady = state.history === "ready";
   const isLoadingHistory = state.history === "loading";
   // A model call inside compaction can itself be queued or retrying.
-  const turnNotice: TurnNotice | null = state.notice ?? (state.organizing && (status === "submitted" || status === "streaming")
+  const turnNotice: TurnNotice | null = state.notice ?? (state.organizing && (state.attaching || status === "submitted" || status === "streaming")
     ? { state: "organizing" } : null);
 
   const openingHistory = useRef<{ target: ConversationSession; read: ReturnType<ConversationSession["loadHistory"]> } | null>(null);
@@ -158,12 +158,15 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     // new-chat storage until the list confirms the destination still exists.
     const target = session.id === activeChatId ? session : sessionFor(activeChatId, () => makeSession(activeChatId)).session;
     target.hydrate();
-    const { history, queue } = target.getSnapshot();
+    const { history, queue, startingSend } = target.getSnapshot();
     if (history === "idle" || history === "error") void readHistoryOf(target);
     // A new conversation can have a local preview before its first history
     // read. Reopening it checks for the saved result without resubmitting.
     else if (history === "ready" && (target.historyRead || queue.some(item => item.held === "unconfirmed")
-      || target.chat.messages.some(message => unconfirmedResultFor(message)))) void readHistoryOf(target, { quiet: true });
+      || target.chat.messages.some(message => unconfirmedResultFor(message))
+      || (target.chat.lastMessage && !target.readingTurn && !startingSend))) {
+      void readHistoryOf(target, { quiet: true });
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeChatId]);
 
@@ -226,8 +229,24 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
   const compactionFeedback = isCompacting ? "organizing" as const : compactResult?.status;
   const isPending = isLoadingPreferences || isWorking || !!state.savingEditId || isUploadingAttachments || state.loadingOlder || isConverting;
   const continuationId = state.recoveringApprovalId ?? (decision?.session === session ? decision.id ?? null : null);
-  const reply = useMemo(() => replyPresentation(messages.at(-1), status, converting, continuationId),
-    [messages, status, converting, continuationId]);
+  // A kept session or hidden window can advance without a network replay.
+  // Suppress everything received while away, including SDK updates that
+  // have not yet reached the throttled transcript when the window returns.
+  const pageVisible = usePageVisible();
+  const onOpen = useMemo(() => {
+    if (!pageVisible) return null;
+    const last = session.chat.lastMessage;
+    return last?.role === "assistant" && session.chat.status === "streaming"
+      ? { reader: session.turnBinding().readSequence, id: last.id, length: streamTextLength(last) } : null;
+  }, [session, pageVisible]);
+  const last = messages.at(-1);
+  const replayedTextLength = !pageVisible && status === "streaming" && last?.role === "assistant"
+    ? streamTextLength(last)
+    : Math.max(state.replayedTextLength ?? 0,
+      onOpen && onOpen.reader === session.turnBinding().readSequence && onOpen.id === last?.id ? onOpen.length : 0);
+  const reply = useMemo(() => ({
+    ...replyPresentation(last, status, converting, continuationId), replayedTextLength,
+  }), [last, status, converting, continuationId, replayedTextLength]);
   // The sidebar's dot for this conversation: something is being answered or made in it.
   const isAnsweringHere = answeringNow || isGeneratingImage || converting;
   const { setWorkingId: publishWorking } = useConversationStore();
@@ -582,13 +601,18 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
   }, []);
   useRefreshOnReturn(retryApprovalHistory ?? addNewTurns);
   const { onTurn, onMemory, onChanged } = useConversationStore();
-  // The stream can miss a finish while this chat is hidden or offline.
-  // Only a disconnected reader has a pending read to resume.
+  // A reconnect can also span two turns without ever showing an idle
+  // sidebar. Its live chat IDs warrant a GET, never a stop binding.
   useEffect(() => {
     if (!confirmedChatId || session.id !== confirmedChatId) return;
     session.retryRead();
-    return onChanged(source => {
-      if (source === "reconnect") session.retryRead();
+    return onChanged((source, answering) => {
+      if (source !== "reconnect") return;
+      session.retryRead();
+      if (answering?.includes(session.id) && !session.readingTurn) {
+        session.recheckAttachment();
+        session.follow(true);
+      }
     });
   }, [session, confirmedChatId, onChanged]);
   // A turn that ended without this page reading it (it attached too late, or not
@@ -598,7 +622,8 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     const current = sessionRef.current;
     if (notice.chatId !== confirmedRef.current || notice.chatId !== current.id) {
       const owner = keptSession(notice.chatId);
-      if (notice.type === "turn-finished" && owner?.getSnapshot().directOperation) void owner.addNewTurns();
+      if (notice.type === "turn-started") owner?.othersTurnStarted(notice.turnId);
+      else if (owner?.getSnapshot().directOperation) void owner.addNewTurns();
       return;
     }
     if (notice.type === "turn-started") { current.othersTurnStarted(notice.turnId); setOthersTurn(count => count + 1); return; }
@@ -617,7 +642,6 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     if (asked) setMemoryNoteByMessageId(current => ({ ...current, [asked.id]: notice }));
   }), [onMemory]);
   // Open and in view, what arrived in it has been read.
-  const pageVisible = usePageVisible();
   const checkingRead = useRef<typeof activeChat>(null);
   const markingRead = useRef<typeof activeChat>(null);
   const { update: updateSummary, reload: reloadSummaries } = useConversationStore();
@@ -825,7 +849,7 @@ export function useChatState(toggleRecords: (chatId: string | null) => void) {
     textareaRef, session, reply, onAttachmentInputChange, fileInputRef, attachments,
     clearAttachments, attachmentNames, selectedImageModel, imageOptions, setImageOptions, maskBlocked, maskIndex,
     selectedChatModel, pendingDelete: actions.pendingDelete, isDeleting: actions.isDeleting, closeDeleteDialog: actions.closeDeleteDialog, confirmDelete: actions.confirmDelete,
-    connection: state.connection, effectiveError, errorFix, openProjectRules, retryChatOnly, retryConversation, draftRecovery, memoryNoteByMessageId, setPageError,
+    attaching: state.attaching, connection: state.connection, effectiveError, errorFix, openProjectRules, retryChatOnly, retryConversation, draftRecovery, memoryNoteByMessageId, setPageError,
     clearError: () => { clearError(); session.clearReadFailure(); }, clearPreferencesError, modelLibrary,
     retryModels: !retryConversation && !unconfirmed && !pageError && !draftError && modelLoadError && preferencesError ? reloadModels : null,
     panelVisibility, togglePanel,

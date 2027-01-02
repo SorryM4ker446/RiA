@@ -1,9 +1,8 @@
 /*
  * What a turn has said so far, for a reader that joins it late.
  *
- * An answer arrives as thousands of small pieces: the service writes it out
- * word by word. A page that joins mid-answer (it came back to the
- * conversation, or opened it in another window) would otherwise go through
+ * A provider can send thousands of pieces. A page joining mid-answer
+ * (returning to the chat or opening it in another window) would go through
  * every one of them at once, and the chat client copies the whole message for
  * each, so a long answer stalls the page for as long as it took to catch up.
  * Joined pieces of the same text say the same thing in one: consecutive text
@@ -14,6 +13,8 @@
  * the backlog is passed on as the bytes it is, and the reader continues from
  * there with what follows.
  */
+
+import { cursorSize } from "./stream-deltas";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -37,33 +38,37 @@ function endOfLastEvent(bytes: Uint8Array): number {
   return 0;
 }
 
-function asDelta(event: string): Delta | null {
+function asDelta(event: string, replay: { length: number; textLength: number }): Delta | null {
   if (!event.startsWith("data: ")) return null;
   let value: unknown;
   try { value = JSON.parse(event.slice(6)); } catch { return null; }
   if (!value || typeof value !== "object") return null;
   const { type, id, delta, ...rest } = value as Record<string, unknown>;
-  // Anything beyond the text itself (provider metadata) is kept with its own piece.
-  if (typeof type !== "string" || !MERGEABLE.has(type) || typeof id !== "string" || typeof delta !== "string" || Object.keys(rest).length) return null;
+  if (typeof type !== "string") return null;
+  replay.length += cursorSize({ type, delta });
+  if (type === "text-delta" && typeof delta === "string") replay.textLength += delta.length;
+  // Empty deltas and metadata must retain their own event boundaries.
+  if (!MERGEABLE.has(type) || typeof id !== "string" || typeof delta !== "string" || !delta || Object.keys(rest).length) return null;
   return { type, id, delta };
 }
 
 /** The backlog as one chunk, with runs of deltas of one part merged. */
-export function compactBacklog(chunks: Uint8Array[]): Uint8Array {
+export function compactBacklog(chunks: Uint8Array[]) {
   const bytes = concat(chunks);
   const end = endOfLastEvent(bytes);
-  if (!end) return bytes;
+  const replay = { length: 0, textLength: 0 };
+  if (!end) return { bytes, replay };
   const events = decoder.decode(bytes.subarray(0, end)).split("\n\n").filter(event => event.length > 0);
   const out: string[] = [];
   let open: Delta | null = null;
   const flush = () => { if (open) { out.push(`data: ${JSON.stringify(open)}`); open = null; } };
   for (const event of events) {
-    const delta = asDelta(event);
+    const delta = asDelta(event, replay);
     if (delta && open && open.type === delta.type && open.id === delta.id) { open.delta += delta.delta; continue; }
     flush();
     if (delta) open = delta; else out.push(event);
   }
   flush();
   const merged = encoder.encode(out.map(event => `${event}\n\n`).join(""));
-  return end === bytes.length ? merged : concat([merged, bytes.subarray(end)]);
+  return { bytes: end === bytes.length ? merged : concat([merged, bytes.subarray(end)]), replay };
 }

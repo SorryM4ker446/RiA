@@ -13,10 +13,11 @@ import { lastActiveChatKey } from "@/features/chat/open-conversation";
 import { t } from "@/lib/locale";
 import { animateRemoval } from "@/lib/ui/removal";
 import { useRefreshOnReturn } from "@/lib/use-refresh-on-return";
+import type { TurnFinish } from "@/lib/chat/live-turns";
 import type { SchedulerSource } from "@/lib/conversations/events";
 import type { SubagentEvent } from "@/lib/agents/subagents";
 
-type ChangeListener = (source: SchedulerSource | "reconnect") => void;
+type ChangeListener = (source: SchedulerSource | "reconnect", answering?: readonly string[]) => void;
 
 /*
  * The conversations the app lists, in one place.
@@ -48,7 +49,9 @@ function readSidebarFolds(): Record<string, boolean> {
   return {};
 }
 
-export type TurnNotice = { type: "turn-started" | "turn-finished"; chatId: string; turnId?: string; source: "chat" | "task"; outcome?: string; errorCode?: string; title?: string | null };
+export type TurnNotice = Partial<TurnFinish> & {
+  type: "turn-started" | "turn-finished"; chatId: string; turnId?: string; source: "chat" | "task"; title?: string | null;
+};
 export type SubagentNotice = SubagentEvent;
 type SubagentListener = (notice: SubagentNotice | "ready") => void;
 /** What a background note-taking run did for a conversation (see announceMemoryWrite). */
@@ -569,9 +572,9 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
     };
     // The first connection's `ready` comes while the page's own first read is under way.
     let refreshOnReady = false;
-    const tellChanged = (source: SchedulerSource | "reconnect") => {
+    const tellChanged: ChangeListener = (source, answering) => {
       for (const listener of changedListeners.current) {
-        try { listener(source); } catch { /* One listener failing does not keep the others from hearing it. */ }
+        try { listener(source, answering); } catch { /* One listener failing does not keep the others from hearing it. */ }
       }
     };
     const tellSubagents = (notice: SubagentNotice | "ready") => {
@@ -592,7 +595,7 @@ export function ConversationStoreProvider({ children }: { children: ReactNode })
       tellSubagents("ready");
       if (refreshOnReady) {
         readSoon();
-        tellChanged("reconnect");
+        tellChanged("reconnect", Array.isArray(ready?.answering) ? ready.answering : undefined);
       } else if (Array.isArray(ready?.scheduler)) {
         for (const list of ready.scheduler) {
           if (list === "tasks" || list === "notices") tellChanged(list);

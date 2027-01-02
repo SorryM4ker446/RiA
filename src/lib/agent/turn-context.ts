@@ -3,7 +3,7 @@ import type { TurnSteering } from "@/lib/chat/steering";
 import { withModelCallObserver } from "@/lib/models/call-context";
 
 export type SlotNotice = { state: "queued"; ahead: number } | { state: "running" }
-  | { state: "retrying"; attempt: number; seconds: number } | { state: "reviewing" };
+  | { state: "retrying"; attempt: number; seconds: number; retryAt: number } | { state: "reviewing" };
 
 /** Execution ownership follows the work, including continuations and tool
  * calls. A later turn in the same conversation has a different context. */
@@ -38,7 +38,8 @@ export function runInTurn<T>(turn: TurnContext, work: () => T): T {
       };
     },
     retry(attempt, delayMs) {
-      if (!turn.ended) return turn.notify({ state: "retrying", attempt, seconds: Math.max(1, Math.round(delayMs / 1000)) });
+      if (!turn.ended) return turn.notify({ state: "retrying", attempt, seconds: Math.max(1, Math.round(delayMs / 1000)),
+        retryAt: Date.now() + Math.round(delayMs) });
     },
   }, work));
 }

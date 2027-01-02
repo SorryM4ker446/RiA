@@ -1,16 +1,10 @@
 import type { ChatTransport, UIMessage, UIMessageChunk } from "ai";
+import { burstWriter, cursorSize } from "@/lib/chat/stream-deltas";
 
 export type ReadConnection = "reconnecting" | "disconnected";
 export type TurnTransport = ChatTransport<UIMessage> & {
-  resumeTurn?: (chatId: string, turnId: string, signal: AbortSignal) => Promise<ReadableStream<UIMessageChunk> | null>;
+  resumeTurn?: (chatId: string, turnId: string | null, signal: AbortSignal, headers?: HeadersInit) => Promise<ReadableStream<UIMessageChunk> | null>;
 };
-
-// The service replays immutable events, but compactBacklog can join adjacent
-// text or reasoning deltas. Counting UTF-16 units keeps the cursor stable
-// without retaining a second copy of the transcript.
-function size(part: UIMessageChunk) {
-  return part.type === "text-delta" || part.type === "reasoning-delta" ? part.delta.length : 1;
-}
 
 /** Keep the SDK's original message, tools and decisions intact. Only the
  * read subscription changes. No prompt or approval is submitted here. */
@@ -24,10 +18,15 @@ export function readTurn(stream: ReadableStream<UIMessageChunk>, initialId: stri
   const { signal } = controller;
   let wake: (() => void) | undefined;
   let output: ReadableStreamDefaultController<UIMessageChunk>;
+  let burst: ReturnType<typeof burstWriter<UIMessageChunk>>;
+  let replayThrough = 0;
+  const progress = new Map<string, UIMessageChunk>();
 
   function cleanup() {
     if (signal.aborted) return;
     lifetime.removeEventListener("abort", finish);
+    burst.reset();
+    progress.clear();
     controller.abort();
     wake?.();
     if (reader) {
@@ -70,6 +69,7 @@ export function readTurn(stream: ReadableStream<UIMessageChunk>, initialId: stri
   return new ReadableStream<UIMessageChunk>({
     start(target) {
       output = target;
+      burst = burstWriter<UIMessageChunk>(part => target.enqueue(part));
       if (lifetime.aborted) finish();
       else lifetime.addEventListener("abort", finish, { once: true });
     },
@@ -85,6 +85,7 @@ export function readTurn(stream: ReadableStream<UIMessageChunk>, initialId: stri
         if (!part) {
           reader.releaseLock();
           reader = undefined;
+          burst.flush();
           if (ended) { finish(); return; }
           if (!id) { cleanup(); throw new Error("Missing turn identity"); }
           await reconnect(id);
@@ -99,9 +100,12 @@ export function readTurn(stream: ReadableStream<UIMessageChunk>, initialId: stri
           if (!skip) changed();
           continue;
         }
-        if (part.type === "data-turn-identity" && typeof part.data === "string") id = part.data;
+        if (part.type === "data-turn-replay") {
+          const length = (part.data as { length?: number } | undefined)?.length;
+          if (length !== undefined && Number.isSafeInteger(length) && length >= offset) replayThrough = length;
+        } else if (part.type === "data-turn-identity" && typeof part.data === "string") id = part.data;
         else if (part.type !== "data-turn-replacement") {
-          const count = size(part);
+          const count = cursorSize(part);
           if (skip && skip >= count) {
             skip -= count;
             if (!skip) changed();
@@ -112,11 +116,23 @@ export function readTurn(stream: ReadableStream<UIMessageChunk>, initialId: stri
             skip = 0;
             changed();
           }
-          offset += size(part);
+          offset += cursorSize(part);
         }
         ended ||= part.type === "finish" || part.type === "abort" || part.type === "error";
-        output.enqueue(part);
-        return;
+        // A saved queue position or context-folding notice can already be
+        // obsolete. Deliver only the latest of each at the replay boundary.
+        // Receipts and tool state still reach the consumer in original order.
+        if (replayThrough && (part.type === "data-turn-status" || part.type === "data-context-status") && part.transient) {
+          burst.flush();
+          progress.set(part.type, part);
+        } else burst.write(part);
+        if (replayThrough && (offset >= replayThrough || ended)) {
+          burst.flush();
+          if (!ended) for (const notice of progress.values()) output.enqueue(notice);
+          progress.clear();
+          replayThrough = 0;
+        }
+        if ((output.desiredSize ?? 0) <= 0) return;
       }
     },
     cancel: cleanup,

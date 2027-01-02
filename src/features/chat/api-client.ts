@@ -197,12 +197,17 @@ export async function filesToUploadParts(files: File[]): Promise<UploadableFileP
 }
 
 class ConversationTransport extends DefaultChatTransport<UIMessage> {
-  async resumeTurn(chatId: string, turnId: string, signal: AbortSignal) {
+  // The SDK's reconnect GET has no abort signal. An evicted session must
+  // also be able to leave while the first GET is waiting for headers.
+  async resumeTurn(chatId: string, turnId: string | null, signal: AbortSignal, headers?: HeadersInit) {
     const response = await workspaceFetch(`/api/chat/${encodeURIComponent(chatId)}/stream`, {
-      method: "GET", cache: "no-store", signal, headers: { "x-ria-resume-turn-id": turnId },
+      method: "GET", cache: "no-store", signal, headers: turnId ? { "x-ria-resume-turn-id": turnId } : headers,
     });
     if (response.status === 204) return null;
-    if (!response.ok || !response.body) throw new Error(t("chatState.requestFailed"));
+    if (!response.ok || !response.body) {
+      await response.body?.cancel();
+      throw new Error(t("chatState.requestFailed"));
+    }
     return this.processResponseStream(response.body);
   }
 }

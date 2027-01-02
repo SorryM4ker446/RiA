@@ -491,6 +491,28 @@ test("a stop that names a turn stops only that one: a late stop leaves the next 
   await last;
 });
 
+test("a late window receives the already written range before replay and later deltas stay live", async () => {
+  const turn = scriptedTurn({ "x-vercel-ai-ui-message-stream": "v1" });
+  const original = (await holdTurn("late-window", turn.start, { source: "chat", turnId: "late" })).body!.getReader();
+  for (const part of [
+    { type: "text-start", id: "a" },
+    { type: "text-delta", id: "a", delta: "船" },
+    { type: "text-delta", id: "a", delta: "🛶 " },
+  ]) {
+    turn.push(part);
+    assert.deepEqual((await original.read()).value, sse(part));
+  }
+  const late = attachTurn("late-window")!.body!.getReader();
+  turn.push({ type: "text-delta", id: "a", delta: "new" });
+  turn.end();
+  assert.deepEqual((await late.read()).value, sse({ type: "data-turn-identity", data: "late", transient: true }));
+  assert.deepEqual((await late.read()).value, sse({ type: "data-turn-replay", data: { length: 5, textLength: 4 }, transient: true }));
+  assert.match(new TextDecoder().decode((await late.read()).value), /"delta":"船🛶 "/);
+  assert.deepEqual((await late.read()).value, (await original.read()).value);
+  assert.equal((await late.read()).done, true);
+  await original.cancel();
+});
+
 test("a window attaching to a tool-free answer learns the turn's identity without replaying it in the original response", async () => {
   const first = scriptedTurn({ "x-vercel-ai-ui-message-stream": "v1" });
   const original = readAll(await holdTurn("attached", first.start, { source: "chat", turnId: "attached-first" }));

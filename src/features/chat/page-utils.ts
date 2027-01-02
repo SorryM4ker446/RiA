@@ -141,6 +141,18 @@ export type UploadableFilePart = {
   filename?: string;
 };
 
+/** The stream can resume an existing assistant with or without step markers.
+ * Count its actual text in SDK order, including whitespace before a later
+ * continuation. Only the displayed end excludes the trailing whitespace. */
+export function streamTextLength(message: UIMessage, end: "raw" | "visible" = "raw") {
+  let length = 0;
+  for (let i = message.parts.length - 1; i >= 0; i--) {
+    const part = message.parts[i];
+    if (part.type === "text") length += end === "visible" && !length ? part.text.trimEnd().length : part.text.length;
+  }
+  return length;
+}
+
 export function readText(message: UIMessage): string {
   const text = message.parts
     .filter(
@@ -260,20 +272,19 @@ export function mapStoredMessagesToUI(messages: StoredMessage[]): {
 
     if (parsedAssistantToolMessage) {
       const parts: UIMessage["parts"] = [];
+      // A joining window can read the claimed decision before its results.
+      // Both local and reconnected continuations append to the raw prefix.
+      const continuing = parsedAssistantToolMessage.tools.some(tool => tool.state === "approval-requested" || tool.state === "approval-responded");
 
       // The page receives display text. The server restores native replay data from storage.
       if (parsedAssistantToolMessage.reasoning) {
-        const prefix = parsedAssistantToolMessage.tools.some(tool => tool.state === "approval-requested")
-          ? parsedAssistantToolMessage.steps?.map(step => step.reasoning ?? "").join("") : undefined;
+        const prefix = continuing ? parsedAssistantToolMessage.steps?.map(step => step.reasoning ?? "").join("") : undefined;
         parts.push({ type: "reasoning", state: "done",
           text: prefix?.trim() === parsedAssistantToolMessage.reasoning ? prefix : parsedAssistantToolMessage.reasoning });
       }
 
       if (parsedAssistantToolMessage.text) {
-        // The SDK appends a continuation to these parts. Preserve trailing
-        // step whitespace so later updates align with the server's reply.
-        const prefix = parsedAssistantToolMessage.tools.some(tool => tool.state === "approval-requested")
-          ? parsedAssistantToolMessage.steps?.map(step => step.text ?? "").join("") : undefined;
+        const prefix = continuing ? parsedAssistantToolMessage.steps?.map(step => step.text ?? "").join("") : undefined;
         parts.push({ type: "text", text: prefix?.trim() === parsedAssistantToolMessage.text ? prefix : parsedAssistantToolMessage.text });
       }
 
@@ -396,4 +407,4 @@ export function getMessageRoleLabel(role: UIMessage["role"]): string {
 }
 
 /** What a turn's stream says while it waits for a place, or while the provider is retried. */
-export type TurnNotice = { state: "organizing" } | { state: "queued"; ahead: number } | { state: "retrying"; attempt: number; seconds: number } | { state: "reviewing" };
+export type TurnNotice = { state: "organizing" } | { state: "queued"; ahead: number } | { state: "retrying"; attempt: number; seconds: number; retryAt?: number } | { state: "reviewing" };
