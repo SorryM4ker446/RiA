@@ -104,11 +104,14 @@ test("preexisting rows never manufacture events and partial coverage stays expli
   assert.equal(await db.modelRequest.count(), 0);
 });
 
-test("the model reads the same recorded activity through its tool, without writing anything", async () => {
+test("the model reads the same recorded activity through its tool, without writing anything", async t => {
+  // The retention cutoff and the calendar week must agree across both reads.
+  t.mock.timers.enable({ apis: ["Date"], now });
   await event("2026-10-04T06:00:00Z", "Read by the tool");
   const tool = getToolDescriptor("readWorkspaceActivity")!;
   const { output } = await executeRegisteredTool(tool, { period: "weekly", timeZone: "UTC" }, { trigger: "auto" });
   const expected = await previewWorkspaceReview("weekly", "UTC");
+  assert.equal(expected.facts.counts["document.imported"], 1);
   assert.deepEqual(JSON.parse(JSON.stringify(output)), JSON.parse(JSON.stringify(expected)));
   assert.equal(await db.workspaceReview.count(), 0); assert.equal(await db.chat.count(), 0);
   // A person cannot pick it, and a template with no tools does not get it.

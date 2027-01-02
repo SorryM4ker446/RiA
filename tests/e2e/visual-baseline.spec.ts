@@ -1,4 +1,6 @@
 import { test as base, expect, type Page } from "@playwright/test";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { startStandaloneServer } from "../helpers/standalone-server";
 import { openWorkspaceForSeeding } from "../helpers/workspace-entry";
 import { configureOfflineModels } from "../helpers/model-fixture";
@@ -15,6 +17,7 @@ const test = base.extend<{ app: Awaited<ReturnType<typeof startStandaloneServer>
 });
 test.describe.configure({ mode: "serial" });
 test.use({ timezoneId: "UTC" });
+const visualNow = Date.parse("2026-11-14T15:00:00Z");
 
 async function desktopBridge(page: Page, locale: string) {
   // On the desktop the interface language is a desktop setting, read from here.
@@ -29,15 +32,31 @@ async function desktopBridge(page: Page, locale: string) {
 }
 
 /** The same content every run, so only a change to the interface shows up. */
-async function seed(page: Page) {
+async function seed(page: Page, root: string) {
   await configureOfflineModels(page, { chat: "anthropic/claude-opus-4.6" });
-  for (const title of ["旅行行李清单", "读书笔记：设计心理学"]) await browserApi(page, "/api/conversations", "POST", { title });
-  const chat = (await browserApi(page, "/api/conversations", "POST", { title: "季度复盘提纲" })).body.data;
+  const chatIds: string[] = [];
+  for (const title of ["旅行行李清单", "读书笔记：设计心理学", "季度复盘提纲"]) {
+    chatIds.push((await browserApi(page, "/api/conversations", "POST", { title })).body.data.id);
+  }
+  const chatId = chatIds.at(-1)!;
   const lines = ["帮我整理本季度的复盘提纲。", "## 复盘提纲\n\n1. **目标回顾**：对照季度目标逐项核对。\n2. **关键数据**：收入、留存与成本三项。\n3. **问题与改进**：每个问题对应一个负责人。\n\n> 先给结论，再展开细节。"];
-  for (const [index, content] of lines.entries()) await browserApi(page, `/api/conversations/${chat.id}/messages`, "POST", { role: index ? "assistant" : "user", content, status: "success" });
+  for (const [index, content] of lines.entries()) await browserApi(page, `/api/conversations/${chatId}/messages`, "POST", { role: index ? "assistant" : "user", content, status: "success" });
+  // The browser clock cannot fix server timestamps. A time mask follows the
+  // width of its label, which changes across days, months and years.
+  const db = new DatabaseSync(join(root, "app.db"));
+  try {
+    const setChatTime = db.prepare("UPDATE chats SET createdAt = ?, updatedAt = ?, lastMessageAt = ? WHERE id = ?");
+    for (const [index, id] of chatIds.entries()) {
+      const last = visualNow - (chatIds.length - 1 - index) * 10_000;
+      expect(setChatTime.run(last - 2_000, last, last, id).changes).toBe(1);
+    }
+    const messages = db.prepare("UPDATE messages SET createdAt = CASE role WHEN 'user' THEN ? ELSE ? END WHERE chatId = ?")
+      .run(visualNow - 1_000, visualNow, chatId);
+    expect(messages.changes).toBe(lines.length);
+  } finally { db.close(); }
   for (const title of ["复习泛型笔记", "整理周报"]) await browserApi(page, "/api/tasks", "POST", { kind: "prompt", title, prompt: `${title}。`, cron: "0 9 * * *", timeZone: "UTC" });
   await browserApi(page, "/api/knowledge", "POST", { key: "回答风格", value: "先给结论，再列三点理由。" });
-  return chat.id as string;
+  return chatId;
 }
 
 const pages: { name: string; path: string; ready: (page: Page) => Promise<void> }[] = [
@@ -63,9 +82,9 @@ for (const size of windows) for (const locale of ["zh-CN", "en-US"] as const) {
       await page.addInitScript(([locale, theme]) => { localStorage.setItem("ui:locale", locale); localStorage.setItem("ui:theme", theme); }, [locale, theme] as const);
       await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
       // A fixed afternoon, so what follows the clock (the home page greets by the hour) is the same in every run.
-      await page.clock.setFixedTime(new Date("2026-11-14T15:00:00Z"));
+      await page.clock.setFixedTime(visualNow);
       await openWorkspaceForSeeding(page, app.origin);
-      const conversationId = await seed(page);
+      const conversationId = await seed(page, app.root);
       for (const entry of pages) {
         const url = new URL(entry.path, app.origin);
         // The active conversation can differ from the most recently created one.
