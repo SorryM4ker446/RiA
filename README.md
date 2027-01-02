@@ -138,6 +138,8 @@ The first command provisions the pinned WiX tools when needed and builds the MSI
 
 The installer lets you choose the program directory. Workspace data is kept apart from it, by default under `%APPDATA%\RiA\data`. A manually started release workflow builds a draft GitHub release with a signed update manifest, and installed copies offer published releases in Settings. Windows code signing is not configured. See [desktop development and release](docs/desktop.md) and [Windows release acceptance](docs/windows-release-acceptance.md).
 
+Turning off automatic checks affects optional updates only. Installed copies still check the [minimum supported version](docs/desktop.md#in-app-updates) at startup, every six hours and on resume when overdue. Below that version you can **Update now** or **Quit RiA**. A verified requirement saved on this device still applies offline.
+
 ### Validation
 
 Install Chromium before the first browser run. `npm test` covers types, lint, schema drift, server and desktop modules, diagnostics and Chromium end-to-end tests.

@@ -94,7 +94,9 @@ electron/           Desktop main process: window, service lifecycle, encrypted s
   legacy-chat-storage.ts  Recovery from previous local storage origins
   desktop-handoff.ts  Coordination of desktop operations that require restart or exit
   desktop-presence.ts  The tray, the global shortcut and bringing the window forward
-  desktop-updates.ts   Looking for, announcing and installing updates
+  desktop-updates.ts   Startup and scheduled version checks, notifications and installer launch
+  update-manifest.ts   Signed release metadata and minimum version validation shared with release scripts
+  required-update-window.ts  Isolated update and quit choices before or during workspace use
   ipc-handlers.ts   What the page may ask of the shell, each request checked to come from the app's page
   smoke-run.ts      The checks a desktop smoke run makes against the real window and service
 scripts/            Local database, build, packaging and verification scripts

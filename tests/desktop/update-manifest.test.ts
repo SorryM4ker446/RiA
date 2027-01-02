@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { verifyManifest } from "../../electron/updater";
 // The release scripts are untyped JavaScript under scripts/, so they resolve as implicit any.
@@ -44,6 +45,39 @@ test("the release manifest is signed with the key the application ships with", a
   }
 });
 
+test("a signed minimum can equal or precede the release and cannot be removed without invalidating the signature", async () => {
+  const fixture = release();
+  try {
+    for (const minimumSupportedVersion of ["0.10.20", "1.3.19", "1.4.0"]) {
+      const written = await writeUpdateManifest(fixture.root, fixture.privateKey, { minimumSupportedVersion });
+      const document = JSON.parse(readFileSync(written.path, "utf8"));
+      assert.equal(verifyManifest(document, fixture.publicKey).minimumSupportedVersion, minimumSupportedVersion);
+      const data = JSON.parse(document.payload);
+      delete data.minimumSupportedVersion;
+      assert.throws(() => verifyManifest({ ...document, payload: JSON.stringify(data) }, fixture.publicKey), /signature/);
+    }
+    const path = join(fixture.directory, "update-manifest.json");
+    const previous = readFileSync(path, "utf8");
+    for (const minimumSupportedVersion of [null, false, 123, "", " ", "1.4", "v1.2.3", "1.2.3-beta", "0.9007199254740992.1", "1.4.1", "1.10.0", "2.0.0"]) {
+      await assert.rejects(writeUpdateManifest(fixture.root, fixture.privateKey, { minimumSupportedVersion }), /minimumSupportedVersion/);
+    }
+    assert.equal(readFileSync(path, "utf8"), previous);
+  } finally {
+    fixture.remove();
+  }
+});
+
+test("the release command validates blank, explicit and invalid workflow inputs without a signing key or installers", () => {
+  const run = (...args: string[]) => spawnSync(process.execPath, [resolve("scripts/update-manifest.mjs"), "--check-version", ...args], {
+    encoding: "utf8", windowsHide: true, env: { ...process.env, RIA_UPDATE_SIGNING_KEY: "" },
+  });
+  const { version } = JSON.parse(readFileSync(resolve("package.json"), "utf8"));
+  assert.equal(run("--minimum-supported-version=").status, 0);
+  assert.equal(run("--minimum-supported-version", version).status, 0);
+  assert.match(run("--minimum-supported-version=1.2").stderr, /minimumSupportedVersion/);
+  assert.match(run("--minimum-supported-version=0.0.1", "--minimum-supported-version=0.0.2").stderr, /only once/);
+});
+
 test("a release can require Setup, signing both installers in one legacy-compatible manifest", async () => {
   const fixture = release();
   try {
@@ -55,8 +89,9 @@ test("a release can require Setup, signing both installers in one legacy-compati
     const setup = { filename, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
     writeFileSync(join(fixture.directory, filename), bytes);
     writeFileSync(verification, JSON.stringify({ ...record, artifacts: [...record.artifacts, setup] }));
-    const written = await writeUpdateManifest(fixture.root, fixture.privateKey, { requireSetup: true });
+    const written = await writeUpdateManifest(fixture.root, fixture.privateKey, { requireSetup: true, minimumSupportedVersion: "1.3.0" });
     const manifest = verifyManifest(JSON.parse(readFileSync(written.path, "utf8")), fixture.publicKey);
+    assert.equal(manifest.minimumSupportedVersion, "1.3.0");
     assert.deepEqual(manifest.setup, setup);
     assert.equal(manifest.filename, record.artifacts[0].filename);
     assert.equal(manifest.sha256, record.artifacts[0].sha256);

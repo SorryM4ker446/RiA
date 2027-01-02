@@ -138,6 +138,8 @@ npm run desktop:setup
 
 安装时可以选择程序目录。工作区数据默认在 `%APPDATA%\RiA\data`，与程序目录分开。手动触发的发布流程会生成带签名更新清单的 GitHub 草稿版本，已安装的 RiA 可以在设置里查看并安装已发布的版本。目前没有配置 Windows 代码签名。另见[桌面开发与发布](docs/desktop.md)和 [Windows 发布验收](docs/windows-release-acceptance.md)。
 
+关闭自动检查只影响普通更新。安装版仍会在启动时和每 6 小时检查[最低支持版本](docs/desktop.md#in-app-updates)。如果休眠期间错过了检查，唤醒后会补查。低于该版本时，只能选择**立即更新**或**退出应用**。断网时仍执行本机已保存且验签通过的更新要求。
+
 ### 验证
 
 首次运行浏览器测试前，先安装 Chromium。`npm test` 包含类型检查、Lint、数据库结构漂移检查、服务端和桌面模块测试、诊断及 Chromium 端到端测试。

@@ -4,6 +4,9 @@ import { readFile, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { compareVersions, verifyManifest } from "../electron/update-manifest.ts";
+import { UPDATE_SIGNING_PUBLIC_KEY } from "../electron/update-signing-key.ts";
+import { updateManifestName } from "./update-manifest.mjs";
 
 export const acceptanceScenarios = [
   "clean-install", "offline-startup", "upgrade", "directory-change", "migration-failure",
@@ -21,6 +24,7 @@ const artifactSchema = z.strictObject({
 const releaseSchema = z.strictObject({
   version: z.string().regex(/^\d+\.\d+\.\d+$/), platform: z.literal("win32"), arch: z.literal("x64"),
   artifacts: z.array(artifactSchema).min(1).max(2),
+  minimumSupportedVersion: z.string().optional(),
 });
 const recordSchema = z.strictObject({
   schemaVersion: z.literal(1), release: releaseSchema,
@@ -50,7 +54,7 @@ async function digest(path) {
   for await (const chunk of createReadStream(path)) hash.update(chunk);
   return { bytes: metadata.size, sha256: hash.digest("hex") };
 }
-async function verifiedRelease(manifestPath) {
+async function verifiedRelease(manifestPath, publicKey) {
   const manifest = await readJson(manifestPath);
   const release = parse(releaseSchema, {
     version: manifest.version, platform: manifest.platform, arch: manifest.arch, artifacts: manifest.artifacts,
@@ -61,6 +65,22 @@ async function verifiedRelease(manifestPath) {
   const setup = `${msi.filename.slice(0, -suffix.length)}-Setup-${release.version}-x64.exe`;
   if (release.artifacts.some(artifact => artifact !== msi && artifact.filename !== setup))
     throw new Error("Setup filename does not match its release version");
+  // A local rehearsal can be unsigned. Bind a draft's support policy to the
+  // installers under test, even if the same binaries are signed again later.
+  const signed = await readJson(join(dirname(manifestPath), updateManifestName)).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+  if (signed !== undefined) {
+    const update = verifyManifest(signed, publicKey);
+    const artifacts = update.setup ? [update, update.setup] : [update];
+    if (update.version !== release.version || artifacts.length !== release.artifacts.length ||
+        artifacts.some(item => !release.artifacts.some(other =>
+          item.filename === other.filename && item.bytes === other.bytes && item.sha256 === other.sha256))) {
+      throw new Error("The signed update manifest and installer record disagree");
+    }
+    if (update.minimumSupportedVersion !== undefined) release.minimumSupportedVersion = update.minimumSupportedVersion;
+  }
   for (const artifact of release.artifacts) {
     const current = await digest(join(dirname(manifestPath), artifact.filename));
     if (current.bytes !== artifact.bytes || current.sha256 !== artifact.sha256) {
@@ -70,8 +90,8 @@ async function verifiedRelease(manifestPath) {
   return release;
 }
 
-export async function initializeAcceptance(manifestPath, recordPath) {
-  const release = await verifiedRelease(manifestPath);
+export async function initializeAcceptance(manifestPath, recordPath, publicKey = UPDATE_SIGNING_PUBLIC_KEY) {
+  const release = await verifiedRelease(manifestPath, publicKey);
   const record = {
     schemaVersion: 1, release,
     environment: { windowsBuild: "", vm: "", installationType: "", tester: "", previousVersion: "" },
@@ -82,11 +102,11 @@ export async function initializeAcceptance(manifestPath, recordPath) {
   return record;
 }
 
-export async function checkAcceptance(manifestPath, recordPath) {
-  const release = await verifiedRelease(manifestPath);
+export async function checkAcceptance(manifestPath, recordPath, publicKey = UPDATE_SIGNING_PUBLIC_KEY) {
+  const release = await verifiedRelease(manifestPath, publicKey);
   const record = parse(recordSchema, await readJson(recordPath), "acceptance record");
   if (JSON.stringify(record.release) !== JSON.stringify(release)) {
-    throw new Error("Acceptance belongs to a different installer version or checksum");
+    throw new Error("Acceptance belongs to a different installer version, checksum or minimum supported version");
   }
   const required = requiredScenarios(release);
   const supplied = new Set(record.scenarios.map(item => item.id));
@@ -98,15 +118,12 @@ export async function checkAcceptance(manifestPath, recordPath) {
   for (const field of ["windowsBuild", "vm", "installationType", "tester"]) {
     if (!record.environment[field].trim()) throw new Error(`Acceptance environment is missing ${field}`);
   }
-  const previous = record.environment.previousVersion.split(".").map(Number);
-  const current = release.version.split(".").map(Number);
-  const difference = previous.findIndex((part, index) => part !== current[index]);
-  if (!/^\d+\.\d+\.\d+$/.test(record.environment.previousVersion) || previous.some(part => !Number.isSafeInteger(part)) ||
-      difference < 0 || previous[difference] >= current[difference]) {
+  if (compareVersions(record.environment.previousVersion, release.version) >= 0) {
     throw new Error("Upgrade acceptance requires a lower preceding release version");
   }
   const scenarios = [];
-  const reserved = new Set([resolve(manifestPath), resolve(recordPath), ...release.artifacts.map(item => resolve(dirname(manifestPath), item.filename))]);
+  const reserved = new Set([resolve(manifestPath), resolve(recordPath), resolve(dirname(manifestPath), updateManifestName),
+    ...release.artifacts.map(item => resolve(dirname(manifestPath), item.filename))]);
   for (const scenario of record.scenarios) {
     if (!scenario.testedAt || Date.parse(scenario.testedAt) > Date.now() || !scenario.evidence.length) {
       throw new Error(`Acceptance time or evidence is missing/invalid: ${scenario.id}`);

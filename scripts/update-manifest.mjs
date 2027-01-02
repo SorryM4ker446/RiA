@@ -2,6 +2,8 @@ import { createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { validateMinimumSupportedVersion } from "../electron/update-manifest.ts";
 import { installerArtifact } from "./desktop-release-manifest.mjs";
 
 export const updateManifestName = "update-manifest.json";
@@ -24,12 +26,13 @@ export async function shippedPublicKey(root) {
  * a manifest the installed copies cannot verify would publish a release that no
  * existing installation is able to accept.
  */
-export async function writeUpdateManifest(root, privateKeyPem, { requireSetup = false } = {}) {
+export async function writeUpdateManifest(root, privateKeyPem, { requireSetup = false, minimumSupportedVersion } = {}) {
   if (!privateKeyPem?.trim()) throw new Error("RIA_UPDATE_SIGNING_KEY is not set");
   const directory = join(root, "out", "make", "wix", "x64");
   const record = JSON.parse(await readFile(join(directory, "verification.json"), "utf8"));
   const manifest = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
   if (record.version !== manifest.version) throw new Error("The installer record does not match the package version");
+  const minimum = validateMinimumSupportedVersion(minimumSupportedVersion, record.version);
   if (record.platform !== "win32" || record.arch !== "x64" || !Array.isArray(record.artifacts)) throw new Error("Expected Windows x64 installers");
   const product = manifest.productName ?? "RiA";
   const msiName = `${product}-${record.version}-x64.msi`;
@@ -48,6 +51,7 @@ export async function writeUpdateManifest(root, privateKeyPem, { requireSetup = 
   }));
   const payload = JSON.stringify({
     product, version: record.version, platform: "win32", arch: "x64",
+    minimumSupportedVersion: minimum,
     filename: artifact.filename, bytes: artifact.bytes, sha256: artifact.sha256,
     ...(setup ? { setup } : {}),
   });
@@ -62,8 +66,24 @@ export async function writeUpdateManifest(root, privateKeyPem, { requireSetup = 
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const args = process.argv.slice(2);
-  if (args.some(arg => arg !== "--with-setup")) throw new Error("Only --with-setup is supported");
-  const result = await writeUpdateManifest(resolve(dirname(fileURLToPath(import.meta.url)), ".."), process.env.RIA_UPDATE_SIGNING_KEY, { requireSetup: args.includes("--with-setup") });
-  console.log(`Signed the update manifest for ${[result.filename, result.setupFilename].filter(Boolean).join(" and ")}.`);
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const { values } = parseArgs({ options: {
+    "with-setup": { type: "boolean" },
+    "check-version": { type: "boolean" },
+    "minimum-supported-version": { type: "string", multiple: true, default: [] },
+  } });
+  const minimums = values["minimum-supported-version"];
+  if (minimums.length > 1) throw new Error("Specify --minimum-supported-version only once");
+  // GitHub supplies an empty string for a blank workflow input.
+  const minimumSupportedVersion = minimums[0] || undefined;
+  if (values["check-version"]) {
+    const { version } = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
+    validateMinimumSupportedVersion(minimumSupportedVersion, version);
+    console.log(`Release ${version}, minimum supported version ${minimumSupportedVersion ?? "unspecified"}.`);
+  } else {
+    const result = await writeUpdateManifest(root, process.env.RIA_UPDATE_SIGNING_KEY, {
+      requireSetup: values["with-setup"], minimumSupportedVersion,
+    });
+    console.log(`Signed the update manifest for ${[result.filename, result.setupFilename].filter(Boolean).join(" and ")}.`);
+  }
 }

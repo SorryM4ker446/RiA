@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -24,8 +24,8 @@ async function fixture(run) {
     await rm(root, { recursive: true, force: true });
   }
 }
-async function completed(context) {
-  const record = await initializeAcceptance(context.manifest, context.record);
+async function completed(context, publicKey?: string) {
+  const record = await initializeAcceptance(context.manifest, context.record, publicKey);
   record.environment = { windowsBuild: "Windows 11 fixture", vm: "disposable VM fixture", installationType: "per-user MSI", tester: "fixture tester", previousVersion: "1.2.2" };
   for (const scenario of record.scenarios) {
     const filename = `evidence-${scenario.id}.txt`;
@@ -64,6 +64,34 @@ test("acceptance binds the exact artifact and emits evidence digests without cop
     assert.equal(evidence.bytes, content.length);
     assert.equal(JSON.stringify(result).includes("Synthetic evidence"), false);
     assert.equal(result.record.sha256, createHash("sha256").update(await readFile(context.record)).digest("hex"));
+  });
+});
+
+test("release acceptance binds the signed minimum to the installers and rejects policy changes after testing", async () => {
+  await fixture(async context => {
+    const keys = generateKeyPairSync("ed25519");
+    const publicKey = String(keys.publicKey.export({ type: "spki", format: "pem" }));
+    const path = join(context.root, "update-manifest.json");
+    const publish = async fields => {
+      const { artifacts, ...release } = context.release;
+      const payload = JSON.stringify({ product: "RiA", ...release, ...artifacts[0], ...fields });
+      const signature = sign(null, Buffer.from(payload), keys.privateKey).toString("base64");
+      await writeFile(path, JSON.stringify({ payload, signature }));
+    };
+    const check = () => checkAcceptance(context.manifest, context.record, publicKey);
+    await publish({ minimumSupportedVersion: "1.2.3" });
+    await assert.rejects(initializeAcceptance(context.manifest, context.record), /signature/);
+    const record = await completed(context, publicKey);
+    assert.equal(record.release.minimumSupportedVersion, "1.2.3");
+    assert.equal((await check()).release.minimumSupportedVersion, "1.2.3");
+    await publish({ minimumSupportedVersion: "1.2.3", bytes: 8 });
+    await assert.rejects(check(), /disagree/);
+    await publish({ minimumSupportedVersion: "1.2.2" });
+    await assert.rejects(check(), /minimum supported version/);
+    await publish({});
+    await assert.rejects(check(), /minimum supported version/);
+    await rm(path);
+    await assert.rejects(check(), /minimum supported version/);
   });
 });
 

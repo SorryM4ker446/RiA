@@ -8,6 +8,12 @@ name: Release
 # is also when the tag is created on the commit this run built.
 on:
   workflow_dispatch:
+    inputs:
+      minimum_supported_version:
+        description: "Require clients below this version to update (x.y.z, at most the release version). Leave blank for an optional update."
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -29,6 +35,7 @@ jobs:
       APP_RUNTIME: test
       LOCAL_DATABASE_FILE: .desktop-data/release/${{ github.run_id }}-${{ github.run_attempt }}/app.db
       OPENROUTER_API_KEY: ""
+      MINIMUM_SUPPORTED_VERSION: ${{ inputs.minimum_supported_version }}
 
     steps:
       - name: Check out repository
@@ -59,6 +66,9 @@ jobs:
         with:
           node-version: "24.9.0"
           cache: npm
+
+      - name: Validate minimum supported version before building
+        run: node scripts/update-manifest.mjs --check-version "--minimum-supported-version=$env:MINIMUM_SUPPORTED_VERSION"
 
       - name: Pin npm version
         run: npm install --global npm@11.19.1
@@ -108,7 +118,7 @@ jobs:
       - name: Sign the update manifest
         env:
           RIA_UPDATE_SIGNING_KEY: ${{ secrets.RIA_UPDATE_SIGNING_KEY }}
-        run: npm run desktop:update-manifest -- --with-setup
+        run: npm run desktop:update-manifest -- --with-setup "--minimum-supported-version=$env:MINIMUM_SUPPORTED_VERSION"
 
       - name: Publish draft release
         env:
@@ -118,6 +128,7 @@ jobs:
           $directory = "out/make/wix/x64"
           $source = "${{ github.server_url }}/${{ github.repository }}/archive/${{ github.sha }}.zip"
           $notes = "RiA $version for Windows x64. [Source code and build scripts]($source) (GPL-3.0-only).`n`nPublish this draft only after the Windows release acceptance has passed."
+          if ($env:MINIMUM_SUPPORTED_VERSION) { $notes += "`n`nMinimum supported version: $env:MINIMUM_SUPPORTED_VERSION." }
           gh release create "${{ steps.release.outputs.tag }}" --draft --target "${{ github.sha }}" --title "RiA $version" --notes $notes `
             "$directory/RiA-Setup-$version-x64.exe" "$directory/RiA-Setup-$version-x64.exe.sha256" `
             "$directory/RiA-$version-x64.msi" "$directory/update-manifest.json" "$directory/verification.json"
